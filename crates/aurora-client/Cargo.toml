@@ -1,0 +1,47 @@
+[package]
+name = "aurora-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aurora-client"
+path = "src/main.rs"
+
+[[bin]]
+name = "aurora-smoke"
+path = "src/bin/smoke.rs"
+
+[dependencies]
+aurora-proto = { path = "../aurora-proto" }
+aurora-host = { path = "../aurora-host" }
+anyhow.workspace = true
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+async-trait = "0.1"
+base64.workspace = true
+bytes.workspace = true
+eframe.workspace = true
+egui.workspace = true
+env_logger.workspace = true
+futures-util.workspace = true
+image.workspace = true
+log.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+default = []
+screenshot = ["eframe/__screenshot"]
+

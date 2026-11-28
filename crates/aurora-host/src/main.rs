@@ -1,0 +1,216 @@
+use aurora_host::{HostConfig, HostSession, HostStatus};
+use aurora_proto::DEFAULT_PORT;
+use clap::Parser;
+use std::io::BufRead;
+
+#[derive(Parser, Debug)]
+#[command(name = "aurora-host", version, about = "Aurora Desk headless host")]
+struct Args {
+    #[arg(long, default_value = "ws://127.0.0.1:8765")]
+    relay: String,
+    #[arg(long)]
+    code: Option<String>,
+    #[arg(long, conflicts_with_all = ["password_stdin", "password_file"])]
+    password: Option<String>,
+    /// Read the pairing password from one line of stdin (recommended).
+    #[arg(long, conflicts_with_all = ["password", "password_file"])]
+    password_stdin: bool,
+    /// Read the pairing password from a file (trailing whitespace trimmed).
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["password", "password_stdin"])]
+    password_file: Option<std::path::PathBuf>,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    monitor: Option<u32>,
+    #[arg(long, default_value_t = 72)]
+    quality: u8,
+    #[arg(long, default_value_t = 1600)]
+    max_width: u32,
+    #[arg(long, default_value_t = 20)]
+    fps: u8,
+    #[arg(long)]
+    no_input: bool,
+    #[arg(long)]
+    show_password: bool,
+}
+
+fn mask_password(password: &str) -> String {
+    let chars: Vec<char> = password.chars().collect();
+    if chars.len() < 8 {
+        return "*".repeat(8);
+    }
+    let mut masked = String::new();
+    masked.extend(&chars[..2]);
+    masked.push_str(&"*".repeat(chars.len() - 4));
+    masked.extend(&chars[chars.len() - 2..]);
+    masked
+}
+
+fn password_line(password: &str, show_password: bool) -> String {
+    if show_password {
+        format!("password: {password}")
+    } else {
+        format!(
+            "password: {} (masked; use --show-password to reveal)",
+            mask_password(password)
+        )
+    }
+}
+
+fn clean_password_input(raw: &str) -> String {
+    raw.trim_end_matches(['\r', '\n']).trim().to_string()
+}
+
+fn read_password_stdin() -> anyhow::Result<String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|err| anyhow::anyhow!("无法从 stdin 读取密码: {err}"))?;
+    let password = clean_password_input(&line);
+    if password.is_empty() {
+        anyhow::bail!("stdin 未提供密码");
+    }
+    Ok(password)
+}
+
+fn read_password_file(path: &std::path::Path) -> anyhow::Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| anyhow::anyhow!("无法读取密码文件 {}: {err}", path.display()))?;
+    let password = clean_password_input(&raw);
+    if password.is_empty() {
+        anyhow::bail!("密码文件为空: {}", path.display());
+    }
+    Ok(password)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "aurora_host=info,warn".into()),
+        )
+        .init();
+    let args = Args::parse();
+    let relay = args.relay.clone();
+    if args.password.is_some() {
+        eprintln!(
+            "warning: --password is visible in the process list; prefer --password-stdin or --password-file"
+        );
+    }
+    let password = if let Some(password) = args.password {
+        Some(password)
+    } else if args.password_stdin {
+        Some(read_password_stdin()?)
+    } else if let Some(path) = args.password_file.as_deref() {
+        Some(read_password_file(path)?)
+    } else {
+        None
+    };
+    let mut config = HostConfig {
+        relay_url: relay.clone(),
+        code: args.code,
+        password,
+        monitor_id: args.monitor,
+        quality: args.quality,
+        max_width: args.max_width,
+        target_fps: args.fps,
+        allow_input: !args.no_input,
+        allow_clipboard: false,
+        ..HostConfig::default()
+    };
+    if let Some(name) = args.name {
+        config.device_name = name;
+    }
+    let session = HostSession::start(config).await?;
+    println!("Aurora host started");
+    println!("relay: {}", relay.trim_end_matches('/'));
+    println!("session code: {}", session.code());
+    println!("{}", password_line(session.password(), args.show_password));
+    println!("press Ctrl+C to stop");
+    let mut status = session.status_rx();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            changed = status.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let value = status.borrow().clone();
+                println!("status: {value:?}");
+                if matches!(value, HostStatus::Stopped) {
+                    break;
+                }
+            }
+        }
+    }
+    session.stop().await;
+    println!("stopped (default relay port {DEFAULT_PORT})");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_stdout_does_not_contain_full_password() {
+        let password = "correct horse battery";
+        let line = password_line(password, false);
+        assert!(!line.contains(password));
+        assert!(!line.contains("horse"));
+        assert!(line.contains("co"));
+        assert!(line.contains("ry"));
+        assert!(line.contains("masked"));
+    }
+
+    #[test]
+    fn explicit_show_password_reveals_exact_value() {
+        let password = "correct horse battery";
+        assert_eq!(
+            password_line(password, true),
+            format!("password: {password}")
+        );
+    }
+
+    #[test]
+    fn short_values_are_fully_masked() {
+        assert_eq!(mask_password("abc"), "********");
+    }
+
+    #[test]
+    fn password_input_trims_only_line_endings_and_surrounding_space() {
+        assert_eq!(
+            clean_password_input("correct horse battery\r\n"),
+            "correct horse battery"
+        );
+        assert_eq!(
+            clean_password_input("  correct horse battery  \n"),
+            "correct horse battery"
+        );
+        assert_eq!(clean_password_input("\n"), "");
+    }
+
+    #[test]
+    fn password_sources_are_mutually_exclusive() {
+        assert!(
+            Args::try_parse_from(["aurora-host", "--password", "x", "--password-stdin",]).is_err()
+        );
+        assert!(Args::try_parse_from([
+            "aurora-host",
+            "--password",
+            "x",
+            "--password-file",
+            "p.txt",
+        ])
+        .is_err());
+        assert!(Args::try_parse_from([
+            "aurora-host",
+            "--password-stdin",
+            "--password-file",
+            "p.txt",
+        ])
+        .is_err());
+    }
+}
