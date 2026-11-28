@@ -1,0 +1,115 @@
+name: Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach artifacts to (e.g. v2026.11.28)"
+        required: true
+        default: "v2026.11.28"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: cargo build --workspace --release
+      - name: Package
+        shell: pwsh
+        run: |
+          $pkg = "dist/aurora-desk-windows-x64"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item -Path target/release/aurora-client.exe,target/release/aurora-host.exe,target/release/aurora-relay.exe -Destination $pkg
+          Copy-Item README.md $pkg
+          Copy-Item -Recurse docs $pkg/docs
+          Compress-Archive -Path "$pkg/*" -DestinationPath "dist/aurora-desk-windows-x64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-windows
+          path: dist/aurora-desk-windows-x64.zip
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build universal binaries
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --workspace --release --target aarch64-apple-darwin
+          cargo build --workspace --release --target x86_64-apple-darwin
+          pkg="dist/aurora-desk-macos-universal"
+          mkdir -p "$pkg"
+          for bin in aurora-client aurora-host aurora-relay; do
+            lipo -create \
+              -output "$pkg/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" \
+              "target/x86_64-apple-darwin/release/$bin"
+            chmod +x "$pkg/$bin"
+          done
+          cp README.md "$pkg/"
+          cp -R docs "$pkg/docs"
+          tar -czf dist/aurora-desk-macos-universal.tar.gz -C dist aurora-desk-macos-universal
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-macos
+          path: dist/aurora-desk-macos-universal.tar.gz
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev \
+            libxkbcommon-dev libgtk-3-dev libgl1-mesa-dev \
+            libx11-dev libxi-dev libxcursor-dev libxinerama-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binaries
+        run: cargo build --workspace --release
+      - name: Package
+        run: |
+          set -euo pipefail
+          pkg="dist/aurora-desk-linux-x64"
+          mkdir -p "$pkg"
+          cp target/release/aurora-client "$pkg/"
+          cp target/release/aurora-host "$pkg/"
+          cp target/release/aurora-relay "$pkg/"
+          chmod +x "$pkg"/*
+          cp README.md "$pkg/"
+          cp -R docs "$pkg/docs"
+          tar -czf dist/aurora-desk-linux-x64.tar.gz -C dist aurora-desk-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-linux
+          path: dist/aurora-desk-linux-x64.tar.gz
+
+  release:
+    needs: [ windows, macos, linux ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          cd assets
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          generate_release_notes: true
+          files: assets/*
