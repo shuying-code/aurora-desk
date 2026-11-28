@@ -103,7 +103,16 @@ fn parse_key(code: &str) -> Result<Key> {
         "Tab" => Key::Tab,
         "Backspace" => Key::Backspace,
         "Enter" => Key::Return,
-        "Insert" => Key::Insert,
+        "Insert" => {
+            #[cfg(target_os = "macos")]
+            {
+                Key::Help
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Key::Insert
+            }
+        }
         "Delete" => Key::Delete,
         "Home" => Key::Home,
         "End" => Key::End,
