@@ -6,20 +6,32 @@
 
 | crate | 类型 | 职责 | 当前状态 |
 | --- | --- | --- | --- |
-| `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、路径净化、常量 | 已实现，14 个测试 |
-| `aurora-relay` | binary | WebSocket 房间、密文转发、按字节限流、背压、房间清理 | 已实现，6 个测试，含真实 WebSocket |
-| `aurora-host` | library + binary | xcap 采集、JPEG、输入注入、HostSession、CLI | 已实现，7 个测试；Windows 真实回环验证 |
-| `aurora-client` | library + GUI + smoke | controller session、egui 三页 GUI、`aurora-smoke` | 已实现，6 个测试；GUI 与真实帧验证 |
+| `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、代际去重、路径净化、常量 | 已实现，20 个测试 |
+| `aurora-relay` | binary | WebSocket 房间、密文转发、按字节/按房间/按来源 IP 限流、背压、房间清理；同源只读 Web 控制台与浏览器客户端资源；可选内嵌 UDP rendezvous | 已实现，16 个测试，含真实 WebSocket、`/health` P2P 字段、同源 HTML/CSS/JS/WASM 资源、`/api/status` 秘密泄漏检查与 12 路并发轮询 |
+| `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-server` / `aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
+| `aurora-clipboard` | library | 独立阻塞线程上的文本剪贴板桥接 | 已实现，1 个测试；待双机实机验收 |
+| `aurora-host` | library + binary | xcap 采集、JPEG、输入注入、HostSession、P2P 帧发送与 relay 回退、CLI | 已实现，15 个测试；Windows 真实回环验证 |
+| `aurora-client` | library + GUI + smoke | controller session、P2P 帧接收与回退、egui 三页 GUI、`aurora-smoke` | 已实现，15 个测试；GUI 与真实 P2P 帧验证 |
+| `aurora-web-core` | library（wasm32） | 复用 `aurora-proto` 的 Noise/Argon2id/bincode/FrameGate/FrameAssembler，导出裸 C ABI 供 `/app` 的 JS 调用 | 已实现，3 个测试；原生测试与 WASM 固定向量一致，Edge/Firefox 真实客户端均收到 JPEG 帧 |
 
 依赖方向：
 
 ```mermaid
 flowchart LR
     P["aurora-proto"]
-    R["aurora-relay"] --> P
+    P2["aurora-p2p"]
+    B["aurora-clipboard"]
+    P2 --> P
+    R["aurora-relay"] --> P2
     H["aurora-host"] --> P
+    H --> P2
+    H --> B
     C["aurora-client"] --> P
+    C --> P2
     C --> H
+    C --> B
+    W["aurora-web-core (WASM)"] --> P
+    R -.->|"include_bytes! assets"| W
 ```
 
 `aurora-client` 依赖 `aurora-host`，是为了在同一个 GUI 的「允许被控」页内启动 `HostSession`，而不是要求用户开两个 GUI。relay 不依赖 host/client，也不解析 Noise 内容。
@@ -32,6 +44,7 @@ flowchart LR
 - 房间表由 `Arc<Mutex<RelayState>>` 共享。
 - 每个房间保存 host/controller 的 channel sender、创建时间、最后活动时间。
 - 每个连接有令牌桶；payload 只做大小检查、房间查找和通道转发。
+- 按来源 IP 维护建房/加入尝试滑动窗口与活跃房间计数；可信代理后可选用 `X-Real-IP`/`X-Forwarded-For` 识别来源。
 - 后台 janitor 每 30 秒清理过期房间。
 
 采集、解码等阻塞工作不进入 relay。
@@ -44,6 +57,7 @@ flowchart LR
 - 质量/显示器设置通过 `watch` channel 下发到采集线程。
 - 输入注入串行处理；测试验证使用真实 Windows 输入状态，而不是仅记录事件。
 - 等待 controller 时每 30 秒发送 relay 保活 ping；连接失败后最多重试 5 次，退避上限 30 秒。
+- 文本剪贴板启用时，`aurora-clipboard` 在独立阻塞线程持有 `arboard::Clipboard`，网络任务只通过 channel 收发文本。
 
 采集与输入分离是关键：抓屏/JPEG 编码不能阻塞控制消息处理，否则鼠标事件会被帧编码延迟拖慢。
 
@@ -55,12 +69,53 @@ flowchart LR
 - 输入在 GUI 画面区域捕获，转换为归一化坐标和 `ControlMessage`。
 - `aurora-smoke` 复用 `ControllerSession`，但用命令行参数连接并验证真实帧/输入，不启动 GUI。
 
+### 2.4 P2P rendezvous 与数据面
+
+- `aurora-p2p-server` 绑定一个 UDP 端口（默认 `0.0.0.0:8766`），按会话码维护 host/controller 的最新公网 endpoint 与 nonce。
+- 每个探测包是固定 29 字节二进制帧；服务端只回复 JSON 的 `observed`/`peer` 地址，不转发任何屏幕、密码或 Noise 数据。
+- 同一 UDP 端口兼容 RFC 5389 基础 STUN Binding，返回 `XOR-MAPPED-ADDRESS`；无认证、无 TURN。
+- 房间默认 120 秒无探测后过期；有总房间上限和按来源 IP 的探测令牌桶，畸形/超长包直接丢弃。
+- 客户端从同一个 UDP socket 发送探测并接收 peer 地址，然后向对方连续发送打洞包。打洞成功只代表 UDP 五元组可达。
+- relay 设置 `AURORA_P2P_BIND` 时会在同一进程启动该服务；`/health` 增加 `p2p.enabled/rooms/max_rooms/probes/rejected/rate_limited`。未设置时行为与原 relay 一致。
+- 打洞成功后，`aurora-p2p::data` 把同一个已打洞 UDP socket 直接交给 Quinn（不重新绑定端口），建立一条 QUIC 双向流；屏幕帧分片经 QUIC 可靠有序流发送。QUIC 负责重传、拥塞控制、路径 MTU 发现和 keep-alive，应用层不再手写 UDP 重传协议。
+- 每一条 P2P 应用消息仍在 QUIC 之上再套一层 Noise transport：使用 `Noise_XXpsk3` 以相同密码/会话码完成双向认证，握手 prologue 为 `aurora-p2p-data/v1/` + `session_id`。`session_id` 由会话码、client token、host token 经 SHA-256 派生，两个 token 只通过 relay 的 Noise 会话交换，因此旧会话、旁路 UDP 注入或错误 session id 都不能通过 P2P Noise 握手。
+- P2P 只承载 host→controller 的 `FrameChunk` 与 `P2pHeartbeat`；控制消息（键鼠、画质、剪贴板等）始终走 relay 的可靠有序 Noise 通道。relay 控制面不会因为 P2P 建立而关闭。
+- QUIC 使用仓库内置的静态自签 TLS 证书（`crates/aurora-p2p/certs/`，私钥会随 `include_bytes!` 编译进库）。该证书**不是信任锚**，客户端明确跳过证书链/主机名校验；真正的身份认证、消息机密性和完整性来自内层 Noise。不要把 P2P 描述为“证书校验通过”或“PKI 认证”。
+- `accept_host` 只接受来源地址与 rendezvous peer 一致的 QUIC 连接；来源不匹配的连接会被忽略并继续等待，避免先到的扫描连接造成拒绝服务。
+
+**P2P 数据面状态机（host 侧）**
+
+1. 收到 controller 经 relay Noise 发来的 `P2pRequest { client_token }`，生成随机 `host_token`，派生 `session_id`，回 `P2pAccept { generation, host_token }`。
+2. 启动 `accept_host`：UDP rendezvous → punch → QUIC accept → Noise responder。
+3. Noise 就绪后标记 `active`，发送 `P2pStatus { generation, active: true }`；采集帧按当前 generation 写入 P2P 队列。
+4. 每 2 秒发送 `P2pHeartbeat`；只有收到同 generation 的 `P2pAck` 才刷新 `last_ack`。
+5. P2P 建连、打洞、QUIC、Noise、数据发送任一步失败，或 4 秒无 ACK，立即把当前 generation +1，发送 `P2pStatus { active: false, reason }`，后续帧全部回到 relay。
+
+**P2P 数据面状态机（client 侧）**
+
+1. 连接认证后若配置了 P2P 服务，发送 `P2pRequest` 并启动 6 秒协商 watchdog；收到 `P2pAccept` 后派生相同 `session_id`，启动 `connect_controller`。
+2. P2P Noise 就绪（或收到同 generation 的 `P2pStatus active`）后标记 active；P2P 帧进入与 relay 共用的 `FrameGate`，再交给 `FrameAssembler`。
+3. 每收到 P2P 帧或心跳就通过 relay 发 `P2pAck { generation, seq }`。
+4. P2P 建连/握手/数据失败，或 5 秒无有效 P2P 数据，立即回退 relay；relay 控制面保持连接。
+5. `FrameGate` 以 `(generation, seq, offset)` 去重：旧 generation、重复分片、乱序分片全部丢弃，relay 与 P2P 双路径不会重复注入同一帧。
+
+### 2.5 Web 控制台与浏览器客户端
+
+- `aurora-relay` 通过 `include_str!`/`include_bytes!` 内嵌 `admin.html`、`app.html`、`app.css`、`app.js` 和 `aurora_core.wasm`，同源提供 `/`、`/admin`、`/app`、`/assets/*` 与只读 `/api/status`；不依赖外部 CDN、npm 运行时或外部服务，离线可运行。
+- 控制台是只读页面：每 3 秒轮询 `/api/status`，只展示服务名、版本、协议、运行时长、房间数/上限、host/controller 数、P2P 统计与最近活动。所有动态文本通过 `textContent` 写入；不显示密码、PSK、密钥或完整会话码。
+- 浏览器客户端 `/app` 是独立 controller：`app.js` 加载同源 WASM，WASM 内复用 `aurora-proto` 的 snow Noise、Argon2id PSK、bincode 与 `FrameAssembler`。密码只进入 WASM 的 Argon2id 调用，随后输入框清空；relay 的 `join/payload` JSON 中看不到密码或 PSK，只有 Noise 密文。
+- WASM 通过两个 JS import 与宿主交互：`aurora_random_fill`（`crypto.getRandomValues`）和 `aurora_now_ms`（`Date.now`）。不能在 WASM 内调用 `std::time::SystemTime::now()`，否则 wasm32-unknown-unknown 上会 trap；帧重组的时间戳由 JS 时钟提供。
+- 浏览器一期只实现 relay 数据面；不请求 P2P，不实现剪贴板、文件传输与显示器选择，默认使用 `monitors[0]`。同一 host 仍限制 1 个 controller，浏览器与桌面客户端可分别连接不同 host 并行使用。
+- `aurora_core.wasm` 可由 `scripts/build-web-core.ps1` 离线重建；脚本使用 `wasm32-unknown-unknown` target，构建后复制到 `crates/aurora-relay/assets/`。修改 `aurora-proto`/`aurora-web-core` 后必须重建 WASM 再构建 relay。
+- Web 信任边界：页面与 WASM 由 relay 同源提供，被攻陷的 relay 可以篡改 JS/WASM 或返回恶意页面。浏览器内 Noise 能防止 relay 解密数据，但不能防止 relay 主动投毒前端代码；正式部署应使用受控静态资源与 TLS 反向代理。
+
 ## 3. 数据流
 
 ```mermaid
 sequenceDiagram
     participant H as Host
     participant R as Relay
+    participant P as P2P Rendezvous
     participant C as Controller
     H->>R: create(code)
     R-->>H: created
@@ -73,8 +128,14 @@ sequenceDiagram
     C->>H: Hello
     H->>C: Welcome
     C->>H: SetQuality + RequestKeyframe
-    H->>C: FrameChunk(0..n)
-    C->>H: PointerMove / Key / MouseButton
+    H->>C: FrameChunk(0..n) over relay
+    C->>H: P2pRequest (relay Noise)
+    H->>P: rendezvous / punch
+    C->>P: rendezvous / punch
+    H<<->>C: QUIC over punched UDP + inner Noise
+    H->>C: FrameChunk(generation>0) over P2P
+    C->>H: P2pAck (relay Noise)
+    C->>H: PointerMove / Key / MouseButton (relay Noise)
 ```
 
 顺序：
@@ -83,8 +144,10 @@ sequenceDiagram
 2. Noise 三步握手。
 3. controller 发 `Hello`；host 校验版本后回 `Welcome`。
 4. controller 发质量与关键帧请求。
-5. host 开始帧流；controller 重组、解码、显示。
-6. 任一方结束或断开后清理会话。
+5. host 先通过 relay 开始帧流；若双方都配置了 P2P 服务，controller 在 relay Noise 内发 `P2pRequest`。
+6. 打洞、QUIC 和内层 Noise 均成功后，host 后续帧改走 P2P；控制消息继续走 relay。
+7. 任一步失败或数据超时，host/client 自动回退 relay，并用 generation 递增 + `FrameGate` 防止双路径重复帧。
+8. 任一方结束或断开后清理两条通道。
 
 ## 4. 屏幕采集与编码
 
@@ -93,7 +156,7 @@ sequenceDiagram
 - `xcap` 枚举显示器并抓取 RGBA。
 - 优先主显示器；`monitor_id` 切换采集目标。
 - 按 `max_width` 等比例缩放，JPEG 默认质量 72。
-- 本次验证显示器 `3840×2160`、`scale_factor=1.5`，输出 `1600×900` 帧。
+- `2026-12-04` 本轮验证显示器 `3840×2160`、`scale_factor=1.5`；常规回环输出 `1280×720`，P2P smoke 输出 `1600×900`。
 - 采集在线程中运行，使用有界 channel；队列满时阻塞采集线程形成背压，避免无限内存增长。
 
 未实现：
@@ -106,15 +169,13 @@ sequenceDiagram
 
 - host 为每帧分配递增 `seq`。
 - JPEG 按 `MAX_FRAME_CHUNK = 60 KiB` 切片，每片是一条 `HostMessage::FrameChunk`。
-- 每片经 Noise 加密后作为一条 relay `payload`。
+- 每片带 `generation`：`0` 表示纯 relay；P2P 激活或每次回退后递增。relay 与 P2P 共用同一序号空间。
+- relay 路径上，每片经 relay Noise 加密后作为一条 `payload`；P2P 路径上，每片先 bincode 编码，再经 P2P Noise transport 加密，然后写入 QUIC 双向流。
 - controller 使用 `FrameAssembler` 重组；拒绝乱序、越界，最多保留 4 个 inflight 帧。
+- controller 在重组前先经过 `FrameGate`：丢弃重复 `seq`、旧 `generation`、非连续 `offset` 的分片；同一帧若从 relay 和 P2P 各到达一次，只有先到且通过 gate 的副本会进入组装器。
+- 同一 `seq` 的分片元数据必须一致；不一致返回协议错误。
+- controller 每 2 秒驱动 `sweep`，清理超过 2 秒仍未完成的帧。
 - 单帧总长上限 8 MiB。
-
-已知缺口：
-
-- `FrameAssembler` 尚未校验同一 `seq` 各分片的 `monitor_id`、尺寸、时间戳和 `keyframe` 一致性。
-- `sweep(now_ms, max_age_ms)` 已实现并有单测，但 controller 连接循环尚未每 2 秒驱动它。
-- 完成重组后，controller 解码 JPEG；尺寸/像素数与声明不一致时会作为网络错误处理。
 
 ## 6. 画质与设置
 
@@ -171,16 +232,27 @@ host: pointer px=409 py=317; mouse button; key kind/chars only
 - controller 连接失败/中断后指数退避，重新 join 并重新 Noise 握手，上限 20 秒。
 - host 连接失败后最多重试 5 次，退避上限 30 秒。
 - 重连不复用旧 `TransportState`。
+- controller 每 8 秒发送应用层 ping；30 秒未收到任何被控端消息即判定心跳超时并进入重连。
+- host 同样在 30 秒未收到控制消息时终止会话并重试。
+
+已实测：先收到首帧，再杀掉并重启 relay；controller 自动重连（第 1 次因 relay 退出失败，第 2 次因 host 尚未重新建房返回 `RoomMissing`），host 重新创建房间后完成 Noise 握手并收到新会话帧（seq 重新从 1 开始）。
 
 未完成：
 
-- controller 每 8 秒发送应用层 ping；尚未根据 pong/帧间隔实现认证后的 30 秒超时判定。
 - 未显式发送 relay `leave`；当前依赖 socket 关闭触发席位释放。
 - GUI 退出、远端断开和重连过程中的旧帧/旧输入队列清理还需完整验收。
+- 跨公网、NAT 切换与弱网重连未测试。
 
 ## 10. 剪贴板与文件传输
 
-两者均未实现。
+文本剪贴板已实现：
+
+- `aurora-clipboard` 用独立阻塞线程持有 `arboard::Clipboard`，避免跨 await 使用平台剪贴板对象。
+- 双向同步 UTF-8 文本，默认关闭，单条上限 12 KiB。
+- 通过 `ClipboardText` 控制/主机消息传输；内容不写日志。
+- 待双机实机验收；同机回环共享系统剪贴板，不能证明跨机同步。
+
+文件传输未实现：
 
 协议层已有：
 
@@ -188,15 +260,17 @@ host: pointer px=409 py=317; mouse button; key kind/chars only
 - `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel`；
 - 文件名净化、保留名拒绝、符号链接目标拒绝、重名候选。
 
-但这不等于功能可用：没有实际文件读写、临时文件、SHA-256 校验、原子改名、并发限制，也没有剪贴板读写与用户确认。GUI 的剪贴板开关标注“尚未实现”。
+但这不等于功能可用：没有实际文件读写、临时文件、SHA-256 校验、原子改名与并发限制。剪贴板图片与文件剪贴板也未实现。
 
-## 11. GUI 形态
+## 11. 界面形态
+
+### 11.1 桌面 GUI
 
 单应用三页：
 
 - 「连接远程」：会话码、密码、连接状态；连接后显示远程画面、显示器切换、画质/帧率与延迟。
 - 「允许被控」：本机会话码/密码、启动/停止 `HostSession`、键鼠授权开关、平台提示。
-- 「设置」：relay 地址、设备名、画质、最大宽度、帧率、自动重连。
+- 「设置」：relay 地址、设备名、画质、最大宽度、帧率、自动重连、剪贴板文本同步（默认关闭）。
 
 已真实启动并截图：
 
@@ -207,21 +281,31 @@ E:\Codex\2026-11-28\f-codex\outputs\aurora-gui-share.png
 
 截图使用 `AURORA_MASK_SECRETS=1` 遮罩密码。被控页的「启动被控」已接真实 `HostSession`；不是旧版的占位按钮。
 
+### 11.2 服务端控制台与浏览器客户端
+
+- `/`、`/admin`：同源只读控制台，3 秒轮询；已在 Chromium/Edge 与 Firefox 161.0.1 真实浏览器验证渲染、uptime 刷新与 `2 / 2` host/controller 展示。
+- `/app`：同源浏览器 controller；已在 Edge 与 Firefox 161.0.1 上收到真实 `1600×900` JPEG 帧，Edge 额外验证鼠标移动、左键 down/up、Shift down/up 与 35 秒静置心跳。
+- 两个独立 Edge 实例同时打开控制台、两个 host + 桌面/浏览器两个 controller 并行会话已实测，`/api/status` 记录 `rooms=2, hosts=2, controllers=2`。
+- 浏览器客户端与桌面客户端互不影响；同一 host 同时只允许 1 个 controller，不支持同一 host 多 controller。
+
 ## 12. 性能与边界
 
 - 默认质量 72、最大宽度 1600、20 fps；本次 smoke 使用 1600 宽、20 fps。
-- 本次真实帧 `1600×900`、JPEG `224263` 字节。
-- 输入屏障延迟 `5/4/2/0/1/1 ms`，这是本机回环下的处理确认，不是公网端到端延迟。
+- `2026-12-04` 本轮真实 P2P smoke：显示器 `3840×2160`、`scale_factor=1.5`，输出 `1600×900` 帧，JPEG `174303` 字节（超过 2 个 60 KiB 分片，至少 3 片）。
+- 同一 smoke 的 P2P 统计：host `p2p_udp_datagrams_sent=784` / `received=84`，client `udp_sent=94` / `udp_received=909`，`p2p_frames>0`；`frame via_p2p=true`，证明真实屏幕帧走了 UDP P2P 而不是仅 relay。
+- 输入屏障延迟 `3/1/5/25/2/1 ms`，这是本机回环下的处理确认，不是公网端到端延迟。
 - WebSocket/TCP 队头阻塞在 MVP 中接受。
 - 单帧上限 8 MiB；帧队列有界。
-- 公网性能、丢包、弱网和长时间稳定性未测试。
+- P2P 的 QUIC 重传/拥塞控制与路径 MTU 发现由 Quinn 处理；跨公网真实 NAT、弱网、丢包与网络切换仍未验收，不能把本机回环数据当成公网性能结论。
 
 ## 13. 当前架构缺口
 
-1. 认证后的心跳超时与完整重连状态机未完成。
-2. 帧重组元数据一致性校验和 2 秒超时驱动未完成。
-3. 没有按房间/来源的密码失败限制。
-4. relay 无内置 TLS 终止，公网依赖反向代理。
-5. 多显示器只完成单屏实机验证。
-6. 剪贴板、文件传输、音频、录屏、托盘、自启、权限管理未实现。
-7. macOS/Linux 未实机验证。
+1. relay 无内置 TLS 终止，公网依赖反向代理；部署路径见 `DEPLOYMENT.md`。
+2. P2P 屏幕数据面已在本机回环真实跑通（QUIC + Noise + relay 自动回退），但跨公网真实 NAT/弱网未验收；没有 TURN，对称 NAT 可能无法直连，此时只能回退 relay。
+3. 多显示器只完成单屏实机验证。
+4. 剪贴板图片、文件传输、音频、录屏、托盘、自启、权限管理未实现。
+5. macOS/Linux 未实机验证。
+6. 跨公网/弱网/NAT 重连未测试。
+7. 浏览器客户端未接入 P2P，只支持 relay 数据面；浏览器也不支持剪贴板、文件传输和显示器选择。
+8. Safari 未实机验收；当前只实测 Chromium（Chrome/Edge）与 Firefox。
+9. 浏览器页面与 WASM 由 relay 同源提供；relay 被攻陷时可篡改前端资源，这是 Web 部署的信任边界。

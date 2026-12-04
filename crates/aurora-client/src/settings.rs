@@ -6,13 +6,15 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Settings {
     pub relay_url: String,
+    /// Empty disables the optional UDP P2P data plane.
+    pub p2p_server: String,
     pub display_name: String,
     pub quality: u8,
     pub max_width: u32,
     pub target_fps: u8,
     pub auto_reconnect: bool,
     pub allow_input: bool,
-    pub allow_clipboard: bool,
+    pub allow_clipboard_text: bool,
     pub start_host_on_launch: bool,
     pub dark_theme: bool,
 }
@@ -21,13 +23,14 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             relay_url: format!("ws://127.0.0.1:{}", aurora_proto::DEFAULT_PORT),
+            p2p_server: String::new(),
             display_name: default_device_name(),
             quality: 72,
             max_width: 1600,
             target_fps: 20,
             auto_reconnect: true,
             allow_input: true,
-            allow_clipboard: true,
+            allow_clipboard_text: false,
             start_host_on_launch: false,
             dark_theme: true,
         }
@@ -39,13 +42,15 @@ impl Settings {
         let Some(path) = settings_path() else {
             return Self::default();
         };
-        match std::fs::read(&path) {
+        let mut settings = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
                 log::warn!("settings ignored: {err}");
                 Self::default()
             }),
             Err(_) => Self::default(),
-        }
+        };
+        settings.clamp();
+        settings
     }
 
     pub fn save(&self) {
@@ -75,6 +80,7 @@ impl Settings {
         if self.relay_url.trim().is_empty() {
             self.relay_url = Self::default().relay_url;
         }
+        self.p2p_server = self.p2p_server.trim().to_string();
     }
 }
 
@@ -123,6 +129,7 @@ mod tests {
         assert!(settings.max_width >= 480);
         assert!(!settings.relay_url.trim().is_empty());
         assert!(!settings.display_name.trim().is_empty());
+        assert!(!settings.allow_clipboard_text);
     }
 
     #[test]
@@ -141,5 +148,11 @@ mod tests {
         assert_eq!(settings.target_fps, 1);
         assert!(!settings.relay_url.trim().is_empty());
         assert!(!settings.display_name.trim().is_empty());
+    }
+
+    #[test]
+    fn legacy_clipboard_flag_does_not_enable_text_sync() {
+        let settings: Settings = serde_json::from_str(r#"{"allow_clipboard":true}"#).unwrap();
+        assert!(!settings.allow_clipboard_text);
     }
 }

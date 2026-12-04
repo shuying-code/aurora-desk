@@ -6,6 +6,7 @@ use std::{
 
 use aurora_client::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
+    TransportStats,
 };
 use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
 
@@ -35,6 +36,12 @@ struct Args {
     password: String,
     output: PathBuf,
     timeout: Duration,
+    reconnect: bool,
+    marker: Option<PathBuf>,
+    quality: u8,
+    max_width: u32,
+    p2p: Option<String>,
+    require_p2p: bool,
 }
 
 impl Args {
@@ -47,6 +54,12 @@ impl Args {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("aurora-smoke-frame.png"));
         let mut timeout = Duration::from_secs(30);
+        let mut reconnect = false;
+        let mut marker = None;
+        let mut quality = 72_u8;
+        let mut max_width = 1280_u32;
+        let mut p2p = std::env::var("AURORA_P2P").ok();
+        let mut require_p2p = std::env::var_os("AURORA_REQUIRE_P2P").is_some();
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -56,6 +69,22 @@ impl Args {
                 "--code" => code = value("--code")?,
                 "--password" => password = value("--password")?,
                 "--output" => output = PathBuf::from(value("--output")?),
+                "--reconnect" => reconnect = true,
+                "--marker" => marker = Some(PathBuf::from(value("--marker")?)),
+                "--quality" => {
+                    quality = value("--quality")?
+                        .parse::<u8>()
+                        .map_err(|_| "--quality 必须是 20-95 的整数".to_string())?
+                        .clamp(20, 95);
+                }
+                "--max-width" => {
+                    max_width = value("--max-width")?
+                        .parse::<u32>()
+                        .map_err(|_| "--max-width 必须是整数".to_string())?
+                        .max(320);
+                }
+                "--p2p" => p2p = Some(value("--p2p")?),
+                "--require-p2p" => require_p2p = true,
                 "--timeout" => {
                     let secs = value("--timeout")?
                         .parse::<u64>()
@@ -65,9 +94,10 @@ impl Args {
                 "-h" | "--help" => {
                     println!(
                         "aurora-smoke --relay URL --code CODE [--password PASSWORD] \
-                         [--output FILE] [--timeout SECS]\n\
-                         也可通过 AURORA_RELAY / AURORA_CODE / AURORA_PASSWORD / \
-                         AURORA_SMOKE_OUTPUT 提供参数。"
+                         [--output FILE] [--timeout SECS] [--reconnect] [--marker FILE] \
+                         [--quality 20-95] [--max-width PX] [--p2p IP:PORT] [--require-p2p]\n\
+                         也可通过 AURORA_RELAY / AURORA_CODE / AURORA_PASSWORD / AURORA_P2P / \
+                         AURORA_REQUIRE_P2P / AURORA_SMOKE_OUTPUT 提供参数。"
                     );
                     std::process::exit(0);
                 }
@@ -80,12 +110,27 @@ impl Args {
         if password.is_empty() {
             return Err("缺少 --password 或 AURORA_PASSWORD".into());
         }
+        if require_p2p
+            && p2p
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none()
+        {
+            return Err("--require-p2p 需要同时提供 --p2p 或 AURORA_P2P".into());
+        }
         Ok(Self {
             relay,
             code,
             password,
             output,
             timeout,
+            reconnect,
+            marker,
+            quality,
+            max_width,
+            p2p,
+            require_p2p,
         })
     }
 }
@@ -109,17 +154,21 @@ async fn run() -> Result<(), String> {
         code: args.code.clone(),
         password: args.password.clone(),
         client_name: "Aurora Smoke".into(),
-        quality: 72,
-        max_width: 1280,
+        quality: args.quality,
+        max_width: args.max_width,
         target_fps: 15,
         input_enabled: true,
-        auto_reconnect: false,
+        allow_clipboard: false,
+        auto_reconnect: args.reconnect,
+        p2p_server: args.p2p.clone(),
     };
     let mut session = ControllerSession::connect(&tokio::runtime::Handle::current(), config);
     let deadline = tokio::time::Instant::now() + args.timeout;
     let mut connected = false;
     let mut monitor_info = None;
     let mut frame = None;
+    let mut transport = TransportStats::default();
+    let mut saw_p2p_frame = false;
 
     while tokio::time::Instant::now() < deadline {
         let event = tokio::time::timeout_at(deadline, session.events.recv())
@@ -152,17 +201,46 @@ async fn run() -> Result<(), String> {
                 return Err(format!("会话停止: {reason}"));
             }
             ControllerEvent::Status(ControllerStatus::Reconnecting { reason, .. }) => {
-                return Err(format!("连接中断: {reason}"));
+                println!("reconnecting: {reason}");
+                if !args.reconnect {
+                    return Err(format!("连接中断: {reason}"));
+                }
             }
             ControllerEvent::Frame(remote) => {
+                saw_p2p_frame |= remote.via_p2p;
                 frame = Some(remote);
-                break;
+                if !args.require_p2p || (saw_p2p_frame && transport.p2p_udp_datagrams_received > 0)
+                {
+                    break;
+                }
             }
             ControllerEvent::Notice(level, text) => {
                 println!("notice {level:?}: {text}");
             }
             ControllerEvent::Latency(ms) => println!("latency {} ms", ms),
             ControllerEvent::ClipboardText(_) => {}
+            ControllerEvent::Transport(stats) => {
+                println!(
+                    "transport p2p_active={} generation={} p2p_frames={} relay_frames={} \
+                     udp_sent={} udp_received={} p2p_bytes={} fallback={:?}",
+                    stats.p2p_active,
+                    stats.generation,
+                    stats.p2p_frames,
+                    stats.relay_frames,
+                    stats.p2p_udp_datagrams_sent,
+                    stats.p2p_udp_datagrams_received,
+                    stats.p2p_bytes_received,
+                    stats.fallback_reason
+                );
+                saw_p2p_frame |= stats.p2p_frames > 0;
+                transport = stats;
+                if frame.is_some()
+                    && (!args.require_p2p
+                        || (saw_p2p_frame && transport.p2p_udp_datagrams_received > 0))
+                {
+                    break;
+                }
+            }
             ControllerEvent::Status(_) => {}
         }
     }
@@ -170,26 +248,26 @@ async fn run() -> Result<(), String> {
     if !connected {
         return Err("未收到 Connected 状态".into());
     }
-    let frame = frame.ok_or_else(|| "未收到真实远程帧".to_string())?;
+    let mut frame = frame.ok_or_else(|| "未收到真实远程帧".to_string())?;
+    if args.require_p2p && !saw_p2p_frame {
+        return Err("配置了 --require-p2p，但未收到 UDP P2P 数据帧".into());
+    }
+    if args.reconnect {
+        let first = frame;
+        write_marker(args.marker.as_deref())?;
+        println!("first session frame seq={}", first.seq);
+        save_png(&args.output, &first)?;
+        let second = wait_for_reconnect(&mut session, deadline).await?;
+        println!("second session frame seq={}", second.seq);
+        frame = second;
+    }
     if frame.width == 0
         || frame.height == 0
         || frame.rgba.len() != (frame.width * frame.height * 4) as usize
     {
         return Err("远程帧尺寸或 RGBA 长度无效".into());
     }
-    if let Some(parent) = args.output.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|err| format!("创建输出目录失败: {err}"))?;
-        }
-    }
-    image::save_buffer(
-        &args.output,
-        &frame.rgba,
-        frame.width,
-        frame.height,
-        image::ColorType::Rgba8,
-    )
-    .map_err(|err| format!("保存 PNG 失败: {err}"))?;
+    save_png(&args.output, &frame)?;
 
     let before = cursor_position().unwrap_or_default();
     let monitor = monitor_info.ok_or_else(|| "未收到显示器信息".to_string())?;
@@ -273,6 +351,19 @@ async fn run() -> Result<(), String> {
     println!("frame size={}x{}", frame.width, frame.height);
     println!("frame monitor={}", frame.monitor_id);
     println!("jpeg bytes={}", frame.jpeg_bytes);
+    println!("frame via_p2p={}", frame.via_p2p);
+    println!(
+        "p2p active={} generation={} frames={} relay_frames={} udp_sent={} udp_received={} \
+         p2p_bytes_received={} fallback={:?}",
+        transport.p2p_active,
+        transport.generation,
+        transport.p2p_frames,
+        transport.relay_frames,
+        transport.p2p_udp_datagrams_sent,
+        transport.p2p_udp_datagrams_received,
+        transport.p2p_bytes_received,
+        transport.fallback_reason
+    );
     println!("elapsed ms={}", started.elapsed().as_millis());
     println!(
         "input cursor_before={before:?} cursor_after_pointer={after_pointer:?} \
@@ -297,6 +388,69 @@ async fn run() -> Result<(), String> {
     }
     println!("png={}", args.output.display());
     Ok(())
+}
+
+fn save_png(path: &std::path::Path, frame: &aurora_client::RemoteFrame) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| format!("创建输出目录失败: {err}"))?;
+        }
+    }
+    image::save_buffer(
+        path,
+        &frame.rgba,
+        frame.width,
+        frame.height,
+        image::ColorType::Rgba8,
+    )
+    .map_err(|err| format!("保存 PNG 失败: {err}"))
+}
+
+fn write_marker(path: Option<&std::path::Path>) -> Result<(), String> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| format!("创建标记目录失败: {err}"))?;
+        }
+    }
+    std::fs::write(path, b"first-frame\n").map_err(|err| format!("写入标记失败: {err}"))
+}
+
+async fn wait_for_reconnect(
+    session: &mut ControllerSession,
+    deadline: tokio::time::Instant,
+) -> Result<aurora_client::RemoteFrame, String> {
+    let mut saw_disconnect = false;
+    let mut saw_connected = false;
+    loop {
+        let event = tokio::time::timeout_at(deadline, session.events.recv())
+            .await
+            .map_err(|_| "等待断线重连超时".to_string())?
+            .ok_or_else(|| "控制器事件通道已关闭".to_string())?;
+        match event {
+            ControllerEvent::Status(ControllerStatus::Reconnecting { attempt, reason }) => {
+                saw_disconnect = true;
+                println!("reconnect attempt={attempt} reason={reason}");
+            }
+            ControllerEvent::Status(ControllerStatus::Connected { host, .. }) => {
+                if saw_disconnect {
+                    saw_connected = true;
+                    println!("reconnected host={host}");
+                }
+            }
+            ControllerEvent::Status(ControllerStatus::AuthFailed(reason)) => {
+                return Err(format!("重连认证失败: {reason}"));
+            }
+            ControllerEvent::Status(ControllerStatus::Stopped(reason)) => {
+                return Err(format!("重连期间会话停止: {reason}"));
+            }
+            ControllerEvent::Frame(frame) if saw_connected => return Ok(frame),
+            ControllerEvent::Notice(level, text) => println!("notice {level:?}: {text}"),
+            _ => {}
+        }
+    }
 }
 
 fn pick_target(

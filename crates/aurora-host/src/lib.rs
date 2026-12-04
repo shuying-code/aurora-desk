@@ -1,30 +1,41 @@
 pub mod capture;
 pub mod input;
 
-use std::time::{Duration, Instant};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
+use aurora_clipboard::ClipboardBridge;
+use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
-    decode_control, encode_host, generate_password, generate_session_code, normalize_code, now_ms,
-    redact_code, ControlMessage, HostMessage, MessageWire, MonitorInfo, ProtoError, QualityUpdate,
-    RelayClientMessage, RelayServerMessage, SecureSession, MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD,
-    PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
+    decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
+    normalize_code, now_ms, redact_code, ControlMessage, HostMessage, MessageWire, MonitorInfo,
+    ProtoError, QualityUpdate, RelayClientMessage, RelayServerMessage, SecureSession,
+    MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
 };
 use capture::{capture_jpeg, host_info, map_to_screen, CaptureTarget};
 use futures_util::{SinkExt, StreamExt};
 use input::InputInjector;
-use tokio::sync::watch;
+use rand::Rng;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{client::IntoClientRequest, Message},
     MaybeTlsStream, WebSocketStream,
 };
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const RECONNECT_BASE: Duration = Duration::from_secs(1);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
+const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
+const CONTROL_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
+const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
+const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct HostConfig {
@@ -38,6 +49,8 @@ pub struct HostConfig {
     pub target_fps: u8,
     pub allow_input: bool,
     pub allow_clipboard: bool,
+    /// Optional UDP rendezvous address. Empty/None keeps the relay-only path.
+    pub p2p_server: Option<String>,
 }
 
 impl Default for HostConfig {
@@ -53,6 +66,7 @@ impl Default for HostConfig {
             target_fps: 20,
             allow_input: true,
             allow_clipboard: false,
+            p2p_server: None,
         }
     }
 }
@@ -69,7 +83,27 @@ impl HostConfig {
             aurora_proto::validate_password(password)
                 .map_err(|_| anyhow!("密码至少 12 位，且不能全是数字或重复字符"))?;
         }
+        if let Some(server) = self.p2p_server.as_deref().map(str::trim) {
+            if !server.is_empty() {
+                server
+                    .parse::<SocketAddr>()
+                    .map_err(|_| anyhow!("P2P 服务地址必须是 IP:PORT"))?;
+            }
+        }
         Ok(())
+    }
+
+    pub fn p2p_endpoint(&self) -> Result<Option<SocketAddr>> {
+        let Some(server) = self.p2p_server.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if server.is_empty() {
+            return Ok(None);
+        }
+        server
+            .parse()
+            .map(Some)
+            .map_err(|_| anyhow!("P2P 服务地址必须是 IP:PORT"))
     }
 
     pub fn effective_code(&self) -> String {
@@ -98,7 +132,7 @@ pub enum HostStatus {
 
 pub struct HostSession {
     code: String,
-    password: String,
+    password: Zeroizing<String>,
     status: watch::Receiver<HostStatus>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -111,11 +145,12 @@ impl HostSession {
     pub fn start_on(runtime: &tokio::runtime::Handle, config: HostConfig) -> Result<Self> {
         config.validate()?;
         let code = config.effective_code();
-        let password = config.effective_password();
+        let password = Zeroizing::new(config.effective_password());
         let (status_tx, status) = watch::channel(HostStatus::Starting);
-        let task_config = config.clone();
+        let mut task_config = config.clone();
+        task_config.password = None;
         let task_code = code.clone();
-        let task_password = password.clone();
+        let task_password = Zeroizing::new(password.to_string());
         let task = runtime.spawn(async move {
             host_task(task_config, task_code, task_password, status_tx).await;
         });
@@ -132,7 +167,7 @@ impl HostSession {
     }
 
     pub fn password(&self) -> &str {
-        &self.password
+        self.password.as_str()
     }
 
     pub fn status_rx(&self) -> watch::Receiver<HostStatus> {
@@ -159,7 +194,7 @@ type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 async fn host_task(
     config: HostConfig,
     code: String,
-    password: String,
+    password: Zeroizing<String>,
     status: watch::Sender<HostStatus>,
 ) {
     let mut attempt = 0_u32;
@@ -167,7 +202,7 @@ async fn host_task(
         if attempt == 0 {
             set_status(&status, HostStatus::Starting);
         }
-        match serve_once(&config, &code, &password, &status).await {
+        match serve_once(&config, &code, password.as_str(), &status).await {
             Ok(()) => {
                 set_status(&status, HostStatus::Stopped);
                 return;
@@ -277,8 +312,18 @@ async fn serve_once(
             monitor_id: None,
         },
         allow_input: config.allow_input,
+        allow_clipboard: config.allow_clipboard,
     };
-    stream_loop(&mut session, &mut wire, &mut shared).await
+    let p2p_server = config.p2p_endpoint()?;
+    stream_loop(
+        &mut session,
+        &mut wire,
+        &mut shared,
+        p2p_server,
+        code,
+        password,
+    )
+    .await
 }
 
 struct SharedState {
@@ -286,6 +331,7 @@ struct SharedState {
     target: CaptureTarget,
     quality: QualityUpdate,
     allow_input: bool,
+    allow_clipboard: bool,
 }
 
 enum CaptureEvent {
@@ -297,10 +343,161 @@ enum CaptureEvent {
     Error(String),
 }
 
+enum P2pHostEvent {
+    Ready {
+        generation: u32,
+        local: SocketAddr,
+        remote: SocketAddr,
+    },
+    Stats(P2pDataStats),
+    Failed(String),
+    Ended(String),
+}
+
+struct P2pSender {
+    tx: mpsc::Sender<Vec<HostMessage>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct HostP2p {
+    sender: Option<P2pSender>,
+    attempted: bool,
+    active: bool,
+    generation: u32,
+    last_ack: Option<Instant>,
+    stats: P2pDataStats,
+    frames_sent: u64,
+    relay_frames_sent: u64,
+}
+
+fn spawn_p2p_host(
+    server: SocketAddr,
+    code: String,
+    password: String,
+    session_id: [u8; 32],
+    generation: u32,
+    mut frames: mpsc::Receiver<Vec<HostMessage>>,
+    events: mpsc::Sender<P2pHostEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut p2p = match accept_host(
+            server,
+            &code,
+            &password,
+            &session_id,
+            generation,
+            P2P_SETUP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(p2p) => p2p,
+            Err(error) => {
+                let _ = events
+                    .send(P2pHostEvent::Failed(format!("{error:#}")))
+                    .await;
+                return;
+            }
+        };
+        if events
+            .send(P2pHostEvent::Ready {
+                generation,
+                local: p2p.local_addr(),
+                remote: p2p.remote_addr(),
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut heartbeat =
+            tokio::time::interval(P2P_KEEPALIVE_INTERVAL.max(Duration::from_secs(2)));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        let mut stats_tick = tokio::time::interval(P2P_STATS_INTERVAL);
+        stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        stats_tick.tick().await;
+        let mut heartbeat_seq = 0_u64;
+        loop {
+            tokio::select! {
+                batch = frames.recv() => {
+                    let Some(batch) = batch else {
+                        p2p.close("host session ended");
+                        let _ = events
+                            .send(P2pHostEvent::Ended("host session ended".into()))
+                            .await;
+                        return;
+                    };
+                    for message in batch {
+                        if let Err(error) = p2p.send_message(&message).await {
+                            let _ = events.send(P2pHostEvent::Failed(format!("{error:#}"))).await;
+                            return;
+                        }
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    heartbeat_seq = heartbeat_seq.wrapping_add(1);
+                    let message = HostMessage::P2pHeartbeat {
+                        generation,
+                        seq: heartbeat_seq,
+                    };
+                    if let Err(error) = p2p.send_message(&message).await {
+                        let _ = events.send(P2pHostEvent::Failed(format!("{error:#}"))).await;
+                        return;
+                    }
+                }
+                _ = stats_tick.tick() => {
+                    if events.send(P2pHostEvent::Stats(p2p.stats())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn recv_p2p_event(events: &mut Option<mpsc::Receiver<P2pHostEvent>>) -> Option<P2pHostEvent> {
+    match events {
+        Some(events) => events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn fallback_host_p2p(
+    session: &mut SecureSession,
+    wire: &mut HostWire,
+    p2p: &mut HostP2p,
+    reason: &str,
+) -> Result<()> {
+    if let Some(sender) = p2p.sender.take() {
+        sender.task.abort();
+    }
+    p2p.last_ack = None;
+    let was_active = p2p.active;
+    p2p.active = false;
+    if was_active {
+        p2p.generation = p2p.generation.saturating_add(1);
+    }
+    let status = HostMessage::P2pStatus {
+        generation: p2p.generation,
+        active: false,
+        reason: reason.to_string(),
+    };
+    send_host(session, wire, &status).await?;
+    warn!(
+        generation = p2p.generation,
+        reason, "P2P data path fell back to relay"
+    );
+    Ok(())
+}
+
 async fn stream_loop(
     session: &mut SecureSession,
     wire: &mut HostWire,
     state: &mut SharedState,
+    p2p_server: Option<SocketAddr>,
+    code: &str,
+    password: &str,
 ) -> Result<()> {
     let mut injector = {
         let allow = state.allow_input;
@@ -317,13 +514,21 @@ async fn stream_loop(
     });
     let mut seq = 0_u64;
     let mut last_capture_error: Option<Instant> = None;
+    let mut last_control = Instant::now();
+    let mut liveness = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
+    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut p2p = HostP2p::default();
+    let mut p2p_events: Option<mpsc::Receiver<P2pHostEvent>> = None;
+    let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
+    p2p_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut clipboard = ClipboardBridge::start(state.allow_clipboard);
     loop {
         tokio::select! {
             capture = capture_rx.recv() => {
                 match capture {
                     Some(CaptureEvent::Frame { width, height, data }) => {
                         seq = seq.wrapping_add(1);
-                        send_frame(session, wire, seq, &state.target.monitor, width, height, data).await?;
+                        send_frame(session, wire, &mut p2p, seq, &state.target.monitor, width, height, data).await?;
                     }
                     Some(CaptureEvent::Error(err)) => {
                         if last_capture_error
@@ -354,7 +559,69 @@ async fn stream_loop(
                 let plain = session.open(&payload)
                     .map_err(|_| anyhow!("会话密文校验失败"))?;
                 let message = decode_control(&plain)?;
+                last_control = Instant::now();
                 match message {
+                    ControlMessage::P2pRequest { client_token } => {
+                        if p2p.attempted {
+                            let _ = send_host(
+                                session,
+                                wire,
+                                &HostMessage::P2pReject {
+                                    reason: "本次会话已尝试过 P2P".into(),
+                                },
+                            )
+                            .await;
+                        } else if let Some(server) = p2p_server {
+                            p2p.attempted = true;
+                            let mut host_token = [0_u8; 32];
+                            rand::thread_rng().fill(&mut host_token);
+                            let session_id =
+                                derive_p2p_session_id(code, &client_token, &host_token)?;
+                            let generation = p2p.generation.saturating_add(1).max(1);
+                            send_host(
+                                session,
+                                wire,
+                                &HostMessage::P2pAccept {
+                                    generation,
+                                    host_token,
+                                },
+                            )
+                            .await?;
+                            let (frame_tx, frame_rx) = mpsc::channel(4);
+                            let (event_tx, event_rx) = mpsc::channel(16);
+                            let task = spawn_p2p_host(
+                                server,
+                                code.to_string(),
+                                password.to_string(),
+                                session_id,
+                                generation,
+                                frame_rx,
+                                event_tx,
+                            );
+                            p2p.sender = Some(P2pSender {
+                                tx: frame_tx,
+                                task,
+                            });
+                            p2p_events = Some(event_rx);
+                            p2p.last_ack = None;
+                            info!(generation, "P2P setup started");
+                        } else {
+                            p2p.attempted = true;
+                            send_host(
+                                session,
+                                wire,
+                                &HostMessage::P2pReject {
+                                    reason: "被控端未配置 P2P 服务".into(),
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    ControlMessage::P2pAck { generation, .. } => {
+                        if p2p.active && generation == p2p.generation {
+                            p2p.last_ack = Some(Instant::now());
+                        }
+                    }
                     ControlMessage::RequestKeyframe => {}
                     ControlMessage::SetQuality(update) => {
                         apply_quality(state, &mut injector, &settings_tx, update)?;
@@ -424,8 +691,8 @@ async fn stream_loop(
                         }
                     }
                     ControlMessage::ClipboardText { text } => {
-                        if state.allow_input && text.len() <= MAX_TEXT_CLIPBOARD {
-                            let _ = text;
+                        if state.allow_clipboard && text.len() <= MAX_TEXT_CLIPBOARD {
+                            clipboard.set_text(text);
                         }
                     }
                     ControlMessage::ClipboardImage { .. } => {}
@@ -459,6 +726,75 @@ async fn stream_loop(
                         return Ok(());
                     }
                     ControlMessage::Hello { .. } => {}
+                }
+            }
+            event = recv_p2p_event(&mut p2p_events) => {
+                match event {
+                    Some(P2pHostEvent::Ready {
+                        generation,
+                        local,
+                        remote,
+                    }) => {
+                        p2p.active = true;
+                        p2p.generation = generation;
+                        p2p.last_ack = Some(Instant::now());
+                        send_host(
+                            session,
+                            wire,
+                            &HostMessage::P2pStatus {
+                                generation,
+                                active: true,
+                                reason: String::new(),
+                            },
+                        )
+                        .await?;
+                        info!(generation, %local, %remote, "P2P data path active");
+                    }
+                    Some(P2pHostEvent::Stats(stats)) => {
+                        p2p.stats = stats;
+                        info!(
+                            generation = p2p.generation,
+                            p2p_frames_sent = p2p.frames_sent,
+                            relay_frames_sent = p2p.relay_frames_sent,
+                            p2p_app_frames = stats.frames_sent,
+                            p2p_app_bytes = stats.bytes_sent,
+                            p2p_udp_datagrams_sent = stats.udp_datagrams_sent,
+                            p2p_udp_datagrams_received = stats.udp_datagrams_received,
+                            "P2P data stats"
+                        );
+                    }
+                    Some(P2pHostEvent::Failed(reason)) => {
+                        fallback_host_p2p(session, wire, &mut p2p, &reason).await?;
+                    }
+                    Some(P2pHostEvent::Ended(reason)) => {
+                        fallback_host_p2p(session, wire, &mut p2p, &reason).await?;
+                    }
+                    None => {
+                        p2p_events = None;
+                        if p2p.active || p2p.sender.is_some() {
+                            fallback_host_p2p(session, wire, &mut p2p, "P2P 数据通道已关闭")
+                                .await?;
+                        }
+                    }
+                }
+            }
+            _ = p2p_watchdog.tick() => {
+                if p2p.active && p2p_ack_expired(p2p.last_ack, Instant::now()) {
+                    fallback_host_p2p(session, wire, &mut p2p, "P2P 数据通道 4 秒无确认")
+                        .await?;
+                }
+            }
+            _ = liveness.tick() => {
+                if last_control.elapsed() > CONTROL_HEARTBEAT_TIMEOUT {
+                    return Err(anyhow!("控制端心跳超时：30 秒未收到控制消息"));
+                }
+            }
+            clipboard_event = clipboard.recv(), if clipboard.is_enabled() => {
+                match clipboard_event {
+                    Some(text) => {
+                        send_host(session, wire, &HostMessage::ClipboardText { text }).await?;
+                    }
+                    None => clipboard.shutdown(),
                 }
             }
         }
@@ -537,33 +873,90 @@ fn capture_worker(
 async fn send_frame(
     session: &mut SecureSession,
     wire: &mut HostWire,
+    p2p: &mut HostP2p,
     seq: u64,
     monitor: &MonitorInfo,
     width: u32,
     height: u32,
     data: Vec<u8>,
 ) -> Result<()> {
+    let timestamp_ms = now_ms();
+    let mut messages = frame_chunks(
+        seq,
+        monitor,
+        width,
+        height,
+        timestamp_ms,
+        p2p.generation,
+        &data,
+    )?;
+    if p2p.active {
+        if let Some(sender) = p2p.sender.as_ref() {
+            match sender.tx.try_send(messages) {
+                Ok(()) => {
+                    p2p.frames_sent = p2p.frames_sent.saturating_add(1);
+                    return Ok(());
+                }
+                Err(error) => {
+                    drop(error);
+                }
+            }
+        }
+        fallback_host_p2p(session, wire, p2p, "P2P 发送队列已满").await?;
+        messages = frame_chunks(
+            seq,
+            monitor,
+            width,
+            height,
+            timestamp_ms,
+            p2p.generation,
+            &data,
+        )?;
+    }
+    for message in messages {
+        send_host(session, wire, &message).await?;
+        tokio::task::yield_now().await;
+    }
+    p2p.relay_frames_sent = p2p.relay_frames_sent.saturating_add(1);
+    Ok(())
+}
+
+fn p2p_ack_expired(last_ack: Option<Instant>, now: Instant) -> bool {
+    last_ack
+        .map(|at| now.saturating_duration_since(at) > P2P_ACK_TIMEOUT)
+        .unwrap_or(true)
+}
+
+fn frame_chunks(
+    seq: u64,
+    monitor: &MonitorInfo,
+    width: u32,
+    height: u32,
+    timestamp_ms: u64,
+    generation: u32,
+    data: &[u8],
+) -> Result<Vec<HostMessage>> {
     let total = u32::try_from(data.len()).context("帧过大")?;
     let mut offset = 0_usize;
+    let mut chunks = Vec::new();
     while offset < data.len() {
         let end = (offset + MAX_FRAME_CHUNK).min(data.len());
-        let message = HostMessage::FrameChunk {
+        chunks.push(HostMessage::FrameChunk {
             seq,
+            generation,
             monitor_id: monitor.id,
             codec: aurora_proto::Codec::Jpeg,
             width,
             height,
-            timestamp_ms: now_ms(),
+            timestamp_ms,
             keyframe: true,
             total_len: total,
             offset: offset as u32,
             data: data[offset..end].to_vec(),
-        };
-        send_host(session, wire, &message).await?;
+        });
         offset = end;
-        tokio::task::yield_now().await;
     }
-    Ok(())
+    Ok(chunks)
 }
 
 async fn send_host(
@@ -799,5 +1192,41 @@ mod tests {
             key_event_log_fields(&aurora_proto::KeyEvent::Down { key: "KeyA".into() }),
             ("down", 0)
         );
+    }
+
+    #[test]
+    fn every_chunk_of_a_frame_shares_one_timestamp() {
+        let monitor = MonitorInfo {
+            id: 7,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+        };
+        let data = vec![0xAB; MAX_FRAME_CHUNK * 2 + 123];
+        let chunks = frame_chunks(42, &monitor, 1280, 720, 123_456, 0, &data).unwrap();
+        assert_eq!(chunks.len(), 3);
+        let mut assembler = aurora_proto::FrameAssembler::new();
+        let mut assembled = None;
+        for chunk in chunks {
+            if let HostMessage::FrameChunk { timestamp_ms, .. } = &chunk {
+                assert_eq!(*timestamp_ms, 123_456);
+            }
+            if let Some(frame) = assembler.push(chunk, 0).unwrap() {
+                assembled = Some(frame);
+            }
+        }
+        assert_eq!(assembled.unwrap().data, data);
+    }
+
+    #[test]
+    fn p2p_ack_timeout_is_four_seconds() {
+        let now = Instant::now();
+        let fresh = now.checked_sub(Duration::from_secs(3)).unwrap();
+        let stale = now.checked_sub(Duration::from_secs(5)).unwrap();
+        assert!(!p2p_ack_expired(Some(fresh), now));
+        assert!(p2p_ack_expired(Some(stale), now));
+        assert!(p2p_ack_expired(None, now));
     }
 }

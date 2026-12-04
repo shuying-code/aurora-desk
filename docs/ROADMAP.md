@@ -14,16 +14,20 @@
 
 ### 协议与密码学
 
-- [x] 固定协议版本 `1` 与消息枚举。
+- [x] 固定协议版本 `2` 与消息枚举（版本 1→2：新增 P2P 控制消息与 `FrameChunk.generation`，bincode 不兼容，已强制升版）。
 - [x] 会话码生成、规范化与字符集校验。
 - [x] 密码最低 12 字符、16 位自动生成、拒绝纯数字与低多样性密码。
 - [x] Argon2id PSK 派生与 `Zeroizing<[u8; 32]>`。
 - [x] `Noise_XXpsk3` 握手、密文往返、错误密码失败。
 - [x] `FrameChunk` 8 MiB 上限、60 KiB 分片、4 个 inflight 与重组。
+- [x] `FrameChunk.generation` 数据面代际、`FrameGate` 重复/旧代际/乱序分片丢弃。
+- [x] `P2pRequest` / `P2pAccept` / `P2pReject` / `P2pStatus` / `P2pHeartbeat` / `P2pAck` 控制消息。
+- [x] `derive_p2p_session_id(code, client_token, host_token)` 与 Noise prologue 绑定。
+- [x] P2P 握手 prologue 不匹配测试（错误 session id 不能完成 Noise）。
 - [x] 文件名净化、路径穿越拒绝、保留设备名、符号链接目标拒绝。
 - [x] relay 错误 JSON 无重复键，`Protocol(String)` 可往返。
-- [ ] `FrameAssembler` 校验同一 `seq` 的元数据一致性。
-- [ ] client 驱动 2 秒重组超时 `sweep`。
+- [x] `FrameAssembler` 校验同一 `seq` 的元数据一致性。
+- [x] client 驱动 2 秒重组超时 `sweep`。
 
 ### Relay
 
@@ -36,14 +40,33 @@
 - [x] 房间 12 小时寿命、无 controller 时 10 分钟空闲清理。
 - [x] 每连接按字节令牌桶（16 MiB/s，突发 24 MiB）。
 - [x] 2 MiB WebSocket 消息上限、768 KiB payload 上限。
-- [x] 5 个测试，包含真实 WebSocket 房间生命周期与双向转发。
-- [ ] 按房间码/来源统计的密码失败计数与锁定。
-- [ ] 单 IP 创建房间配额。
+- [x] 16 个测试，包含真实 WebSocket 房间生命周期、双向转发、`/health` P2P 状态、同源 HTML/CSS/JS/WASM 资源、`/api/status` 无秘密字段与 12 路并发状态请求。
+- [x] 按房间统计的加入尝试限流（60 秒 10 次）；relay 看不到 Noise 握手结果，尚不是密码失败专用计数。
+- [x] 按来源 IP 的加入尝试限流（60 秒 60 次）、活跃房间上限（8）与建房尝试配额（10 分钟 20 次）。
+- [x] 可选 `AURORA_TRUST_PROXY`：仅在可信反向代理后启用，按 `X-Real-IP`/`X-Forwarded-For` 最右值识别客户端。
 - [ ] relay 自身 TLS 终止；当前必须依赖反向代理。
+- [x] 同源只读 Web 控制台：`/`、`/admin`、`/api/status`，3 秒轮询、无 CDN、无秘密、窄屏可用。
+- [x] Chromium/Edge 与 Firefox 真实浏览器控制台验收；两个独立浏览器实例可同时打开。
+
+### P2P / NAT 打洞
+
+- [x] 新增 `aurora-p2p` crate：固定 29 字节 UDP 探测帧、JSON peer 回复、nonce 校验。
+- [x] UDP rendezvous 服务端：按会话码维护 host/controller endpoint，房间 120 秒过期、房间上限、按来源 IP 探测限流、畸形包丢弃。
+- [x] 打洞客户端与 `aurora-p2p-probe` CLI，同 socket 收发 punch 包，兼容 Windows `WSAECONNRESET`/`WSAEMSGSIZE`。
+- [x] `aurora-p2p-server` 独立进程；`aurora-relay` 可通过 `AURORA_P2P_BIND` 同进程启动，`/health` 返回 `p2p` 状态。
+- [x] 19 个自动测试；Windows 本机连续 3 轮双进程 `punch_ok`，并新增 QUIC + Noise 打洞后往返、错误 session id 拒绝、60 KiB 多 UDP datagram 分片测试。
+- [x] 基础 STUN Binding（RFC 5389）兼容：同一 UDP 端口返回 XOR-MAPPED-ADDRESS，无认证。
+- [ ] TURN/中继回退。
+- [x] 将屏幕数据面接入 P2P：打洞后的同一 UDP socket 交给 Quinn，QUIC 双向流承载 `FrameChunk`，每消息再经 Noise transport 加密并绑定 `session_id`。
+- [x] P2P 直连优先、失败自动回退 relay：P2P 建连/打洞/QUIC/Noise/数据任一步失败或 5 秒无有效数据（host 侧 4 秒无 ACK）自动回退；控制面始终走 relay。
+- [x] relay 与 P2P 双路径去重：generation 递增 + `FrameGate` 按 `(generation, seq, offset)` 丢弃重复/旧/乱序分片。
+- [x] 本机真实 smoke：1600×900、JPEG 174303 字节、多分片、`frame via_p2p=true`、UDP 计数 94/909；不是仅证明 relay 可用。
+- [~] 跨公网真实 NAT、弱网、网络切换和 TURN 未验收；对称 NAT 可能无法直连，只能回退 relay。
+- [ ] 浏览器客户端 P2P：当前 `/app` 只走 relay 数据面，桌面客户端才接入 UDP P2P。
 
 ### Host
 
-- [x] `aurora-host` CLI：`--relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --show-password`。
+- [x] `aurora-host` CLI：`--relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --clipboard --p2p --show-password`。
 - [x] 会话码生成与本地 stdout 掩码密码；完整密码仅 `--show-password` 显式输出，且不进入 tracing 日志。
 - [x] Noise responder 与 `Hello` / `Welcome`。
 - [x] `xcap` 真实显示器枚举、主屏选择。
@@ -55,7 +78,8 @@
 - [x] Windows 本机真实帧、鼠标和 `ShiftLeft` 注入验证。
 - [~] 多显示器选择：`monitor_id` 会切换目标，只有单屏实机验证。
 - [ ] 显示器热插拔、分辨率变化和负坐标多屏实机验收。
-- [ ] 认证后的链路健康超时判定。
+- [x] 认证后的链路健康超时判定（30 秒无控制消息终止会话）。
+- [x] 可选 `--p2p IP:PORT`：P2P 帧发送队列、2 秒心跳、4 秒 ACK 超时、回退后 generation 递增。
 
 ### Client / GUI
 
@@ -69,36 +93,53 @@
 - [x] GUI 真实启动、中文显示、暗色主题。
 - [x] 连接页与被控页截图，密码遮罩。
 - [x] `aurora-smoke` 真实帧保存与输入验证，失败非零退出。
-- [~] 自动重连：连接失败后的指数退避与重新握手已实现；认证后心跳超时未完成。
+- [x] `aurora-smoke --p2p` / `--require-p2p`：记录 `p2p_active/generation/p2p_frames/relay_frames/udp_datagrams`，要求至少一帧真实 P2P 数据。
+- [x] 自动重连：连接失败后的指数退避、重新握手与认证后心跳超时已实现；relay 重启后的完整重连已在 Windows 本机实测。
 - [ ] 连接后的远程画面 GUI 截图（当前真实帧证据为独立 PNG）。
-- [ ] GUI 密码输入缓冲区清零策略。
+- [x] GUI 密码输入缓冲区在断开和退出时清零；`HostSession` 密码副本使用 `Zeroizing<String>`。
+
+### 服务端界面与浏览器客户端
+
+- [x] `aurora-relay` 同源托管 `/`、`/admin`、`/app`、`/assets/*` 与 `/api/status`，所有资源内嵌、离线可运行、无外部 CDN。
+- [x] 服务端控制台只读、3 秒自动刷新，展示服务/版本/协议/运行时长/房间/host/controller/P2P 统计/最近活动；不显示密码、PSK、密钥或完整会话码。
+- [x] `aurora-web-core` WASM crate：复用 `aurora-proto` 的 snow Noise、Argon2id、bincode、`FrameGate`、`FrameAssembler`，导出裸 C ABI 给 `/app`。
+- [x] 浏览器 `/app` controller：真实 JPEG 显示、鼠标移动/点击/滚轮、键盘 down/up、8 秒 Ping/30 秒心跳。
+- [x] Rust 固定向量与 WASM 自检交叉验证：同一握手哈希 `f63f7294...e1dc92`，Rust 与 WASM 的 msg1/msg2/msg3 长度一致。
+- [x] Edge/Chromium 与 Firefox 161.0.1 的 `/app` 均收到真实 `1600×900` JPEG；Edge 额外验证真实键鼠注入与 35 秒静置不断线。
+- [x] 两个独立浏览器实例同时打开控制台；两个 host + 桌面/浏览器两个 controller 并行成功（`rooms=2 hosts=2 controllers=2`）。
+- [~] Safari 未实机验收；当前只承诺 Chromium 与 Firefox 实测结果。
+- [ ] 浏览器客户端 P2P（当前只支持 relay 数据面）。
+- [ ] 浏览器剪贴板、文件传输、显示器选择。
+- [ ] 同一 host 多 controller 并行（当前明确限制为 1）。
 
 ### 真实回环
 
 - [x] Windows 本机 relay + 真实 host 采集 + controller。
-- [x] 至少收到一帧真实 JPEG，尺寸为 `1600×900`。
-- [x] 鼠标真实移动 `(1995,1035) -> (409,317)`。
+- [x] 至少收到一帧真实 JPEG，尺寸为 `1280×720`。
+- [x] 鼠标真实移动 `(1340,948) -> (410,316)`。
 - [x] 可打印组合键 `Ctrl+C` 真实按下/抬起。
 - [x] `ShiftLeft` 真实按下/抬起。
 - [x] 错误密码在真实 relay 路径拒绝。
 - [x] 保存不含明文密码的回环证据与 GUI 截图。
-- [ ] relay 中断后的完整重连成功路径验收。
+- [x] relay 中断后的完整重连成功路径验收（`aurora-smoke --reconnect` + relay 进程重启）。
+- [x] 独立 `aurora-p2p-server` + relay + host + client 三进程 1600×900 P2P 数据面 smoke：`frame via_p2p=true`，UDP datagram 计数增长。
 
 ## P1：可用性与质量
 
-- [ ] 剪贴板文本同步，默认关闭。
+- [~] 剪贴板文本同步：双向 UTF-8、默认关闭、12 KiB 上限、独立阻塞线程；单测通过，待双机实机验收。
 - [ ] 剪贴板图片同步，限制尺寸与内存。
 - [ ] 文件传输：offer/accept/chunk/complete/cancel。
 - [ ] 文件临时写入、SHA-256 校验、原子改名、并发和空间限制。
 - [ ] 多显示器实机验证与坐标回归测试。
 - [ ] 基于队列/带宽的画质、分辨率、帧率自适应。
 - [ ] 变化区域或 tile 更新。
-- [ ] 连接质量与带宽统计。
-- [ ] 认证后心跳超时、网络切换与完整重连状态机测试。
+- [x] 连接质量与带宽统计（GUI 显示延迟、帧率、JPEG 大小与估算 Mbps）。
+- [~] 认证后心跳超时、relay 重启重连已测试；网络切换与跨公网/弱网重连未测试。
 - [ ] GUI 远程画面截图纳入固定验收流程。
 
 ## P2：产品化
 
+- [ ] 用户账号、设备目录、设备在线状态与连接同意/审批后台。
 - [ ] 音频传输。
 - [ ] 录屏。
 - [ ] 托盘图标与菜单。
@@ -129,8 +170,6 @@ cargo build --workspace --release --offline
 
 核心闭环已经能在 Windows 本机真实运行，但发布前至少还需：
 
-1. 补齐认证后心跳超时和完整重连验收。
-2. 消除剪贴板默认值与未实现状态的不一致。
-3. 增加按房间/来源的密码失败限制，或明确要求高熵密码并限制公网暴露。
-4. 明确 relay TLS 部署路径。
-5. 对 macOS/Linux 做目标平台实机验收，否则继续标注“未验证”。
+1. 按 `DEPLOYMENT.md` 做一次真实 `wss://` 反向代理验收。
+2. 对 macOS/Linux 做目标平台实机验收，否则继续标注“未验证”。
+3. 补跨越 NAT/弱网/网络切换的重连与心跳验收。

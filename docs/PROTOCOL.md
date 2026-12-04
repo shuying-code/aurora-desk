@@ -2,7 +2,7 @@
 
 本文固定 Aurora Desk `0.1.0` 的线上协议。字段、长度和顺序以 `crates/aurora-proto/src/lib.rs` 为准；本文区分已经实现的行为与仍未补齐的边界检查。
 
-协议版本：`1`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。
+协议版本：`2`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。
 
 ## 1. 连接与分层
 
@@ -23,7 +23,7 @@
 
 每个 WebSocket 文本消息承载一条完整的 relay JSON 消息。每个 `payload` 的 base64 解码结果承载一条完整的 Noise transport message，不对 Noise 消息做二次分片。应用层大对象（屏幕帧、文件块、剪贴板图片）在 Noise 明文内部使用自己的分片字段。
 
-当前 `MAX_WS_MESSAGE = 2 MiB`，`MAX_WIRE_PAYLOAD = 60 KiB`，relay 对单个 `payload` 的密文上限为 768 KiB。Noise 单条明文上限为 65535 字节，其中包含 AEAD 开销；应用层发送前必须保证 `plaintext.len() + 16 <= 65535`。`SecureSession::seal` 已执行该检查。
+当前 `MAX_WS_MESSAGE = 2 MiB`，`MAX_WIRE_PAYLOAD = 65,519` 字节（Noise 单条 65,535 字节上限减去 16 字节 AEAD 开销），relay 对单个 `payload` 的密文上限为 768 KiB。`SecureSession::seal` 已按 `MAX_WIRE_PAYLOAD` 执行明文上限检查。
 
 ## 2. Relay 外层 JSON
 
@@ -63,6 +63,109 @@
 房间规则：1 个 host + 1 个 controller。`create` 建立 host 房间；第二个 `create` 同一码必须冲突；`join` 必须在 host 已存在且 controller 位为空时成功。`leave` 或断线后释放对应席位；host 离开会移除房间并通知 controller，controller 离开会保留房间并通知 host。
 
 relay 已执行房间 12 小时寿命与“无 controller 时 10 分钟空闲”清理，清理任务每 30 秒运行一次。relay 还限制总房间数（默认 512，可由 `AURORA_MAX_ROOMS` 覆盖）和每连接消息速率。
+
+### 2.3 UDP rendezvous（P2P 打洞）
+
+这是独立于 WebSocket relay 的 UDP 服务协议，默认端口 `8766`。它只交换公网 UDP endpoint，不承载屏幕、控制消息、密码或 Noise 密钥。
+
+探测包固定 29 字节：
+
+| 偏移 | 长度 | 字段 | 说明 |
+| --- | --- | --- | --- |
+| 0 | 11 | magic | ASCII `AURORA-P2P1` |
+| 11 | 9 | code | 去掉连字符的会话码，字符集同 relay |
+| 20 | 1 | role | `1` = host，`2` = controller |
+| 21 | 8 | nonce | 大端 `u64`，每次客户端启动随机生成 |
+
+服务端从 UDP 源地址学习 `observed` endpoint，并维护 `code -> {host, controller}` 房间表。收到合法探测后回复一个 JSON 数据报（不换行、不压缩）：
+
+```json
+{"observed":"203.0.113.10:62000","role":"host","peer":"198.51.100.20:62001","expires_in_secs":120,"nonce":123456789}
+```
+
+- `observed`：服务端看到的发送方公网 UDP 地址。
+- `peer`：同房间另一角色的最新地址；对方尚未出现时为 `null`。
+- `nonce`：回显探测包 nonce，客户端据此丢弃过期或串话回复。
+- `expires_in_secs`：当前房间在无新探测时的剩余寿命，默认 120 秒。
+
+拿到 peer 后，双方从**同一个 UDP socket** 向对方发送打洞包：
+
+```text
+13 bytes: ASCII "AURORA-PUNCH1"
+```
+
+打洞包只是 NAT 穿透探测；真正的身份认证与机密性仍由 Noise 会话负责。服务端和打洞包都不提供加密，绝不能在这些 UDP 包上直接发送明文屏幕或控制数据。
+
+### 2.4 P2P 数据面（QUIC + Noise）
+
+打洞成功后，host/controller 把**同一个已打洞 UDP socket** 交给 Quinn，使用 ALPN `aurora-p2p-data/1` 建立一条 QUIC 双向流。QUIC 提供可靠有序流、重传、拥塞控制、路径 MTU 发现和 keep-alive；屏幕帧分片写入该流。QUIC 的 TLS 使用仓库内置静态自签证书，客户端明确跳过证书链/主机名校验——该证书不是信任锚，真正的认证来自内层 Noise。
+
+每条 P2P 应用消息的线上格式：
+
+```text
+QUIC stream
+  └─ u32 big-endian length
+     └─ Noise transport ciphertext
+        └─ bincode HostMessage (FrameChunk / P2pHeartbeat / ...)
+```
+
+P2P Noise 握手使用与 relay 相同的 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 与密码/会话码 PSK，但 prologue 为：
+
+```text
+"aurora-p2p-data/v1/" + session_id[32]
+```
+
+`session_id = SHA-256("aurora-p2p-session/v1" || code || client_token || host_token)[0..32]` 的精确域分隔以实现为准。`client_token` 与 `host_token` 只能通过 relay 的已认证 Noise 会话交换：
+
+```text
+ControlMessage::P2pRequest { client_token: [u8;32] }
+HostMessage::P2pAccept { generation: u32, host_token: [u8;32] }
+HostMessage::P2pReject { reason: String }
+HostMessage::P2pStatus { generation: u32, active: bool, reason: String }
+HostMessage::P2pHeartbeat { generation: u32, seq: u64 }
+ControlMessage::P2pAck { generation: u32, seq: u64 }
+```
+
+数据面规则：
+
+- 控制消息（键鼠、画质、剪贴板、Ping/Bye 等）始终走 relay；P2P 只承载屏幕 `FrameChunk` 与 `P2pHeartbeat`。
+- P2P 建连、打洞、QUIC、Noise 或数据任一步失败，或 5 秒无有效 P2P 数据（host 4 秒无 ACK），host 发送 `P2pStatus { active:false }` 并递增 generation，后续帧回到 relay；不允许降级为明文。
+- `FrameChunk.generation` 与 relay 共用同一 frame 序列空间。客户端 `FrameGate` 按 `(generation, seq, offset)` 丢弃重复、旧 generation、乱序分片；relay 与 P2P 双路径不会重复注入同一帧。
+- QUIC 的 `P2P_IDLE_TIMEOUT` 为 5 秒、keep-alive 1 秒；P2P 应用层心跳每 2 秒，host ACK 超时 4 秒，client 数据超时 5 秒。
+
+服务端约束：总房间数默认 1024（`AURORA_P2P_MAX_ROOMS`），房间 120 秒无探测后清理，按来源 IP 令牌桶限流（默认 40 突发、20 个/秒），畸形或超长 UDP 包静默丢弃。`aurora-relay` 设置 `AURORA_P2P_BIND` 时会在同一进程启动该服务；也可以独立运行 `aurora-p2p-server`。
+
+同一 UDP 端口还兼容 RFC 5389 的基础 STUN Binding 请求：识别 `0x0001` Binding Request 和 `0x2112A442` magic cookie，返回 `0x0101` Binding Success，并带 `XOR-MAPPED-ADDRESS` 属性。该实现没有 STUN 认证、MESSAGE-INTEGRITY、TURN Allocation 或中继能力，不能当作完整 STUN/TURN 服务。
+
+### 2.5 Relay HTTP 页面与浏览器客户端
+
+`aurora-relay` 同源提供以下 HTTP 资源，全部由二进制内嵌，不依赖外部 CDN：
+
+| 路径 | 内容 |
+| --- | --- |
+| `/`、`/admin` | 只读服务端控制台 HTML |
+| `/app` | 浏览器 controller HTML |
+| `/assets/app.css`、`/assets/app.js` | 控制台/客户端样式与 JS |
+| `/assets/aurora_core.wasm` | `aurora-web-core` 编译产物 |
+| `/api/status` | 只读状态 JSON，控制台每 3 秒轮询 |
+| `/api/info` | 原根 JSON（`service`/`protocol`/`websocket`） |
+| `/health` | 存活检查，可选返回 P2P 状态 |
+
+`/api/status` 只返回：`service`、`version`、`protocol`、`uptime_secs`、`rooms`、`max_rooms`、`hosts`、`controllers`、`last_activity_secs`、`p2p { enabled, rooms, max_rooms, probes, rejected, rate_limited }`。它不返回会话码、密码、PSK、密钥或房间成员详情。
+
+浏览器客户端复用与桌面 controller 完全相同的 relay 外层 JSON 和 Noise 消息格式：
+
+1. 浏览器通过 `WebSocket /ws` 发送 `join {code}`。
+2. 收到 `joined` 后，WASM 内调用与 Rust 相同的 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 作为 initiator，`msg1/msg2/msg3` 均 base64 后放进 `payload`。
+3. 握手完成后发送 `Hello`，处理 `Welcome`、`FrameChunk`、`Pong`、`Notice`、`Bye`；发送 `PointerMove`、`MouseButton`、`Wheel`、`Key`、`Ping`、`Bye`。
+4. `FrameChunk` 的 bincode 解码、`FrameGate` 去重、`FrameAssembler` 重组均在 WASM 内完成；JS 只负责 WebSocket、base64、JPEG Blob/Canvas 绘制和输入事件采集。
+
+安全约束：
+
+- 密码只在浏览器内用于 Argon2id 派生 PSK，不发送给 relay；PSK 与 Noise 密钥不出 WASM 内存边界。
+- 不得实现“relay 代理解密”或明文降级路径。
+- `Welcome` 必须校验 `version == 2` 且 `session_code` 归一化后与用户输入一致；否则拒绝会话。
+- 浏览器当前不支持 P2P，仅走 relay 密文转发；不实现剪贴板、文件传输、显示器选择。
 
 ## 3. 会话码与密码
 
@@ -131,7 +234,8 @@ sequenceDiagram
 - PSK 使用 `Builder::psk(3, &psk)` 装入第 3 个 PSK 位置。
 - 握手消息不额外套 bincode，每条握手消息直接作为一个 relay `payload`。
 - 握手完成后，每条 Noise transport message 对应一个 `payload`，明文是一条 bincode `ControlMessage` 或 `HostMessage`。
-- 协议版本必须为 `1`；`Hello.version` 与 `Welcome.version` 不匹配时应拒绝会话。
+- 协议版本必须为 `2`；`Hello.version` 与 `Welcome.version` 不匹配时应拒绝会话。
+- 浏览器客户端使用同一协议名、同一 PSK 派生参数，由 `aurora-web-core` 内嵌的 snow/Argon2id 实现完成握手；固定向量测试要求 Rust 与 WASM 的 `msg1/msg2/msg3` 长度、握手哈希和密文互解一致。不许手写一套近似协议或放宽握手校验。
 
 错误密码必须导致 Noise 握手失败。协议测试 `wrong_password_fails_the_handshake` 通过；Windows 本机真实 relay 路径也已验证错误密码无法建立会话、host 不会发送帧。不得把“UI 显示密码错误”当成唯一验证。
 
@@ -150,9 +254,11 @@ sequenceDiagram
 | `MouseButton` | `button`、`action` | 左/右/中键，按下或抬起 |
 | `Wheel` | `horizontal`、`vertical` | 滚轮增量 |
 | `Key` | `Text` / `Down` / `Up` | 文本输入或按键事件 |
-| `ClipboardText` | `text` | P1，未实现 |
+| `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
 | `ClipboardImage` | `width`、`height`、`rgba` | P1，未实现 |
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` | 见代码定义 | P1，未实现 |
+| `P2pRequest` | `client_token: [u8;32]` | 请求建立 P2P 数据面；token 只经 relay Noise |
+| `P2pAck` | `generation`、`seq` | 确认收到 P2P 帧/心跳，走 relay 控制面 |
 | `Ping` | `sequence` | 应用层保活 |
 | `Bye` | 无 | 正常结束 |
 
@@ -163,8 +269,13 @@ sequenceDiagram
 | 消息 | 关键字段 | 说明 |
 | --- | --- | --- |
 | `Welcome` | `version`、`host`、`session_code` | 握手后首个应用消息 |
+| `P2pAccept` | `generation`、`host_token: [u8;32]` | 接受 P2P 请求并绑定 session id |
+| `P2pReject` | `reason` | 拒绝 P2P，继续 relay |
+| `P2pStatus` | `generation`、`active`、`reason` | P2P 激活/回退状态 |
+| `P2pHeartbeat` | `generation`、`seq` | P2P 应用层心跳 |
 | `FrameChunk` | 见下文 | JPEG 帧分片 |
-| `ClipboardText` / `ClipboardImage` | P1 | 未实现 |
+| `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
+| `ClipboardImage` | P1 | 未实现 |
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` | P1 | 未实现 |
 | `Pong` | `sequence` | 对应 `Ping` |
 | `Notice` | `level`、`text` | 面向用户的提示，不得包含秘密 |
@@ -177,6 +288,7 @@ sequenceDiagram
 ```text
 FrameChunk {
     seq: u64,
+    generation: u32,
     monitor_id: u32,
     codec: Jpeg,
     width: u32,
@@ -191,22 +303,24 @@ FrameChunk {
 
 约束：
 
+- `generation = 0` 表示纯 relay；P2P 激活或回退后递增。旧 generation 的数据即使 `seq` 更大也必须丢弃。
 - `total_len` 必须大于 0 且不超过 8 MiB。
-- 单块 `data` 不超过 60 KiB；应用层按 `MAX_WIRE_PAYLOAD` 控制编码后的 Noise 明文大小。
+- 单块 `data` 不超过 60 KiB；编码后的整条 `HostMessage` 必须满足 `MAX_WIRE_PAYLOAD`。
 - 所有块必须按 `offset` 连续、从 0 开始；乱序或越界立即拒绝。
-- 同一 `seq` 的元数据必须一致；接收端应校验 `monitor_id`、分辨率、时间戳和 `keyframe` 不发生中途变化。当前 `FrameAssembler` 尚未校验该一致性，属于已知缺口。
+- 同一 `seq` 的元数据必须一致；`FrameAssembler` 已校验 `monitor_id`、编码格式、分辨率、时间戳、`keyframe` 和 `total_len` 中途不变，不一致立即拒绝。`timestamp_ms` 是整帧采集时间，host 必须为同一帧的所有分片复用同一个值。
 - 同一 controller 最多保留 4 个未完成帧；超过时丢弃最老的未完成帧。
-- 重组超时目标为 2 秒；超时帧必须清理。`FrameAssembler::sweep(now_ms, max_age_ms)` 已提供并有单测，但 `aurora-client` 尚未在连接循环中驱动它。
+- 重组超时为 2 秒；`aurora-client` 连接循环每 2 秒调用 `FrameAssembler::sweep` 清理过期未完成帧。
 - 完成条件是 `next_offset == total_len`；完成前不得把部分数据当作 JPEG 显示。
 
 ## 6. 保活与重连
 
 - relay 层 `ping` / `pong` 用于连接存活检测。
 - 应用层 `ControlMessage::Ping { sequence }` 与 `HostMessage::Pong { sequence }` 用于确认端到端会话仍在。
-- 目标超时：15 秒没有收到任何帧或 pong 时标记链路降级；30 秒无响应则断开重连。当前 `aurora-client` 每 8 秒发送应用层 ping，但尚未实现认证后的 30 秒超时判定。
+- 应用层心跳间隔 8 秒，认证后 30 秒未收到任何被控端消息则 controller 判定链路失效并进入重连。
+- host 同样在 30 秒未收到任何控制消息时终止当前会话并进入既有重试流程。
 - 重连必须重新执行完整 Noise 握手。不得复用旧 `TransportState`、旧 nonce 或旧会话密钥。
 - 重连后 controller 应发送 `Hello`，host 回 `Welcome`，然后 controller 发送 `RequestKeyframe`。
-- `aurora-client` 有连接失败后的指数退避重连与重新握手；host 最多重试 5 次。认证后的心跳超时判定、显式 relay `leave` 发送与完整会话状态清理仍未完成，不能把重连描述为完整可用。
+- `aurora-client` 有连接失败后的指数退避重连与重新握手；host 最多重试 5 次。认证后心跳超时已接入。Windows 本机已实测 relay 进程重启后的完整重连：host 重新创建房间、client 重新 join 并完成新的 Noise 握手，第二会话帧序号重新从 1 开始。跨公网/弱网重连仍未验收。
 
 ## 7. 文件与剪贴板边界
 
@@ -219,7 +333,7 @@ FrameChunk {
 - 不得跟随符号链接；候选路径若为符号链接必须拒绝或跳过。
 - 接收方必须先写入临时文件，校验长度与 SHA-256 后再原子改名。当前尚未实现传输流程。
 
-文本剪贴板上限 1 MiB；图片剪贴板为 RGBA。剪贴板可能包含密码、令牌和隐私内容，默认不应自动同步，必须由用户显式触发。
+文本剪贴板上限 12 KiB，随单条控制消息传输；图片剪贴板为 RGBA，未实现。剪贴板可能包含密码、令牌和隐私内容，默认关闭，必须由用户显式启用。
 
 ## 8. 中继可见性与限制
 
@@ -242,14 +356,26 @@ relay 当前限制：
 - 单条 WebSocket 消息不超过 2 MiB；
 - 单个 `payload` 密文不超过 768 KiB；
 - 每连接按字节令牌桶：16 MiB/s，突发 24 MiB；
+- 单房间 60 秒内最多 10 次加入尝试，超过后返回 `rate_limited`；
+- 按来源 IP 60 秒内最多 60 次加入尝试、最多 8 个活跃房间、10 分钟内最多 20 次建房尝试；`AURORA_TRUST_PROXY=1` 时使用可信代理提供的客户端 IP；
 - 总房间数默认 512，可由 `AURORA_MAX_ROOMS` 配置；
 - 房间寿命 12 小时，无 controller 时 10 分钟空闲清理。
 
-尚未实现的是按房间码/IP 统计的密码失败次数与锁定；现有令牌桶只限制连接级字节速率，不能替代暴力破解防护。
+仍未实现的是能区分“密码错误”的按来源 IP 失败次数统计与锁定、指数退避。relay 只看到密文，无法判断 Noise 握手结果；加入尝试限流可以降低在线猜测速率，但不能替代完整的暴力破解防护。
 
-## 9. 兼容性与变更规则
+## 9. 浏览器客户端兼容性
 
-- 协议版本为 `1`；任何不兼容的字段、顺序或握手变化都必须提升版本。
+- 浏览器 controller 必须实现的控制消息：`Hello`、`SetQuality`、`RequestKeyframe`、`PointerMove`、`MouseButton`、`Wheel`、`Key`、`Ping`、`Bye`、`P2pRequest`（一期不发）。
+- 浏览器 controller 必须处理的 host 消息：`Welcome`、`FrameChunk`、`Pong`、`Notice`、`Bye`；`P2pAccept/P2pReject/P2pStatus/P2pHeartbeat` 当前忽略。
+- 已实测：Edge/Chromium 与 Firefox 161.0.1 均能打开 `/app`，WASM 自检哈希一致，并收到真实 `1600×900` JPEG 帧（Firefox `169377` 字节、`frames=7`；Edge `169403` 字节、`frames>0`）。
+- Safari 未实机验收，当前不作兼容性承诺；`app.html` 不得写“Safari 可用”。
+- 同一 host 同时只允许 1 个 controller。桌面客户端与浏览器客户端可连接不同 host 组成两个独立会话并行运行。
+- 浏览器一期只支持 relay 数据面：无 P2P、无剪贴板、无文件传输、无显示器选择（默认 `monitors[0]`）。
+- WASM 与 JS 无法像 Rust 的 `Zeroizing` 一样保证内存清零；密码输入框在握手后清空，但不能把浏览器内存清零宣传成与桌面实现同等级别。
+
+## 10. 兼容性与变更规则
+
+- 协议版本为 `2`；任何不兼容的字段、顺序或握手变化都必须提升版本。
 - 新增可选字段必须评估 bincode 的兼容性；不能假设旧客户端会忽略未知字段。
 - 长度上限只能收紧或按版本切换，不能在未升版本时放宽到旧端无法处理的大小。
 - 文档与 `aurora-proto` 常量不一致时，以实现为准，并立即修正文档。

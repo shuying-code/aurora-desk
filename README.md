@@ -1,6 +1,6 @@
 # Aurora Desk
 
-Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应用同时提供「连接远程」「允许被控」「设置」三个入口。`0.1.0` 已在 Windows 本机跑通一条真实核心闭环：中继配对、被控端屏幕采集、JPEG 帧传输、主控端显示、键鼠回注和错误密码拒绝均有对应实现或可复现验证。
+Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应用同时提供「连接远程」「允许被控」「设置」三个入口。`0.1.0` 已在 Windows 本机跑通一条真实核心闭环：中继配对、被控端屏幕采集、JPEG 帧传输、主控端显示、键鼠回注和错误密码拒绝均有对应实现或可复现验证。服务端由 `aurora-relay`（WebSocket 中继 + 同源 Web 控制台 + 浏览器客户端）和 `aurora-p2p-server`（UDP rendezvous/打洞服务）组成；屏幕数据面支持 P2P 直连优先，失败自动回退 relay。
 
 这不是生产版，也不是“完整支持 Windows/macOS/Linux”。当前真实实机验证只在 Windows 完成；macOS 和 Linux 只保留了跨平台代码路径，尚未验收。
 
@@ -9,10 +9,54 @@ Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应�
 - 单应用三页：`连接远程`、`允许被控`、`设置`；`允许被控`页已接 `HostSession`，可直接启动真实采集与共享。
 - 被控端使用 `xcap` 采集真实显示器，缩放后编码为 JPEG，经 `FrameChunk` 分片发送。
 - 中继使用 WebSocket `/ws`，只转发 Noise 密文；有房间配对、1 host + 1 controller 限制、房间寿命/空闲清理、消息大小上限和连接级令牌桶限流。
+- UDP rendezvous 服务：按会话码交换双方公网 UDP endpoint，支持 UDP 打洞探测、房间 120 秒过期、按来源 IP 探测限流和房间数上限；同一 UDP 端口兼容标准 STUN Binding（XOR-MAPPED-ADDRESS），只交换地址，不接触屏幕内容或密钥。
+- P2P 屏幕数据面：打洞成功后把同一 UDP socket 交给 Quinn，屏幕帧经 QUIC 可靠有序流传输；每条应用消息仍在 QUIC 之上经 Noise transport 加密并绑定 `session_id`。P2P 失败或 5 秒无数据自动回退 relay，`FrameGate` 按 generation/seq/offset 去重。
+- 服务端 Web 控制台：relay 同源提供 `/`、`/admin` 只读面板和 `/api/status` 只读状态接口，每 3 秒自动刷新；展示服务版本、运行时长、房间/在线 host/controller、P2P rooms/probes/rejected/rate_limited 与最近活动，不显示密码、PSK、密钥或完整会话码。
+- 浏览器客户端：relay 同源提供 `/app`，浏览器内通过 WASM 复用 `aurora-proto` 的 `Noise_XXpsk3`、Argon2id 与 bincode，作为 controller 显示真实 JPEG 画面并回传鼠标/键盘；密码只进入浏览器 WASM，绝不发送给 relay。浏览器一期只走 relay 数据面，桌面客户端才支持 P2P。
 - 主控端完成 Noise initiator 握手、GUI 显示真实远端画面，并把鼠标、滚轮、键盘事件回传给被控端。
 - `enigo` 在 Windows 上完成真实鼠标移动和 Shift 按下/抬起验证；不是只记录事件的测试后端。
 - 会话码只负责寻址；密码独立生成，自动密码 16 位、最低 12 位，拒绝纯数字和低多样性密码。
 - `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 端到端加密；PSK 由密码和会话码经 Argon2id 派生，relay 不持有密码或 PSK。
+- 文本剪贴板双向同步已接入（默认关闭，12 KiB 上限，独立阻塞线程）；图片与文件剪贴板未实现。
+
+## 服务端组成
+
+Aurora Desk 现在有可运行的“向日葵式核心服务端”，但不是完整云控制台：
+
+| 服务 | 入口 | 作用 | 状态 |
+| --- | --- | --- | --- |
+| `aurora-relay` | `ws://.../ws`、`/health`、`/`、`/admin`、`/app`、`/api/status`、`/assets/*` | 房间配对、1 host + 1 controller、Noise 密文转发、限流与清理；同源只读控制台与浏览器客户端 | 已实现并实测 |
+| `aurora-p2p-server` | UDP `0.0.0.0:8766` | 交换双方公网 UDP endpoint、基础 STUN Binding、辅助 NAT 打洞；打洞后可承载 QUIC + Noise 屏幕数据面 | 已实现；同机 1600×900 P2P 数据面实测，跨公网 NAT 待验收 |
+| relay 内嵌 P2P | `AURORA_P2P_BIND` | 一个进程同时提供 WebSocket relay 与 UDP rendezvous | 已实现，`/health` 返回 `p2p` 状态 |
+
+不包含：账号体系、设备目录/在线状态、连接审批后台、TURN 中继、多租户云管理、安装包分发。Web 控制台是只读运行面板，不是账号/设备管理后台。详细边界见 [ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [ROADMAP.md](docs/ROADMAP.md)。
+
+## 服务端控制台与浏览器客户端
+
+relay 进程内置同源 Web 资源，不依赖外部 CDN 或外部服务，离线环境可直接使用：
+
+| 路径 | 用途 |
+| --- | --- |
+| `http://<relay>/` 或 `http://<relay>/admin` | 只读服务端控制台，3 秒轮询 `/api/status` |
+| `http://<relay>/app` | 浏览器 controller：输入 relay、会话码、密码连接远程桌面 |
+| `http://<relay>/api/status` | 只读 JSON 状态接口，供控制台轮询 |
+| `http://<relay>/health` | 存活与可选 P2P 状态 |
+| `http://<relay>/api/info` | 原根 JSON（服务名/协议版本） |
+
+控制台只展示服务名、版本、协议版本、运行时长、房间数/上限、活跃 host/controller、P2P rooms/probes/rejected/rate_limited 与最近活动时间。它不读取、不展示密码、PSK、密钥或完整会话码；所有动态文本使用 `textContent`，不使用 `innerHTML`。多个浏览器实例可同时打开，各自独立轮询。
+
+浏览器客户端在自身页面内完成 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 握手与传输加解密，密码经 Argon2id 派生 PSK 后只留在浏览器内存；relay 仍只转发 Noise 密文，无法解密画面或输入。WASM 核心可离线重建：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
+```
+
+当前浏览器客户端限制：
+
+- 只支持 relay 数据面，浏览器 P2P 未实现；桌面客户端才支持 UDP P2P。
+- 同一 host 同一时刻仍只允许 1 个 controller；不支持同一 host 多 controller 并行。
+- 浏览器版本不提供剪贴板、文件传输和显示器选择；默认使用首个显示器。
+- 已在 Windows 上实测 Chromium（Edge）与 Firefox 的控制台和浏览器客户端；Firefox 客户端也收到真实 `1600×900` JPEG 帧。Safari 未实机验收，不作兼容性承诺。
 
 ## 状态分层
 
@@ -20,63 +64,95 @@ Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应�
 
 | 范围 | 说明 |
 | --- | --- |
-| `aurora-proto` 协议与密码学 | 14 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、帧重组、路径净化等 |
-| relay 房间与转发 | 6 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流 |
-| host 采集/编码/输入映射/CLI | 13 个测试，包含负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、按键日志脱敏、密码掩码和密码来源互斥 |
-| client 设置/输入/传输 | 9 个测试，覆盖设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、relay URL |
-| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`、`cargo fmt --all -- --check` 均通过 |
+| `aurora-proto` 协议与密码学 | 20 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、P2P session id、FrameGate 代际去重、帧重组与元数据一致性、路径净化等 |
+| relay 房间、转发与 Web 服务 | 16 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、默认回环绑定与非回环告警、可选 P2P 健康状态、同源 HTML/CSS/JS/WASM 资源、`/api/status` 不泄漏秘密、12 个并发状态请求 |
+| `aurora-p2p` rendezvous、STUN、打洞与 QUIC 数据面 | 19 个测试，覆盖探测帧编解码、房间配对、nonce 换代、房间过期、房间上限、按 IP 限流（含畸形包消耗令牌）、畸形/超长 UDP 包拒绝、STUN Binding（IPv4/IPv6）、UDP punch 双向收包与 Windows UDP 错误处理、打洞后 QUIC + Noise 往返、错误 session id 拒绝、60 KiB 多 datagram 分片 |
+| `aurora-clipboard` 文本剪贴板桥接 | 1 个测试，覆盖空文本、超限文本与 12 KiB 边界 |
+| host 采集/编码/输入映射/CLI | 15 个测试，包含负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、整帧分片时间戳一致、按键日志脱敏、密码掩码、密码来源互斥、P2P ACK 超时 |
+| client 设置/输入/传输 | 15 个测试，覆盖设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、心跳超时判定、P2P 失败/超时回退、双路径去重、剪贴板旧配置迁移、relay URL、Welcome 版本/会话码校验 |
+| `aurora-web-core` 浏览器 WASM 加密核心 | 3 个测试，覆盖 Rust/WASM 固定向量、Noise 握手与 Hello/Welcome/多分片 JPEG/鼠标控制互通、原生 RNG 桥接 |
+| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（89/89）、`cargo fmt --all -- --check` 均通过 |
 
 ### 已在 Windows 本机真实回环验证
 
 - relay 监听 `127.0.0.1:18765`，host 采集到 `id=65537`、`3840×2160`、`scale_factor=1.5` 的显示器。
-- 控制端收到真实 `1600×900` JPEG 帧，大小 `224263` 字节；保存的远端帧 PNG 为 `1600×900`。
-- 输入往返屏障延迟记录为 `5 ms / 4 ms / 2 ms / 0 ms / 1 ms / 1 ms`。
-- 鼠标真实移动 `(1995,1035) -> (409,317)`，`moved=true`；`ShiftLeft` 按下 `key_injected=true`，抬起 `key_released=true`。
+- 控制端收到真实 `1280×720` JPEG 帧；基础回环为 `45215` 字节，relay 重启验收中为 `127051` 字节，保存的远端帧 PNG 均为 `1280×720`。
+- 输入往返屏障延迟记录为 `3 ms / 2 ms / 5 ms / 0 ms / 1 ms / 1 ms`。
+- 鼠标真实移动 `(1340,948) -> (410,316)`，`moved=true`；`ShiftLeft` 按下 `key_injected=true`，抬起 `key_released=true`。
 - 可打印组合键真实生效：`Ctrl+C` 的 `ctrl_c_down=true`、`ctrl_c_released=true`。
 - host 日志确认 pointer、mouse button、key Down/Up 均已注入，且只记录 `kind` 与字符数，不写按键文本。
 - GUI 已真实启动并截图；截图密码用 `AURORA_MASK_SECRETS=1` 遮罩。截图是连接页/被控页，真实远端帧由 smoke 单独保存。
+- relay 重启重连实测：首帧 seq=1 后杀掉 relay 并重启，controller 记录 `reconnect attempt=1/2`，重新 Noise 握手成功，host 与 controller 均自动恢复，第二会话收到 `1280×720`、JPEG `127051` 字节的新帧（新会话 seq 重新从 1 开始）。
+- P2P 数据面本机实测：独立 `aurora-p2p-server` + relay + host + smoke 三进程，输出 `1600×900` 帧、JPEG `174303` 字节（至少 3 个 60 KiB 分片），`frame via_p2p=true`，client UDP 计数 `sent=94 / received=909`，host `p2p_udp_datagrams_sent=784 / received=84`。
+- 服务端控制台真实浏览器实测：Chromium/Edge 与 Firefox 161.0.1 均打开 `/admin`，确认服务名 `aurora-desk-relay`、协议 `v2`、uptime 自动刷新、P2P 面板存在、无房间码泄漏、无 console error；两个独立 Edge 实例同时打开时均可显示 `2 / 2` host/controller。Firefox 161.0.1 的 `/app` 客户端也完成 WASM 自检并收到 `1600×900`、JPEG `169377` 字节真实帧。
+- 浏览器客户端真实三端实测：relay + host + Edge `/app`，收到 `1600×900`、JPEG `169403` 字节真实帧；鼠标移动改变系统光标，左键 down/up 与 Shift down/up 被 `GetAsyncKeyState` 确认真实注入；页面打开后静置 35 秒仍保持连接且帧数持续增长，无 console error。
+- 多客户端并行实测：两个 host + 两个 controller（桌面 `aurora-smoke` + 浏览器 `/app`）同时在线，`/api/status` 返回 `rooms=2, hosts=2, controllers=2`；桌面会话保存 `1280×720` PNG，浏览器会话收到 `1600×900`、JPEG `169477` 字节帧；两个独立 admin 浏览器实例同时看到 `2 / 2`。
 
 ### 已实现但仅代码/单测，未跨平台实机
 
 - macOS 和 Linux 的 `xcap`/`enigo` 路径；未做 macOS/Linux 实机验证，不能写成“已支持”。
 - 多显示器选择逻辑已接通：`QualityUpdate.monitor_id` 会切换采集目标；本机只有 1 台显示器，未做多屏实机验收。
 - 客户端 `wss://` + rustls 证书校验路径；relay 自身没有 TLS 终止，公网必须放在 TLS 反向代理后。
-- relay 断线后的连接级重连：host 最多尝试 5 次、client 指数退避并重新握手；认证后的心跳超时判定仍需补齐。
+- 文本剪贴板同步：代码、单测与编译通过；同机回环共享系统剪贴板，跨机双端同步尚未实机验收。
+- 按来源 IP 的建房/加入限流已实现并自动测试；但 relay 看不到 Noise 握手结果，不能做“密码失败专用”计数。
+- UDP rendezvous + 打洞协议：同机回环用真实进程验证双向 `punch_ok`；尚未做跨公网 NAT 实测，也没有 TURN 中继回退。
+- P2P 数据面：屏幕流已能走打洞后的 QUIC over UDP，并在失败/超时时回退 relay；跨公网真实 NAT、弱网、网络切换与 TURN 未验收。
 
 ### 未实现
 
-- 剪贴板同步、文件传输、音频、录屏、托盘、开机自启、权限管理。
-- 按房间码/来源统计的在线密码失败限速或锁定；当前只有每连接令牌桶，不是密码尝试锁定。
+- 剪贴板图片、文件传输、音频、录屏、托盘、开机自启、权限管理。
+- 用户账号、设备目录、设备在线状态、连接同意/权限审批后台。
+- TURN/中继回退、跨公网 NAT 穿透验收（基础 STUN Binding 已兼容，不等于完整 STUN/TURN 服务）。
+- P2P 的跨公网真实 NAT/弱网验收；本机回环不能代表公网直连成功，对称 NAT 没有 TURN 时只能回退 relay。
+- 按来源 IP 统计的在线密码失败锁定；当前只能按连接、房间和来源 IP 对“加入尝试”限流，无法区分密码正确与否。
 - tile/变化区域差分；当前每帧发送整帧 JPEG。
 - macOS 屏幕录制/辅助功能授权的自动引导；Linux Wayland portal 适配。
 - 安装包、代码签名、公证、自动更新。
 
 ## 最近验证
 
-核对日期：`2026-11-28`，Windows 11 `10.0.26200`，Rust `1.97.1`。
+核对日期：`2026-12-04`，Windows 11 `10.0.26200`，Rust `1.97.1`。
 
 ```text
 cargo check --workspace --offline
   -> 通过；仅本机 LNK4044 链接器选项警告，0 个项目代码警告
 
 cargo test --workspace --offline
-  -> 全部通过：proto 14、relay 6、host 13、client 9（42/42）
+  -> 全部通过：proto 20、relay 16、p2p 19、clipboard 1、host 15、client 15、web-core 3（89/89）
 
 cargo fmt --all -- --check
   -> 通过
+
+cargo build --workspace --release --offline
+  -> 通过
 ```
 
-真实回环证据：
+UDP rendezvous 本机验收（`2026-12-04`）：独立 `aurora-p2p-server` + 两个真实 `aurora-p2p-probe` 进程连续 3 轮双端 `punch_ok`；relay 设置 `AURORA_P2P_BIND` 后 `/health` 的 `p2p.rooms/probes` 正常增长。该结果只覆盖同机 UDP 回环，不代表真实 NAT 穿透。
+
+P2P 屏幕数据面三进程 smoke（`2026-12-04`）：独立 `aurora-p2p-server` + relay + host + `aurora-smoke --require-p2p`，真实输出 `1600×900` 帧、JPEG `174303` 字节、`frame via_p2p=true`，client UDP 计数 `sent=94 / received=909`，host `p2p_udp_datagrams_sent=784 / received=84`。证据见下方文件。
+
+浏览器与多客户端验收（`2026-12-04`）：Edge `/app` 收到 `1600×900`、JPEG `169403` 字节帧；Firefox `/app` 收到 `169377` 字节帧；`aurora-web-core` WASM 固定向量哈希与 Rust 侧一致（`f63f7294...e1dc92`）；两个独立 admin 浏览器实例同时打开并刷新；两个 host + 桌面/浏览器两个 controller 并行成功，`/api/status` 记录 `rooms=2, hosts=2, controllers=2`。
+
+真实回环证据（`2026-12-04` 本轮）：
 
 ```text
-E:\Codex\2026-11-28\_coord\artifacts\aurora-desk\s1-final-6\evidence.txt
-E:\Codex\2026-11-28\_coord\artifacts\aurora-desk\s1-final-6\aurora-remote-frame.png
-E:\Codex\2026-11-28\f-codex\outputs\aurora-gui-connect.png
-E:\Codex\2026-11-28\f-codex\outputs\aurora-gui-share.png
-E:\Codex\2026-11-28\_coord\artifacts\aurora-desk\s1-final-6\aurora-remote-frame.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-smoke-evidence-2026-12-04.txt
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-smoke-frame-2026-12-04.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-reconnect-evidence-2026-12-04.txt
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-reconnect-frame-2026-12-04.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-evidence-2026-12-04.txt
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-data-smoke-2026-12-04.txt
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-data-frame-2026-12-04.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-admin-chromium-2026-12-04.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-admin-firefox-2026-12-04.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-browser-client-frame-2026-12-04.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-browser-client-firefox-2026-12-04.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-multi-client-evidence-2026-12-04.json
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-admin-instance1-2026-12-04.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-admin-instance2-2026-12-04.png
 ```
 
-源码快照（无 `.git`）由 `coord.py snapshot` 生成，哈希写入 `s1-final-6/evidence.txt` 与 QA 交接单。
+上一轮源码快照（无 `.git`）由 `coord.py snapshot` 生成，哈希写入 `s1-final-6/evidence.txt` 与 QA 交接单；本轮改动后需重新生成快照。
 
 ## 架构
 
@@ -85,9 +161,12 @@ flowchart LR
     C["Controller GUI<br/>连接远程"] -->|"WebSocket + JSON<br/>Create / Join / Payload"| R["Aurora Relay<br/>只转发密文"]
     H["Host<br/>xcap 采集 + enigo 注入"] -->|"WebSocket + JSON<br/>Create / Join / Payload"| R
     C <-->|"Noise XXpsk3<br/>端到端加密"| H
+    C <==>|"QUIC over punched UDP<br/>+ Noise 加密（P2P 优先）"| H
+    C -.->|"UDP rendezvous / punch"| P["aurora-p2p-server"]
+    H -.->|"UDP rendezvous / punch"| P
 ```
 
-relay 负责房间配对和密文转发，不参与 Noise 握手。controller 与 host 在 relay 之上完成 Noise 握手，之后每个 `payload` 是一条完整的 Noise transport message。详细契约见 [PROTOCOL.md](docs/PROTOCOL.md)。
+relay 负责房间配对和密文转发，不参与 Noise 握手。controller 与 host 在 relay 之上完成 Noise 握手，之后每个 `payload` 是一条完整的 Noise transport message。双方配置 P2P 后，打洞成功时屏幕帧走 QUIC over UDP，每条应用消息仍在 QUIC 之上经 Noise transport 加密；控制消息始终走 relay。P2P 失败或超时自动回退 relay，详细契约见 [PROTOCOL.md](docs/PROTOCOL.md)。
 
 运行顺序：
 
@@ -118,16 +197,41 @@ $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 cargo check --workspace --offline
 cargo test --workspace --offline
 cargo fmt --all -- --check
+cargo build --workspace --release --offline
 ```
+
+### 本机 UDP rendezvous / 打洞验收
+
+独立启动 P2P 服务端（默认 `0.0.0.0:8766`；本机验收建议绑回环）：
+
+```powershell
+$env:AURORA_P2P_BIND = '127.0.0.1:18766'
+$env:AURORA_P2P_MAX_ROOMS = '8'
+cargo run -p aurora-p2p --bin aurora-p2p-server --release --offline
+```
+
+另开两个终端，用同一会话码分别模拟 host 与 controller：
+
+```powershell
+cargo run -p aurora-p2p --bin aurora-p2p-probe --release --offline -- `
+  --server 127.0.0.1:18766 --code ABC-DEF-GHJ --role host --timeout 10
+
+cargo run -p aurora-p2p --bin aurora-p2p-probe --release --offline -- `
+  --server 127.0.0.1:18766 --code ABC-DEF-GHJ --role controller --timeout 10
+```
+
+两端都应打印 `local=... observed=... peer=...` 和 `punch_ok source=...`。这只证明 rendezvous 与 UDP 打洞探测可用，不代表屏幕流已经走 P2P。relay 也可以同进程启动该服务：设置 `AURORA_P2P_BIND=0.0.0.0:8766` 后，`/health` 的 `p2p` 字段会显示房间与探测计数。
 
 ### 本机 relay + host + smoke 回环
 
-终端 1，启动 relay。relay 读取 `AURORA_BIND`，没有 `--bind` 参数：
+终端 1，启动 relay。relay 读取 `AURORA_BIND`、`AURORA_MAX_ROOMS`、`AURORA_TRUST_PROXY`，没有 `--bind` 参数：
 
 ```powershell
 $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 $env:AURORA_BIND = '127.0.0.1:18765'
 $env:AURORA_MAX_ROOMS = '32'
+# 仅当 relay 只接受可信反向代理访问时再设置；用于按真实客户端 IP 限流
+# $env:AURORA_TRUST_PROXY = '1'
 cargo run -p aurora-relay --offline
 ```
 
@@ -137,6 +241,8 @@ cargo run -p aurora-relay --offline
 $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 '<配对密码>' | cargo run -p aurora-host --offline -- --relay ws://127.0.0.1:18765 --password-stdin --quality 72 --max-width 1600 --fps 20
 ```
+
+剪贴板文本同步默认关闭；需要时给 host 加 `--clipboard`，并在 GUI「设置」中启用「允许剪贴板文本同步」。单条文本上限 12 KiB，图片与文件剪贴板未实现。
 
 终端 3，用 `aurora-smoke` 连接并验证真实帧与输入。把 host 输出的会话码和密码填进环境变量，不要把真实值提交到仓库：
 
@@ -150,7 +256,7 @@ cargo run -p aurora-client --bin aurora-smoke --offline -- `
   --timeout 30
 ```
 
-`aurora-smoke` 会保存真实帧 PNG，验证鼠标移动和 `ShiftLeft` 注入；失败时以非零状态退出。它支持 `--relay`、`--code`、`--password`、`--output`、`--timeout`，也支持 `AURORA_RELAY`、`AURORA_CODE`、`AURORA_PASSWORD`、`AURORA_SMOKE_OUTPUT`。
+`aurora-smoke` 会保存真实帧 PNG，验证鼠标移动和 `ShiftLeft` 注入；失败时以非零状态退出。它支持 `--relay`、`--code`、`--password`、`--output`、`--timeout`，也支持 `--p2p IP:PORT --require-p2p` 验证 P2P 数据面。环境变量包括 `AURORA_RELAY`、`AURORA_CODE`、`AURORA_PASSWORD`、`AURORA_P2P`、`AURORA_REQUIRE_P2P`、`AURORA_SMOKE_OUTPUT`。
 
 ### GUI
 
@@ -172,16 +278,21 @@ cargo run -p aurora-client --offline
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | relay 房间配对与密文转发 | Windows 已实测 | `/ws`、`/health`、1 host + 1 controller、真实 WebSocket 测试 |
+| 服务端 Web 控制台 | Windows 已实测 | 同源 `/`、`/admin`、`/api/status`；Chromium 与 Firefox 实测，只读且不显示秘密 |
+| 浏览器 controller | Windows 已实测 | 同源 `/app`，WASM 内完成 Noise/Argon2id/bincode；收到真实 JPEG，键鼠真实注入；仅 relay 数据面 |
+| UDP rendezvous / NAT 打洞探测 | Windows 本机已实测 | 独立 `aurora-p2p-server` 或 relay 内嵌；真实双进程 `punch_ok`，跨公网 NAT 未验收 |
+| P2P 屏幕数据面 | Windows 本机已实测 | 打洞后 QUIC + Noise 承载屏幕帧，失败/5 秒无数据自动回退 relay；跨公网 NAT/弱网未验收 |
 | 被控端屏幕采集与 JPEG | Windows 已实测 | `xcap` 真实采集；采集在线程 + 有界 channel 中运行 |
 | 主控端 GUI 查看 | Windows 已实测 | 真实帧解码、纹理更新、显示器切换、画质/帧率设置 |
 | 键鼠注入 | Windows 已实测 | `enigo` 真实移动与 Shift 按下/抬起 |
-| 会话码 + 独立密码 | 已测试并实测 | 协议层 14 测试；真实闭环使用独立密码 |
-| 断线重连 | 部分实现 | host 最多 5 次、client 指数退避重连并重新握手；认证后心跳超时判定未完成 |
+| 会话码 + 独立密码 | 已测试并实测 | 协议层 20 测试；真实闭环使用独立密码 |
+| 断线重连 | Windows 已实测 | relay 重启后 host 最多 5 次、client 指数退避重连并重新 Noise 握手；认证后 30 秒心跳超时已接入 |
 | 多显示器选择 | 部分验证 | `monitor_id` 切换逻辑已接通；只有 1 台显示器实机测过 |
+| 多客户端并存 | 已实测 | 桌面 + 浏览器 controller 可连接各自独立会话；同一 host 仍只允许 1 个 controller |
 | 画质/帧率手动设置 | 已实现 | 手动参数可用；没有基于队列/带宽的自适应算法 |
-| 在线密码失败锁定 | 未实现 | 当前只有连接级令牌桶，不是按房间的失败计数 |
+| 在线密码失败锁定 | 部分实现 | 按房间 60 秒 10 次、按来源 IP 60 秒 60 次加入尝试限流，单 IP 活跃房间上限 8、10 分钟建房尝试上限 20；无法区分密码正确与否 |
 | tile/变化区域更新 | 未实现 | 每帧整帧 JPEG；接受 WebSocket/TCP 队头阻塞 |
-| 剪贴板 | 未实现 | 有消息定义；GUI 开关当前标注“尚未实现” |
+| 剪贴板文本 | 已实现，待双机验收 | 双向 UTF-8、默认关闭、12 KiB 上限；图片剪贴板未实现 |
 | 文件传输 | 未实现 | 只有路径净化函数与测试，传输流程不可用 |
 | 音频、录屏、托盘、自启、权限管理 | 未实现 | 见 [ROADMAP.md](docs/ROADMAP.md) |
 | macOS/Linux | 未实机验证 | 只有代码路径，不能宣称已支持 |
@@ -193,8 +304,10 @@ cargo run -p aurora-client --offline
 - 密码至少 12 个字符；自动生成 16 位混合字符，不用 6 位数字。
 - controller 与 host 使用 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`；PSK 由密码和会话码经 Argon2id 派生。
 - relay 只看到房间码、密文长度、时序和连接元数据，不能解密 `payload`。
-- relay 当前限制：单房间 2 人、单条 WebSocket 消息 2 MiB、单条 payload 768 KiB、每连接 16 MiB/s（突发 24 MiB）按字节限流、最多 512 个房间；房间寿命 12 小时、无 controller 时 10 分钟空闲清理。出站队列满时用背压等待，不静默丢弃密文。
-- 当前没有按房间码/来源统计的失败尝试锁定，不能把连接级速率限制当成密码暴力破解防护。
+- 浏览器客户端复用同一 `Noise_XXpsk3` 协议，在 WASM 内完成握手和传输加解密；密码与 PSK 不发送给 relay。WASM 由 relay 同源提供，因此被攻陷的 relay 可以篡改页面代码——这是 Web 部署边界，不能把“同源页面”当成比 relay 更可信。
+- 控制台是只读页面且不显示密码、PSK、密钥或完整会话码；动态文本全部通过 `textContent` 写入，避免 XSS。
+- relay 当前限制：单房间 2 人、单条 WebSocket 消息 2 MiB、单条 payload 768 KiB、每连接 16 MiB/s（突发 24 MiB）按字节限流、单房间 60 秒 10 次加入尝试、按来源 IP 60 秒 60 次加入尝试、单 IP 8 个活跃房间/10 分钟 20 次建房尝试、最多 512 个房间；房间寿命 12 小时、无 controller 时 10 分钟空闲清理。出站队列满时用背压等待，不静默丢弃密文。
+- 反向代理后若要让 relay 按真实客户端 IP 限流，必须显式设置 `AURORA_TRUST_PROXY=1`，并只允许可信代理访问 relay；否则会使用 TCP 对端地址（代理 IP）。relay 看不到 Noise 握手结果，当前没有按密码失败次数锁定的能力。
 - 公网必须使用 `wss://` 并校验证书；relay 自身不做 TLS 终止，需由 Caddy/Nginx 等反向代理终止 TLS。
 - 日志不得记录密码、PSK、会话密钥、屏幕内容或剪贴板内容。host CLI 默认只打印掩码密码；`--show-password` 才会输出完整值，该输出同样不得贴到公开日志。
 - 文件接收路径净化函数已测试，但文件传输未实现；不能把“函数存在”当成“文件传输可用”。
@@ -225,21 +338,28 @@ aurora-desk/
 │  ├─ ARCHITECTURE.md
 │  ├─ ROADMAP.md
 │  ├─ PLATFORM.md
+│  ├─ DEPLOYMENT.md
 │  └─ TESTING.md
+├─ scripts/
+│  └─ build-web-core.ps1   # 离线重建浏览器 WASM 核心
 └─ crates/
    ├─ aurora-proto/           # 协议、Noise、Argon2id、分片、路径净化
-   ├─ aurora-relay/           # WebSocket 房间中继
+   ├─ aurora-relay/           # WebSocket 房间中继 + 同源控制台/浏览器客户端资源
+   ├─ aurora-p2p/             # UDP rendezvous 服务端、打洞客户端与 probe
+   ├─ aurora-clipboard/       # 文本剪贴板桥接（独立阻塞线程）
    ├─ aurora-host/            # xcap 采集、JPEG、enigo、HostSession
-   └─ aurora-client/          # egui 单应用 GUI、controller session、aurora-smoke
+   ├─ aurora-client/          # egui 单应用 GUI、controller session、aurora-smoke
+   └─ aurora-web-core/        # 浏览器 WASM：Noise/Argon2id/bincode/帧重组
 ```
 
 ## 已知限制
 
 - macOS/Linux 未实机验证；Wayland portal 未实现。
-- 认证后的 30 秒心跳超时判定尚未接入；重连在连接失败路径可用，但不能描述为完整链路健康判定。
-- `FrameAssembler` 尚未校验同一 `seq` 各分片的元数据一致性；`sweep` 已提供但 client 尚未驱动 2 秒重组超时。
-- GUI 的剪贴板开关默认值当前仍为 `true`，但同步功能未实现；不能据此宣称剪贴板已默认保护。
-- 无按房间失败尝试限速/锁定；无 tile 差分；无自适应码率。
+- 认证后 30 秒心跳超时已在 host 与 client 两侧接入；relay 重启后的完整重连已在 Windows 本机实测，跨公网/弱网重连仍待验收。
+- `FrameAssembler` 已校验同一 `seq` 的元数据一致性，client 已每 2 秒驱动重组超时 `sweep`。
+- 剪贴板文本同步默认关闭且待双机实机验收；图片与文件剪贴板未实现。
+- 按来源 IP 的加入/建房尝试限流已接入，但无法做密码失败专用锁定；无 tile 差分；无自适应码率。
+- UDP rendezvous/打洞不保证所有 NAT 类型可直连；没有 TURN，对称 NAT 或企业防火墙下屏幕流会回退 relay。P2P 数据面已在本机跑通，但跨公网真实 NAT/弱网未验收。
 - GUI 截图展示的是连接页和被控页，真实远端画面由 `aurora-smoke` 保存的 PNG 单独证明。
 
 ## 授权
@@ -251,6 +371,7 @@ aurora-desk/
 - [协议契约](docs/PROTOCOL.md)
 - [安全模型](docs/SECURITY.md)
 - [架构设计](docs/ARCHITECTURE.md)
+- [部署与 TLS](docs/DEPLOYMENT.md)
 - [路线图](docs/ROADMAP.md)
 - [平台支持](docs/PLATFORM.md)
 - [测试与验收](docs/TESTING.md)

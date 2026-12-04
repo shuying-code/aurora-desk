@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aurora Desk · 中继控制台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="admin-body">
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="mark" aria-hidden="true">A</div>
+        <div>
+          <h1>Aurora Desk</h1>
+          <p>中继服务 · 只读控制台</p>
+        </div>
+      </div>
+      <div class="status-pill" id="conn-pill" data-testid="conn-pill">
+        <span class="dot"></span><span id="conn-text">正在连接…</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div>
+          <p class="eyebrow">SERVICE OVERVIEW</p>
+          <h2>运行概览</h2>
+          <p class="muted">展示实时房间与 P2P rendezvous 状态；每 3 秒自动刷新。</p>
+        </div>
+        <div class="meta">
+          <div><span class="meta-label">服务</span><span id="service" data-testid="service">—</span></div>
+          <div><span class="meta-label">版本</span><span id="version" data-testid="version">—</span></div>
+          <div><span class="meta-label">协议</span><span id="protocol" data-testid="protocol">—</span></div>
+        </div>
+      </section>
+
+      <section class="cards">
+        <article class="card">
+          <p class="card-label">运行时长</p>
+          <p class="card-value" id="uptime" data-testid="uptime">—</p>
+          <p class="card-foot">自 relay 进程启动</p>
+        </article>
+        <article class="card">
+          <p class="card-label">房间数 / 上限</p>
+          <p class="card-value" id="rooms" data-testid="rooms">—</p>
+          <p class="card-foot">包含等待与已配对房间</p>
+        </article>
+        <article class="card">
+          <p class="card-label">活跃 host / controller</p>
+          <p class="card-value" id="peers" data-testid="peers">—</p>
+          <p class="card-foot">每条会话严格 1 host + 1 controller</p>
+        </article>
+        <article class="card">
+          <p class="card-label">最近活动</p>
+          <p class="card-value" id="last-activity" data-testid="last-activity">—</p>
+          <p class="card-foot">最近一次转发控制/屏幕密文</p>
+        </article>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <p class="eyebrow">P2P RENDEZVOUS</p>
+            <h3>UDP 打洞服务</h3>
+          </div>
+          <span class="tag" id="p2p-tag" data-testid="p2p-tag">未启用</span>
+        </div>
+        <div class="stats">
+          <div><span>房间</span><strong id="p2p-rooms" data-testid="p2p-rooms">—</strong></div>
+          <div><span>房间上限</span><strong id="p2p-max-rooms" data-testid="p2p-max-rooms">—</strong></div>
+          <div><span>探测包</span><strong id="p2p-probes" data-testid="p2p-probes">—</strong></div>
+          <div><span>拒绝</span><strong id="p2p-rejected" data-testid="p2p-rejected">—</strong></div>
+          <div><span>限流</span><strong id="p2p-rate-limited" data-testid="p2p-rate-limited">—</strong></div>
+        </div>
+      </section>
+
+      <section class="notes">
+        <p><strong>隐私边界：</strong>本面板不读取、不展示密码、PSK、密钥或完整会话码；中继只能看到密文长度与连接元数据。</p>
+        <p><strong>只读：</strong>页面没有写操作。多个浏览器标签页可同时打开，各自独立轮询。</p>
+      </section>
+    </main>
+
+    <footer>
+      <span>Aurora Desk Relay Console</span>
+      <span id="clock">—</span>
+    </footer>
+  </div>
+
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const set = (id, value) => { $(id).textContent = value; };
+
+    function formatDuration(totalSeconds) {
+      const seconds = Math.max(0, Number(totalSeconds) || 0);
+      const days = Math.floor(seconds / 86400);
+      const hours = Math.floor((seconds % 86400) / 3600);
+      const minutes = Math.floor((seconds % 3600) / 60);
+      const rest = seconds % 60;
+      if (days > 0) return `${days} 天 ${hours} 小时 ${minutes} 分`;
+      if (hours > 0) return `${hours} 小时 ${minutes} 分 ${rest} 秒`;
+      if (minutes > 0) return `${minutes} 分 ${rest} 秒`;
+      return `${rest} 秒`;
+    }
+
+    function updateLastActivity(value) {
+      if (value === null || value === undefined) {
+        set("last-activity", "暂无");
+      } else {
+        set("last-activity", `${formatDuration(value)}前`);
+      }
+    }
+
+    function render(status) {
+      set("service", status.service || "—");
+      set("version", status.version || "—");
+      set("protocol", `v${status.protocol}`);
+      set("uptime", formatDuration(status.uptime_secs));
+      set("rooms", `${status.rooms} / ${status.max_rooms}`);
+      set("peers", `${status.hosts} / ${status.controllers}`);
+      updateLastActivity(status.last_activity_secs);
+      const p2p = status.p2p || {};
+      set("p2p-tag", p2p.enabled ? "已启用" : "未启用");
+      $("p2p-tag").classList.toggle("tag-on", Boolean(p2p.enabled));
+      set("p2p-rooms", p2p.rooms ?? "—");
+      set("p2p-max-rooms", p2p.max_rooms ?? "—");
+      set("p2p-probes", p2p.probes ?? "—");
+      set("p2p-rejected", p2p.rejected ?? "—");
+      set("p2p-rate-limited", p2p.rate_limited ?? "—");
+      set("conn-text", "实时");
+      $("conn-pill").classList.remove("offline");
+      $("conn-pill").classList.add("online");
+    }
+
+    async function poll() {
+      try {
+        const response = await fetch("/api/status", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        render(await response.json());
+      } catch (error) {
+        set("conn-text", "连接中断");
+        $("conn-pill").classList.remove("online");
+        $("conn-pill").classList.add("offline");
+      }
+    }
+
+    function tickClock() {
+      set("clock", new Date().toLocaleTimeString());
+    }
+
+    poll();
+    tickClock();
+    setInterval(poll, 3000);
+    setInterval(tickClock, 1000);
+  </script>
+</body>
+</html>

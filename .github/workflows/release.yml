@@ -25,12 +25,13 @@ jobs:
           cargo build --release -p aurora-host --bin aurora-host
           cargo build --release -p aurora-relay --bin aurora-relay
           cargo build --release -p aurora-client --bin aurora-client
+          cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
       - name: Package
         shell: pwsh
         run: |
           $pkg = "dist/aurora-desk-windows-x64"
           New-Item -ItemType Directory -Force -Path $pkg | Out-Null
-          Copy-Item -Path target/release/aurora-client.exe,target/release/aurora-host.exe,target/release/aurora-relay.exe -Destination $pkg
+          Copy-Item -Path target/release/aurora-client.exe,target/release/aurora-host.exe,target/release/aurora-relay.exe,target/release/aurora-p2p-server.exe,target/release/aurora-p2p-probe.exe -Destination $pkg
           Copy-Item README.md $pkg
           Copy-Item -Recurse docs $pkg/docs
           Compress-Archive -Path "$pkg/*" -DestinationPath "dist/aurora-desk-windows-x64.zip" -Force
@@ -52,10 +53,11 @@ jobs:
             cargo build --release -p aurora-host --bin aurora-host --target "$target"
             cargo build --release -p aurora-relay --bin aurora-relay --target "$target"
             cargo build --release -p aurora-client --bin aurora-client --target "$target"
+            cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe --target "$target"
           done
           pkg="dist/aurora-desk-macos-universal"
           mkdir -p "$pkg"
-          for bin in aurora-client aurora-host aurora-relay; do
+          for bin in aurora-client aurora-host aurora-relay aurora-p2p-server aurora-p2p-probe; do
             lipo -create \
               -output "$pkg/$bin" \
               "target/aarch64-apple-darwin/release/$bin" \
@@ -87,6 +89,7 @@ jobs:
           cargo build --release -p aurora-host --bin aurora-host
           cargo build --release -p aurora-relay --bin aurora-relay
           cargo build --release -p aurora-client --bin aurora-client
+          cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
       - name: Package
         run: |
           set -euo pipefail
@@ -95,6 +98,8 @@ jobs:
           cp target/release/aurora-client "$pkg/"
           cp target/release/aurora-host "$pkg/"
           cp target/release/aurora-relay "$pkg/"
+          cp target/release/aurora-p2p-server "$pkg/"
+          cp target/release/aurora-p2p-probe "$pkg/"
           chmod +x "$pkg"/*
           cp README.md "$pkg/"
           cp -R docs "$pkg/docs"

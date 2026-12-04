@@ -6,10 +6,12 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText,
     Sense, Stroke, Vec2,
 };
+use zeroize::Zeroize;
 
 use crate::input::{key_event_from_key, modifier_events, shortcut_modifier_active};
 use crate::session::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
+    TransportStats,
 };
 use crate::settings::Settings;
 use crate::theme;
@@ -28,6 +30,7 @@ struct RemoteView {
     last_frame_at: Option<Instant>,
     jpeg_bytes: usize,
     fps_estimate: f32,
+    bandwidth_kbps: f32,
     latency_ms: Option<u32>,
     command_monitor: u32,
     remote_monitors: Vec<aurora_proto::MonitorInfo>,
@@ -42,6 +45,7 @@ impl Default for RemoteView {
             last_frame_at: None,
             jpeg_bytes: 0,
             fps_estimate: 0.0,
+            bandwidth_kbps: 0.0,
             latency_ms: None,
             command_monitor: 0,
             remote_monitors: Vec::new(),
@@ -54,6 +58,7 @@ impl RemoteView {
         self.last_seq = 0;
         self.last_frame_at = None;
         self.fps_estimate = 0.0;
+        self.bandwidth_kbps = 0.0;
     }
 }
 
@@ -68,6 +73,7 @@ pub struct AuroraApp {
     connect_error: Option<String>,
     session: Option<ControllerSession>,
     status: ControllerStatus,
+    transport: Option<TransportStats>,
     remote: RemoteView,
     share_code: String,
     share_password: String,
@@ -97,6 +103,7 @@ impl AuroraApp {
             connect_error: None,
             session: None,
             status: ControllerStatus::Stopped("尚未连接".into()),
+            transport: None,
             remote: RemoteView::default(),
             share_code: generate_session_code(),
             share_password: generate_password(),
@@ -143,12 +150,13 @@ impl AuroraApp {
             max_width: self.settings.max_width,
             target_fps: self.settings.target_fps,
             allow_input: self.settings.allow_input,
-            allow_clipboard: self.settings.allow_clipboard,
+            allow_clipboard: self.settings.allow_clipboard_text,
+            p2p_server: Some(self.settings.p2p_server.clone()).filter(|v| !v.trim().is_empty()),
         };
         match HostSession::start_on(&self.runtime, config) {
             Ok(session) => {
                 self.share_code = session.code().to_string();
-                self.share_password = session.password().to_string();
+                replace_secret(&mut self.share_password, session.password().to_string());
                 self.host_status = Some(HostStatus::Starting);
                 self.share_running = true;
                 self.share_message = "被控引擎已启动，正在注册房间…".into();
@@ -197,7 +205,9 @@ impl AuroraApp {
             max_width: self.settings.max_width,
             target_fps: self.settings.target_fps,
             input_enabled: true,
+            allow_clipboard: self.settings.allow_clipboard_text,
             auto_reconnect: self.settings.auto_reconnect,
+            p2p_server: Some(self.settings.p2p_server.clone()).filter(|v| !v.trim().is_empty()),
         };
         self.session = Some(ControllerSession::connect(&self.runtime, config));
         self.status = ControllerStatus::Connecting;
@@ -208,6 +218,8 @@ impl AuroraApp {
         if let Some(mut session) = self.session.take() {
             session.stop();
         }
+        self.password_input.zeroize();
+        self.transport = None;
         if self.status.is_live() {
             self.status = ControllerStatus::Stopped("已断开远程会话".into());
         }
@@ -246,6 +258,9 @@ impl AuroraApp {
                         clipboard_notice =
                             Some(format!("对端剪贴板更新（{} 字符）", text.chars().count()));
                     }
+                    ControllerEvent::Transport(stats) => {
+                        self.transport = Some(stats);
+                    }
                 }
             }
         }
@@ -279,6 +294,8 @@ impl AuroraApp {
                     self.remote.fps_estimate = self.remote.fps_estimate * 0.8 + instant * 0.2;
                 }
             }
+            self.remote.bandwidth_kbps =
+                self.remote.jpeg_bytes as f32 * 8.0 * self.remote.fps_estimate / 1000.0;
             self.remote.last_frame_at = Some(frame.received_at);
         }
     }
@@ -808,9 +825,13 @@ impl AuroraApp {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("JPEG {} KiB", self.remote.jpeg_bytes / 1024))
-                    .size(11.0)
-                    .color(theme::MUTED),
+                RichText::new(format!(
+                    "JPEG {} KiB · {:.1} Mbps",
+                    self.remote.jpeg_bytes / 1024,
+                    self.remote.bandwidth_kbps / 1000.0
+                ))
+                .size(11.0)
+                .color(theme::MUTED),
             );
             ui.separator();
             ui.label(
@@ -878,7 +899,7 @@ impl AuroraApp {
                                 self.stop_host();
                             }
                             self.share_code = generate_session_code();
-                            self.share_password = generate_password();
+                            replace_secret(&mut self.share_password, generate_password());
                             self.share_message = "已生成新会话码，请重新启动共享。".into();
                         }
                     });
@@ -898,14 +919,22 @@ impl AuroraApp {
                         self.schedule_save();
                     }
                     if ui
-                        .checkbox(
-                            &mut self.settings.allow_clipboard,
-                            "允许剪贴板同步（尚未实现）",
-                        )
+                        .add(egui::Checkbox::new(
+                            &mut self.settings.allow_clipboard_text,
+                            "允许剪贴板文本同步（默认关闭）",
+                        ))
+                        .on_hover_text("仅同步 UTF-8 文本，单次上限 12 KiB；图片与文件未实现。")
                         .changed()
                     {
                         self.schedule_save();
                     }
+                    ui.label(
+                        RichText::new(
+                            "剪贴板文本同步默认关闭；开启后重连生效，双向读写本机剪贴板。",
+                        )
+                        .size(11.0)
+                        .color(theme::MUTED),
+                    );
                     ui.add_space(12.0);
                     ui.label(RichText::new("平台提示").size(11.0).color(theme::MUTED));
                     for line in platform_notes() {
@@ -975,6 +1004,18 @@ impl AuroraApp {
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.settings.relay_url)
+                                    .desired_width(360.0),
+                            )
+                            .changed()
+                        {
+                            self.schedule_save();
+                        }
+                        ui.end_row();
+                        ui.label("P2P 服务");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.settings.p2p_server)
+                                    .hint_text("留空则仅使用中继，例如 1.2.3.4:8766")
                                     .desired_width(360.0),
                             )
                             .changed()
@@ -1112,6 +1153,18 @@ impl eframe::App for AuroraApp {
         self.stop_host();
         self.settings.save();
     }
+}
+
+impl Drop for AuroraApp {
+    fn drop(&mut self) {
+        self.password_input.zeroize();
+        self.share_password.zeroize();
+    }
+}
+
+fn replace_secret(target: &mut String, next: String) {
+    target.zeroize();
+    *target = next;
 }
 
 fn initial_page() -> Page {

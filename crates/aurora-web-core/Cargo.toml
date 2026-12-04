@@ -1,0 +1,18 @@
+[package]
+name = "aurora-web-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aurora-proto = { path = "../aurora-proto" }
+base64.workspace = true
+getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+getrandom03 = { package = "getrandom", version = "0.3" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snow.workspace = true

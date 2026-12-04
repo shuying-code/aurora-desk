@@ -273,9 +273,10 @@ name = "aurora-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arboard",
  "async-trait",
+ "aurora-clipboard",
  "aurora-host",
+ "aurora-p2p",
  "aurora-proto",
  "base64 0.22.1",
  "bytes",
@@ -292,6 +293,17 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.30.0",
  "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "aurora-clipboard"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "aurora-proto",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -300,6 +312,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aurora-clipboard",
+ "aurora-p2p",
  "aurora-proto",
  "base64 0.22.1",
  "bytes",
@@ -319,6 +333,23 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "xcap",
+ "zeroize",
+]
+
+[[package]]
+name = "aurora-p2p"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aurora-proto",
+ "quinn",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -348,6 +379,7 @@ name = "aurora-relay"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aurora-p2p",
  "aurora-proto",
  "axum",
  "futures-util",
@@ -358,6 +390,20 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "aurora-web-core"
+version = "0.1.0"
+dependencies = [
+ "aurora-proto",
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "snow",
 ]
 
 [[package]]

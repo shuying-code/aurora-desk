@@ -6,20 +6,24 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use snow::{Builder, TransportState};
+use snow::{Builder, HandshakeState, TransportState};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
 pub const MAX_WS_MESSAGE: usize = 2 * 1024 * 1024;
-pub const MAX_WIRE_PAYLOAD: usize = 60 * 1024;
+/// Maximum Noise transport plaintext size: the 65,535-byte wire message
+/// limit minus the 16-byte AEAD tag.
+pub const MAX_WIRE_PAYLOAD: usize = 65_535 - 16;
 pub const MAX_FRAME_CHUNK: usize = 60 * 1024;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_INFLIGHT_FRAMES: usize = 4;
 pub const MAX_FILE_CHUNK: usize = 64 * 1024;
 pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
-pub const MAX_TEXT_CLIPBOARD: usize = 1024 * 1024;
+/// Clipboard text travels in a single control message, so it must stay
+/// below [`MAX_CONTROL_MESSAGE`] after bincode framing.
+pub const MAX_TEXT_CLIPBOARD: usize = 12 * 1024;
 pub const DEFAULT_PORT: u16 = 8765;
 pub const ROOM_LIFETIME_SECS: u64 = 12 * 60 * 60;
 pub const SESSION_IDLE_SECS: u64 = 10 * 60;
@@ -190,6 +194,18 @@ pub enum ControlMessage {
         height: u32,
         rgba: Vec<u8>,
     },
+    /// Controller asks the host to try a direct P2P data channel. The token is
+    /// exchanged only inside the relay Noise session and is bound into the P2P
+    /// handshake prologue.
+    P2pRequest {
+        client_token: [u8; 32],
+    },
+    /// Confirms that a P2P frame was accepted. Sent over the reliable relay
+    /// control path so the host can detect a silent UDP path.
+    P2pAck {
+        generation: u32,
+        seq: u64,
+    },
     FileOffer {
         transfer_id: u32,
         name: String,
@@ -225,8 +241,31 @@ pub enum HostMessage {
         host: HostInfo,
         session_code: String,
     },
+    /// The host accepted a P2P request. `host_token` binds the P2P handshake
+    /// to this exact relay session.
+    P2pAccept {
+        generation: u32,
+        host_token: [u8; 32],
+    },
+    P2pReject {
+        reason: String,
+    },
+    /// Announces a data-plane switch. Relay fallback is never silent.
+    P2pStatus {
+        generation: u32,
+        active: bool,
+        reason: String,
+    },
+    /// Keeps the P2P path observable even when the screen is static.
+    P2pHeartbeat {
+        generation: u32,
+        seq: u64,
+    },
     FrameChunk {
         seq: u64,
+        /// Monotonic per-session data-plane generation. `0` is relay,
+        /// subsequent values change on every P2P activation or fallback.
+        generation: u32,
         monitor_id: u32,
         codec: Codec,
         width: u32,
@@ -477,6 +516,26 @@ pub fn room_id_for_code(code: &str) -> Result<[u8; 16], ProtoError> {
     Ok(id)
 }
 
+/// Binds a P2P data channel to one authenticated relay session. Both tokens
+/// are exchanged inside the relay Noise session; an attacker without the
+/// password cannot make the two sides agree on this value.
+pub fn derive_p2p_session_id(
+    code: &str,
+    client_token: &[u8; 32],
+    host_token: &[u8; 32],
+) -> Result<[u8; 32], ProtoError> {
+    let normalized = normalize_code(code)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"aurora-desk/p2p-session/v1");
+    hasher.update(normalized.as_bytes());
+    hasher.update(client_token);
+    hasher.update(host_token);
+    let digest = hasher.finalize();
+    let mut session_id = [0_u8; 32];
+    session_id.copy_from_slice(&digest);
+    Ok(session_id)
+}
+
 pub struct SecureSession {
     transport: TransportState,
 }
@@ -493,7 +552,7 @@ impl SecureSession {
     }
 
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, ProtoError> {
-        if plaintext.len() + 16 > 65_535 {
+        if plaintext.len() > MAX_WIRE_PAYLOAD {
             return Err(ProtoError::TooLarge);
         }
         let mut out = vec![0_u8; plaintext.len() + 16 + 64];
@@ -516,6 +575,71 @@ impl SecureSession {
     }
 }
 
+/// Synchronous Noise initiator used by the browser/WASM client.
+///
+/// It is intentionally the same construction as
+/// [`handshake_initiator_with_prologue`]: same parameter string, same
+/// Argon2id-derived PSK at position 3, and the same prologue binding.
+pub struct NoiseInitiator {
+    noise: HandshakeState,
+}
+
+impl fmt::Debug for NoiseInitiator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NoiseInitiator(<noise handshake>)")
+    }
+}
+
+impl NoiseInitiator {
+    pub fn start(
+        password: &str,
+        code: &str,
+        prologue: &[u8],
+    ) -> Result<(Self, Vec<u8>), ProtoError> {
+        let psk = derive_psk(password, code)?;
+        let params = NOISE_PARAMS
+            .parse()
+            .map_err(|err: snow::Error| ProtoError::Crypto(err.to_string()))?;
+        let builder = Builder::new(params)
+            .prologue(prologue)
+            .map_err(|err: snow::Error| ProtoError::Crypto(err.to_string()))?;
+        let keypair = builder
+            .generate_keypair()
+            .map_err(|err| ProtoError::Crypto(err.to_string()))?;
+        let mut noise = builder
+            .local_private_key(&keypair.private)
+            .map_err(|err| ProtoError::Crypto(err.to_string()))?
+            .psk(3, &psk)
+            .map_err(|err| ProtoError::Crypto(err.to_string()))?
+            .build_initiator()
+            .map_err(|err| ProtoError::Crypto(err.to_string()))?;
+        let mut buf = vec![0_u8; 4096];
+        let len = noise
+            .write_message(&[], &mut buf)
+            .map_err(|err| ProtoError::Crypto(err.to_string()))?;
+        Ok((Self { noise }, buf[..len].to_vec()))
+    }
+
+    /// Consumes the responder's second handshake message and returns the
+    /// initiator's third message plus the ready transport session.
+    pub fn finish(mut self, msg2: &[u8]) -> Result<(SecureSession, Vec<u8>), ProtoError> {
+        let mut buf = vec![0_u8; 4096];
+        self.noise
+            .read_message(msg2, &mut buf)
+            .map_err(|err| ProtoError::Crypto(err.to_string()))?;
+        let len = self
+            .noise
+            .write_message(&[], &mut buf)
+            .map_err(|err| ProtoError::Crypto(err.to_string()))?;
+        let msg3 = buf[..len].to_vec();
+        let transport = self
+            .noise
+            .into_transport_mode()
+            .map_err(|err| ProtoError::Crypto(err.to_string()))?;
+        Ok((SecureSession::new(transport), msg3))
+    }
+}
+
 #[async_trait]
 pub trait MessageWire: Send {
     async fn send(&mut self, data: Vec<u8>) -> Result<(), ProtoError>;
@@ -529,39 +653,24 @@ pub async fn handshake_initiator<W: MessageWire>(
     code: &str,
     wire: &mut W,
 ) -> Result<SecureSession, ProtoError> {
-    let psk = derive_psk(password, code)?;
-    let params = NOISE_PARAMS
-        .parse()
-        .map_err(|err: snow::Error| ProtoError::Crypto(err.to_string()))?;
-    let builder = Builder::new(params);
-    let keypair = builder
-        .generate_keypair()
-        .map_err(|err| ProtoError::Crypto(err.to_string()))?;
-    let mut noise = builder
-        .local_private_key(&keypair.private)
-        .map_err(|err| ProtoError::Crypto(err.to_string()))?
-        .psk(3, &psk)
-        .map_err(|err| ProtoError::Crypto(err.to_string()))?
-        .build_initiator()
-        .map_err(|err| ProtoError::Crypto(err.to_string()))?;
+    handshake_initiator_with_prologue(password, code, &[], wire).await
+}
 
-    let mut buf = vec![0_u8; 4096];
-    let len = noise
-        .write_message(&[], &mut buf)
-        .map_err(|err| ProtoError::Crypto(err.to_string()))?;
-    wire.send(buf[..len].to_vec()).await?;
+/// Same as [`handshake_initiator`], but binds an application prologue into the
+/// Noise handshake hash. P2P data channels use this to bind to a specific
+/// authenticated relay session.
+pub async fn handshake_initiator_with_prologue<W: MessageWire>(
+    password: &str,
+    code: &str,
+    prologue: &[u8],
+    wire: &mut W,
+) -> Result<SecureSession, ProtoError> {
+    let (initiator, msg1) = NoiseInitiator::start(password, code, prologue)?;
+    wire.send(msg1).await?;
     let reply = wire.recv().await?;
-    noise
-        .read_message(&reply, &mut buf)
-        .map_err(|err| ProtoError::Crypto(err.to_string()))?;
-    let len = noise
-        .write_message(&[], &mut buf)
-        .map_err(|err| ProtoError::Crypto(err.to_string()))?;
-    wire.send(buf[..len].to_vec()).await?;
-    let transport = noise
-        .into_transport_mode()
-        .map_err(|err| ProtoError::Crypto(err.to_string()))?;
-    Ok(SecureSession::new(transport))
+    let (session, msg3) = initiator.finish(&reply)?;
+    wire.send(msg3).await?;
+    Ok(session)
 }
 
 pub async fn handshake_responder<W: MessageWire>(
@@ -569,11 +678,23 @@ pub async fn handshake_responder<W: MessageWire>(
     code: &str,
     wire: &mut W,
 ) -> Result<SecureSession, ProtoError> {
+    handshake_responder_with_prologue(password, code, &[], wire).await
+}
+
+/// Responder counterpart of [`handshake_initiator_with_prologue`].
+pub async fn handshake_responder_with_prologue<W: MessageWire>(
+    password: &str,
+    code: &str,
+    prologue: &[u8],
+    wire: &mut W,
+) -> Result<SecureSession, ProtoError> {
     let psk = derive_psk(password, code)?;
     let params = NOISE_PARAMS
         .parse()
         .map_err(|err: snow::Error| ProtoError::Crypto(err.to_string()))?;
-    let builder = Builder::new(params);
+    let builder = Builder::new(params)
+        .prologue(prologue)
+        .map_err(|err: snow::Error| ProtoError::Crypto(err.to_string()))?;
     let keypair = builder
         .generate_keypair()
         .map_err(|err| ProtoError::Crypto(err.to_string()))?;
@@ -630,6 +751,27 @@ struct InflightFrame {
     started_ms: u64,
 }
 
+impl InflightFrame {
+    fn matches_metadata(
+        &self,
+        monitor_id: u32,
+        codec: Codec,
+        width: u32,
+        height: u32,
+        timestamp_ms: u64,
+        keyframe: bool,
+        total_len: usize,
+    ) -> bool {
+        self.monitor_id == monitor_id
+            && self.codec == codec
+            && self.width == width
+            && self.height == height
+            && self.timestamp_ms == timestamp_ms
+            && self.keyframe == keyframe
+            && self.total_len == total_len
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FrameAssembler {
     frames: Vec<(u64, InflightFrame)>,
@@ -647,6 +789,7 @@ impl FrameAssembler {
     ) -> Result<Option<AssembledFrame>, ProtoError> {
         let HostMessage::FrameChunk {
             seq,
+            generation: _,
             monitor_id,
             codec,
             width,
@@ -663,6 +806,9 @@ impl FrameAssembler {
         let total_len = total_len as usize;
         if total_len == 0 || total_len > MAX_FRAME_BYTES || data.len() > MAX_FRAME_CHUNK {
             return Err(ProtoError::TooLarge);
+        }
+        if data.is_empty() {
+            return Err(ProtoError::Protocol("empty frame chunk".into()));
         }
         if offset as usize > total_len || offset as usize + data.len() > total_len {
             return Err(ProtoError::Protocol("chunk outside frame bounds".into()));
@@ -700,6 +846,17 @@ impl FrameAssembler {
             .position(|(id, _)| *id == seq)
             .ok_or_else(|| ProtoError::Protocol("frame disappeared".into()))?;
         let frame = &mut self.frames[index].1;
+        if !frame.matches_metadata(
+            monitor_id,
+            codec,
+            width,
+            height,
+            timestamp_ms,
+            keyframe,
+            total_len,
+        ) {
+            return Err(ProtoError::Protocol("frame chunk metadata mismatch".into()));
+        }
         if offset as usize != frame.next_offset {
             return Err(ProtoError::Protocol("out-of-order frame chunk".into()));
         }
@@ -728,6 +885,77 @@ impl FrameAssembler {
 
     pub fn clear(&mut self) {
         self.frames.clear();
+    }
+}
+
+/// Drops duplicate or stale frame chunks before they reach [`FrameAssembler`].
+///
+/// A single frame may be split into several chunks, so the gate tracks the
+/// currently open frame. Completed frames form a high-water mark: any chunk at
+/// or below it is a duplicate. When the data-plane generation advances,
+/// chunks from an older generation are rejected even if their sequence number
+/// would otherwise look new.
+#[derive(Debug, Default)]
+pub struct FrameGate {
+    generation: u32,
+    last_completed_seq: u64,
+    active_seq: Option<u64>,
+    active_next_offset: u32,
+}
+
+impl FrameGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn accepts(
+        &mut self,
+        generation: u32,
+        seq: u64,
+        offset: u32,
+        total_len: u32,
+        data_len: usize,
+    ) -> bool {
+        if total_len == 0 || data_len == 0 {
+            return false;
+        }
+        if generation < self.generation {
+            return false;
+        }
+        if generation > self.generation {
+            self.generation = generation;
+            self.active_seq = None;
+            self.active_next_offset = 0;
+        }
+        if seq <= self.last_completed_seq {
+            return false;
+        }
+        match self.active_seq {
+            Some(active) if seq < active => return false,
+            Some(active) if seq > active => {
+                self.active_seq = Some(seq);
+                self.active_next_offset = 0;
+            }
+            Some(_) => {}
+            None => {
+                self.active_seq = Some(seq);
+                self.active_next_offset = 0;
+            }
+        }
+        if offset != self.active_next_offset {
+            return false;
+        }
+        self.active_next_offset = self.active_next_offset.saturating_add(data_len as u32);
+        if u64::from(offset).saturating_add(data_len as u64) == u64::from(total_len) {
+            self.last_completed_seq = seq;
+            self.active_seq = None;
+            self.active_next_offset = 0;
+        }
+        true
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -876,6 +1104,7 @@ pub fn redact_code(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::sync::mpsc;
 
     struct MemoryWire {
@@ -1086,6 +1315,7 @@ mod tests {
         let mut assembler = FrameAssembler::new();
         let chunk = |offset: u32, data: &[u8]| HostMessage::FrameChunk {
             seq: 7,
+            generation: 0,
             monitor_id: 1,
             codec: Codec::Jpeg,
             width: 1280,
@@ -1105,11 +1335,98 @@ mod tests {
     }
 
     #[test]
+    fn frame_assembler_rejects_inconsistent_chunk_metadata() {
+        let mut assembler = FrameAssembler::new();
+        let first = HostMessage::FrameChunk {
+            seq: 9,
+            generation: 0,
+            monitor_id: 1,
+            codec: Codec::Jpeg,
+            width: 1280,
+            height: 720,
+            timestamp_ms: 42,
+            keyframe: true,
+            total_len: 8,
+            offset: 0,
+            data: b"aaaa".to_vec(),
+        };
+        assert!(assembler.push(first, 100).unwrap().is_none());
+
+        for mismatch in [
+            HostMessage::FrameChunk {
+                seq: 9,
+                generation: 0,
+                monitor_id: 2,
+                codec: Codec::Jpeg,
+                width: 1280,
+                height: 720,
+                timestamp_ms: 42,
+                keyframe: true,
+                total_len: 8,
+                offset: 4,
+                data: b"bbbb".to_vec(),
+            },
+            HostMessage::FrameChunk {
+                seq: 9,
+                generation: 0,
+                monitor_id: 1,
+                codec: Codec::Jpeg,
+                width: 640,
+                height: 720,
+                timestamp_ms: 42,
+                keyframe: true,
+                total_len: 8,
+                offset: 4,
+                data: b"bbbb".to_vec(),
+            },
+            HostMessage::FrameChunk {
+                seq: 9,
+                generation: 0,
+                monitor_id: 1,
+                codec: Codec::Jpeg,
+                width: 1280,
+                height: 720,
+                timestamp_ms: 43,
+                keyframe: true,
+                total_len: 8,
+                offset: 4,
+                data: b"bbbb".to_vec(),
+            },
+        ] {
+            assert!(matches!(
+                assembler.push(mismatch, 101),
+                Err(ProtoError::Protocol(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn frame_assembler_rejects_empty_and_zero_total_chunks() {
+        let mut assembler = FrameAssembler::new();
+        let chunk = |total_len: u32, data: &[u8]| HostMessage::FrameChunk {
+            seq: 3,
+            generation: 0,
+            monitor_id: 0,
+            codec: Codec::Jpeg,
+            width: 1,
+            height: 1,
+            timestamp_ms: 0,
+            keyframe: false,
+            total_len,
+            offset: 0,
+            data: data.to_vec(),
+        };
+        assert!(assembler.push(chunk(0, b""), 0).is_err());
+        assert!(assembler.push(chunk(4, b""), 0).is_err());
+    }
+
+    #[test]
     fn frame_assembler_bound_is_enforced() {
         let mut assembler = FrameAssembler::new();
         for seq in 0..(MAX_INFLIGHT_FRAMES as u64 + 2) {
             let message = HostMessage::FrameChunk {
                 seq,
+                generation: 0,
                 monitor_id: 0,
                 codec: Codec::Jpeg,
                 width: 1,
@@ -1125,5 +1442,90 @@ mod tests {
         assert!(assembler.frames.len() <= MAX_INFLIGHT_FRAMES);
         assembler.sweep(10_000, 1_000);
         assert!(assembler.frames.is_empty());
+    }
+
+    #[test]
+    fn p2p_session_id_binds_both_tokens_and_code() {
+        let client = [0x11_u8; 32];
+        let host = [0x22_u8; 32];
+        let first = derive_p2p_session_id("ABC-DEF-GHJ", &client, &host).unwrap();
+        let second = derive_p2p_session_id("abc def ghj", &client, &host).unwrap();
+        assert_eq!(first, second);
+        assert_ne!(
+            first,
+            derive_p2p_session_id("ABC-DEF-GHK", &client, &host).unwrap()
+        );
+        let mut other_client = client;
+        other_client[0] ^= 1;
+        assert_ne!(
+            first,
+            derive_p2p_session_id("ABC-DEF-GHJ", &other_client, &host).unwrap()
+        );
+        let mut other_host = host;
+        other_host[0] ^= 1;
+        assert_ne!(
+            first,
+            derive_p2p_session_id("ABC-DEF-GHJ", &client, &other_host).unwrap()
+        );
+    }
+
+    #[test]
+    fn frame_gate_drops_duplicates_and_stale_generations() {
+        let mut gate = FrameGate::new();
+        assert!(gate.accepts(1, 5, 0, 4, 4));
+        assert!(!gate.accepts(1, 5, 4, 8, 4), "duplicate completed frame");
+        assert!(gate.accepts(1, 6, 0, 8, 4));
+        assert!(gate.accepts(1, 6, 4, 8, 4));
+        assert!(gate.accepts(2, 7, 0, 4, 4));
+        assert!(
+            !gate.accepts(1, 8, 0, 4, 4),
+            "older generation must not appear after fallback"
+        );
+        assert!(gate.accepts(2, 8, 0, 4, 4));
+    }
+
+    #[test]
+    fn frame_gate_rejects_out_of_order_and_empty_chunks() {
+        let mut gate = FrameGate::new();
+        assert!(gate.accepts(0, 4, 0, 8, 4));
+        assert!(!gate.accepts(0, 3, 0, 4, 4), "older in-flight frame");
+        assert!(gate.accepts(0, 5, 0, 8, 4), "newer frame supersedes");
+        assert!(!gate.accepts(0, 4, 4, 8, 4), "abandoned frame chunk");
+        assert!(!gate.accepts(0, 6, 0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn mismatched_p2p_prologue_fails_handshake() {
+        let (a_tx, a_rx) = mpsc::unbounded_channel();
+        let (b_tx, b_rx) = mpsc::unbounded_channel();
+        let mut controller = MemoryWire { tx: a_tx, rx: b_rx };
+        let mut host = MemoryWire { tx: b_tx, rx: a_rx };
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                handshake_initiator_with_prologue(
+                    "correct horse battery",
+                    "ABC-DEF-GHJ",
+                    b"session-a",
+                    &mut controller,
+                ),
+                handshake_responder_with_prologue(
+                    "correct horse battery",
+                    "ABC-DEF-GHJ",
+                    b"session-b",
+                    &mut host,
+                )
+            )
+        })
+        .await;
+        match result {
+            Ok((controller_result, host_result)) => {
+                assert!(controller_result.is_err() || host_result.is_err());
+            }
+            Err(_) => {
+                // The initiator rejects the responder's second handshake
+                // message and never sends message three. That is a failure
+                // even though the responder remains blocked waiting for it.
+            }
+        }
     }
 }

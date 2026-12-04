@@ -30,6 +30,12 @@ struct Args {
     fps: u8,
     #[arg(long)]
     no_input: bool,
+    /// Enable bidirectional UTF-8 text clipboard sync (off by default).
+    #[arg(long)]
+    clipboard: bool,
+    /// Optional UDP rendezvous address for direct P2P screen data, e.g. 1.2.3.4:8766.
+    #[arg(long)]
+    p2p: Option<String>,
     #[arg(long)]
     show_password: bool,
 }
@@ -117,7 +123,8 @@ async fn main() -> anyhow::Result<()> {
         max_width: args.max_width,
         target_fps: args.fps,
         allow_input: !args.no_input,
-        allow_clipboard: false,
+        allow_clipboard: args.clipboard,
+        p2p_server: args.p2p,
         ..HostConfig::default()
     };
     if let Some(name) = args.name {

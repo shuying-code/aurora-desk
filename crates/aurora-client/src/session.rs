@@ -1,12 +1,19 @@
-use std::time::{Duration, Instant};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, bail, Context, Result};
+use aurora_clipboard::ClipboardBridge;
+use aurora_p2p::{connect_controller, P2pDataStats};
 use aurora_proto::{
-    decode_host, encode_control, normalize_code, now_ms, AssembledFrame, ControlMessage,
-    FrameAssembler, HostInfo, HostMessage, KeyEvent, MessageWire, MouseButton, MouseEventKind,
-    NoticeLevel, ProtoError, QualityUpdate, SecureSession,
+    decode_host, derive_p2p_session_id, encode_control, normalize_code, now_ms, AssembledFrame,
+    ControlMessage, FrameAssembler, FrameGate, HostInfo, HostMessage, KeyEvent, MessageWire,
+    MouseButton, MouseEventKind, NoticeLevel, ProtoError, QualityUpdate, SecureSession,
+    PROTOCOL_VERSION,
 };
 use image::ImageFormat;
+use rand::Rng;
 use tokio::sync::mpsc;
 
 use crate::transport::{connect_relay, join_room, RelayWire};
@@ -17,6 +24,12 @@ const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 32;
 const RECONNECT_BASE: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(20);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
+const FRAME_REASSEMBLY_TIMEOUT_MS: u64 = 2_000;
+const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
+const P2P_DATA_TIMEOUT: Duration = Duration::from_secs(5);
+const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControllerConfig {
@@ -28,7 +41,10 @@ pub struct ControllerConfig {
     pub max_width: u32,
     pub target_fps: u8,
     pub input_enabled: bool,
+    pub allow_clipboard: bool,
     pub auto_reconnect: bool,
+    /// Optional UDP rendezvous address. Empty/None keeps relay-only behavior.
+    pub p2p_server: Option<String>,
 }
 
 impl Default for ControllerConfig {
@@ -42,8 +58,25 @@ impl Default for ControllerConfig {
             max_width: 1600,
             target_fps: 20,
             input_enabled: true,
+            allow_clipboard: false,
             auto_reconnect: true,
+            p2p_server: None,
         }
+    }
+}
+
+impl ControllerConfig {
+    pub fn p2p_endpoint(&self) -> Result<Option<SocketAddr>> {
+        let Some(server) = self.p2p_server.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if server.is_empty() {
+            return Ok(None);
+        }
+        server
+            .parse()
+            .map(Some)
+            .map_err(|_| anyhow!("P2P 服务地址必须是 IP:PORT"))
     }
 }
 
@@ -98,6 +131,8 @@ pub struct RemoteFrame {
     pub rgba: Vec<u8>,
     pub received_at: Instant,
     pub jpeg_bytes: usize,
+    /// True when this frame was assembled from the authenticated UDP P2P path.
+    pub via_p2p: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +142,19 @@ pub enum ControllerEvent {
     Latency(u32),
     Notice(NoticeLevel, String),
     ClipboardText(String),
+    Transport(TransportStats),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TransportStats {
+    pub p2p_active: bool,
+    pub generation: u32,
+    pub p2p_frames: u64,
+    pub relay_frames: u64,
+    pub p2p_udp_datagrams_sent: u64,
+    pub p2p_udp_datagrams_received: u64,
+    pub p2p_bytes_received: u64,
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +220,10 @@ impl Drop for ControllerSession {
 /// must forget the previous session's high-water mark before accepting frames.
 pub(crate) fn accepts_frame(last_seq: u64, seq: u64) -> bool {
     seq > last_seq
+}
+
+fn heartbeat_expired(last_inbound: Instant, now: Instant, timeout: Duration) -> bool {
+    now.saturating_duration_since(last_inbound) > timeout
 }
 
 async fn run_controller(
@@ -254,6 +306,9 @@ async fn connect_once(
         normalize_code(&config.code).map_err(|_| Failure::Auth("会话码格式不正确".into()))?;
     aurora_proto::validate_password(&config.password)
         .map_err(|_| Failure::Auth("密码至少 12 位，且不能是纯数字".into()))?;
+    let p2p_server = config
+        .p2p_endpoint()
+        .map_err(|err| Failure::Network(err.to_string()))?;
 
     let mut ws = tokio::time::timeout(CONNECT_TIMEOUT, connect_relay(&config.relay_url))
         .await
@@ -281,9 +336,10 @@ async fn connect_once(
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
 
-    let welcome = wait_welcome(&mut session, &mut wire)
+    let (welcome_version, welcome, welcome_code) = wait_welcome(&mut session, &mut wire)
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
+    validate_welcome(welcome_version, &welcome_code, &code).map_err(Failure::Auth)?;
     emit_status(
         events,
         ControllerStatus::Connected {
@@ -293,10 +349,27 @@ async fn connect_once(
         },
     );
 
-    connected_loop(config, session, wire, commands, events).await
+    connected_loop(config, session, wire, commands, events, p2p_server, &code).await
 }
 
-async fn wait_welcome(session: &mut SecureSession, wire: &mut RelayWire) -> Result<HostInfo> {
+fn validate_welcome(
+    version: u16,
+    session_code: &str,
+    expected_code: &str,
+) -> std::result::Result<(), String> {
+    if version != PROTOCOL_VERSION {
+        return Err(format!("被控端协议版本不兼容: {version}"));
+    }
+    if session_code != expected_code {
+        return Err("被控端会话码不匹配".into());
+    }
+    Ok(())
+}
+
+async fn wait_welcome(
+    session: &mut SecureSession,
+    wire: &mut RelayWire,
+) -> Result<(u16, HostInfo, String)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let payload = tokio::time::timeout_at(deadline, wire.recv_payload())
@@ -305,7 +378,11 @@ async fn wait_welcome(session: &mut SecureSession, wire: &mut RelayWire) -> Resu
         let plain = session.open(&payload).context("解密失败")?;
         let message = decode_host(&plain)?;
         match message {
-            HostMessage::Welcome { host, .. } => return Ok(host),
+            HostMessage::Welcome {
+                version,
+                host,
+                session_code,
+            } => return Ok((version, host, session_code)),
             HostMessage::Notice { level, text } => {
                 let _ = level;
                 bail!("被控端拒绝会话: {text}");
@@ -316,12 +393,193 @@ async fn wait_welcome(session: &mut SecureSession, wire: &mut RelayWire) -> Resu
     }
 }
 
+enum P2pClientEvent {
+    Ready {
+        generation: u32,
+        local: SocketAddr,
+        remote: SocketAddr,
+    },
+    Frame {
+        generation: u32,
+        message: HostMessage,
+    },
+    Heartbeat {
+        generation: u32,
+        seq: u64,
+    },
+    Stats(P2pDataStats),
+    Failed(String),
+}
+
+struct ClientP2p {
+    attempted: bool,
+    requested_at: Option<Instant>,
+    client_token: Option<[u8; 32]>,
+    events: Option<mpsc::Receiver<P2pClientEvent>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    active: bool,
+    generation: u32,
+    last_activity: Instant,
+    p2p_frames: u64,
+    relay_frames: u64,
+    stats: P2pDataStats,
+    fallback_reason: Option<String>,
+}
+
+impl Default for ClientP2p {
+    fn default() -> Self {
+        Self {
+            attempted: false,
+            requested_at: None,
+            client_token: None,
+            events: None,
+            task: None,
+            active: false,
+            generation: 0,
+            last_activity: Instant::now(),
+            p2p_frames: 0,
+            relay_frames: 0,
+            stats: P2pDataStats::default(),
+            fallback_reason: None,
+        }
+    }
+}
+
+impl ClientP2p {
+    fn transport_stats(&self) -> TransportStats {
+        TransportStats {
+            p2p_active: self.active,
+            generation: self.generation,
+            p2p_frames: self.p2p_frames,
+            relay_frames: self.relay_frames,
+            p2p_udp_datagrams_sent: self.stats.udp_datagrams_sent,
+            p2p_udp_datagrams_received: self.stats.udp_datagrams_received,
+            p2p_bytes_received: self.stats.bytes_received,
+            fallback_reason: self.fallback_reason.clone(),
+        }
+    }
+
+    fn deactivate(&mut self, reason: &str) {
+        if self.active {
+            self.generation = self.generation.saturating_add(1);
+        }
+        self.active = false;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.events = None;
+        self.fallback_reason = Some(reason.to_string());
+    }
+}
+
+fn spawn_p2p_client(
+    server: SocketAddr,
+    code: String,
+    password: String,
+    session_id: [u8; 32],
+    generation: u32,
+    events: mpsc::Sender<P2pClientEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut p2p = match connect_controller(
+            server,
+            &code,
+            &password,
+            &session_id,
+            generation,
+            P2P_SETUP_TIMEOUT,
+        )
+        .await
+        {
+            Ok(p2p) => p2p,
+            Err(error) => {
+                let _ = events
+                    .send(P2pClientEvent::Failed(format!("{error:#}")))
+                    .await;
+                return;
+            }
+        };
+        if events
+            .send(P2pClientEvent::Ready {
+                generation,
+                local: p2p.local_addr(),
+                remote: p2p.remote_addr(),
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut received_since_stats = 0_u64;
+        loop {
+            match p2p.recv_message().await {
+                Ok(message @ HostMessage::FrameChunk { generation, .. }) => {
+                    received_since_stats = received_since_stats.saturating_add(1);
+                    if events
+                        .send(P2pClientEvent::Frame {
+                            generation,
+                            message,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(HostMessage::P2pHeartbeat { generation, seq }) => {
+                    if events
+                        .send(P2pClientEvent::Heartbeat { generation, seq })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // Heartbeats are a natural 2-second clock even when the
+                    // screen is static; use them to keep UDP counters fresh.
+                    if events
+                        .send(P2pClientEvent::Stats(p2p.stats()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(HostMessage::Bye { reason }) => {
+                    let _ = events
+                        .send(P2pClientEvent::Failed(format!("被控端结束 P2P: {reason}")))
+                        .await;
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = events
+                        .send(P2pClientEvent::Failed(format!("{error:#}")))
+                        .await;
+                    return;
+                }
+            }
+            if received_since_stats >= 20 {
+                received_since_stats = 0;
+                if events
+                    .send(P2pClientEvent::Stats(p2p.stats()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    })
+}
+
 async fn connected_loop(
     config: &ControllerConfig,
     mut session: SecureSession,
     mut wire: RelayWire,
     commands: &mut mpsc::Receiver<ControllerCommand>,
     events: &mpsc::Sender<ControllerEvent>,
+    p2p_server: Option<SocketAddr>,
+    code: &str,
 ) -> Result<(), Failure> {
     let initial = QualityUpdate {
         quality: config.quality,
@@ -341,10 +599,34 @@ async fn connected_loop(
         .map_err(|err| Failure::Network(err.to_string()))?;
 
     let mut assembler = FrameAssembler::new();
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(8));
+    let mut gate = FrameGate::new();
+    let mut p2p = ClientP2p::default();
+    if p2p_server.is_some() {
+        let mut client_token = [0_u8; 32];
+        rand::thread_rng().fill(&mut client_token);
+        p2p.attempted = true;
+        p2p.requested_at = Some(Instant::now());
+        p2p.client_token = Some(client_token);
+        send_control(
+            &mut session,
+            &mut wire,
+            &ControlMessage::P2pRequest { client_token },
+        )
+        .await
+        .map_err(|err| Failure::Network(err.to_string()))?;
+    }
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut sweep = tokio::time::interval(Duration::from_secs(2));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
+    p2p_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut transport_tick = tokio::time::interval(P2P_STATS_INTERVAL);
+    transport_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ping_seq = 0_u64;
     let mut last_ping: Option<(u64, Instant)> = None;
+    let mut last_inbound = Instant::now();
+    let mut clipboard = ClipboardBridge::start(config.allow_clipboard);
 
     loop {
         tokio::select! {
@@ -356,6 +638,9 @@ async fn connected_loop(
                     ControllerCommand::Stop => {
                         let _ = send_control(&mut session, &mut wire, &ControlMessage::Bye).await;
                         let _ = aurora_proto::RelayClientMessage::Leave;
+                        if let Some(task) = p2p.task.take() {
+                            task.abort();
+                        }
                         return Err(Failure::Stopped);
                     }
                     ControllerCommand::PointerMove { monitor_id, x, y } => {
@@ -403,16 +688,87 @@ async fn connected_loop(
             }
             payload = wire.recv_payload() => {
                 let payload = payload.map_err(|err| Failure::Network(err.to_string()))?;
+                last_inbound = Instant::now();
                 let plain = session.open(&payload)
                     .map_err(|_| Failure::Network("会话密文校验失败".into()))?;
                 let message = decode_host(&plain)
                     .map_err(|err| Failure::Network(format!("被控端消息无效: {err}")))?;
                 match message {
-                    HostMessage::FrameChunk { .. } => {
-                        if let Some(frame) = assembler.push(message, now_ms())
-                            .map_err(|err| Failure::Network(format!("画面分片无效: {err}")))? {
-                            let _ = events.try_send(ControllerEvent::Frame(decode_frame(frame)?));
+                    message @ HostMessage::FrameChunk { .. } => {
+                        if let Some(frame) = accept_frame(&mut gate, &mut assembler, message)? {
+                            p2p.relay_frames = p2p.relay_frames.saturating_add(1);
+                            let _ =
+                                events.try_send(ControllerEvent::Frame(decode_frame(frame, false)?));
                         }
+                    }
+                    HostMessage::P2pAccept {
+                        generation,
+                        host_token,
+                    } => {
+                        if let (Some(server), Some(client_token)) =
+                            (p2p_server, p2p.client_token)
+                        {
+                            if p2p.task.is_none() {
+                                match derive_p2p_session_id(code, &client_token, &host_token) {
+                                    Ok(session_id) => {
+                                        let (event_tx, event_rx) = mpsc::channel(64);
+                                        let task = spawn_p2p_client(
+                                            server,
+                                            code.to_string(),
+                                            config.password.clone(),
+                                            session_id,
+                                            generation,
+                                            event_tx,
+                                        );
+                                        p2p.events = Some(event_rx);
+                                        p2p.task = Some(task);
+                                        p2p.requested_at = None;
+                                        log::info!("P2P client setup started generation={generation}");
+                                    }
+                                    Err(error) => {
+                                        p2p.deactivate(&format!("P2P 会话绑定失败: {error}"));
+                                        let _ = events.try_send(ControllerEvent::Notice(
+                                            NoticeLevel::Warning,
+                                            "P2P 会话绑定失败，继续使用中继".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HostMessage::P2pReject { reason } => {
+                        p2p.requested_at = None;
+                        p2p.fallback_reason = Some(reason.clone());
+                        let _ = events.try_send(ControllerEvent::Notice(
+                            NoticeLevel::Info,
+                            format!("P2P 不可用，继续使用中继: {reason}"),
+                        ));
+                        let _ =
+                            events.try_send(ControllerEvent::Transport(p2p.transport_stats()));
+                    }
+                    HostMessage::P2pStatus {
+                        generation,
+                        active,
+                        reason,
+                    } => {
+                        if active {
+                            p2p.active = true;
+                            p2p.generation = generation;
+                            p2p.last_activity = Instant::now();
+                            p2p.fallback_reason = None;
+                        } else {
+                            let was_active = p2p.active;
+                            p2p.deactivate(&reason);
+                            p2p.generation = generation;
+                            if was_active {
+                                let _ = events.try_send(ControllerEvent::Notice(
+                                    NoticeLevel::Warning,
+                                    format!("P2P 已回退中继: {reason}"),
+                                ));
+                            }
+                        }
+                        let _ =
+                            events.try_send(ControllerEvent::Transport(p2p.transport_stats()));
                     }
                     HostMessage::Pong { sequence } => {
                         if let Some((seq, started)) = last_ping {
@@ -427,6 +783,9 @@ async fn connected_loop(
                         let _ = events.try_send(ControllerEvent::Notice(level, text));
                     }
                     HostMessage::ClipboardText { text } => {
+                        if config.allow_clipboard && aurora_clipboard::is_syncable(&text) {
+                            clipboard.set_text(text.clone());
+                        }
                         let _ = events.try_send(ControllerEvent::ClipboardText(text));
                     }
                     HostMessage::Bye { reason } => {
@@ -435,15 +794,183 @@ async fn connected_loop(
                     _ => {}
                 }
             }
+            event = recv_p2p_client_event(&mut p2p.events) => {
+                match event {
+                    Some(P2pClientEvent::Ready {
+                        generation,
+                        local,
+                        remote,
+                    }) => {
+                        p2p.active = true;
+                        p2p.generation = generation;
+                        p2p.last_activity = Instant::now();
+                        p2p.fallback_reason = None;
+                        log::info!(
+                            "P2P data path active generation={generation} local={local} remote={remote}"
+                        );
+                        let _ = events.try_send(ControllerEvent::Notice(
+                            NoticeLevel::Info,
+                            "P2P 直连已建立，屏幕数据走 UDP".into(),
+                        ));
+                        let _ =
+                            events.try_send(ControllerEvent::Transport(p2p.transport_stats()));
+                    }
+                    Some(P2pClientEvent::Frame {
+                        generation,
+                        message,
+                    }) => {
+                        let seq = match &message {
+                            HostMessage::FrameChunk { seq, .. } => *seq,
+                            _ => 0,
+                        };
+                        if p2p.active && generation >= p2p.generation {
+                            p2p.last_activity = Instant::now();
+                            if let Some(frame) =
+                                accept_frame(&mut gate, &mut assembler, message)?
+                            {
+                                p2p.p2p_frames = p2p.p2p_frames.saturating_add(1);
+                                let _ = events.try_send(ControllerEvent::Frame(decode_frame(
+                                    frame, true,
+                                )?));
+                            }
+                            let _ = send_control(
+                                &mut session,
+                                &mut wire,
+                                &ControlMessage::P2pAck { generation, seq },
+                            )
+                            .await;
+                        }
+                    }
+                    Some(P2pClientEvent::Heartbeat { generation, seq }) => {
+                        if p2p.active && generation >= p2p.generation {
+                            p2p.last_activity = Instant::now();
+                            let _ = send_control(
+                                &mut session,
+                                &mut wire,
+                                &ControlMessage::P2pAck { generation, seq },
+                            )
+                            .await;
+                        }
+                    }
+                    Some(P2pClientEvent::Stats(stats)) => {
+                        p2p.stats = stats;
+                        let _ =
+                            events.try_send(ControllerEvent::Transport(p2p.transport_stats()));
+                    }
+                    Some(P2pClientEvent::Failed(reason)) => {
+                        let was_active = p2p.active;
+                        p2p.deactivate(&reason);
+                        if was_active {
+                            let _ = events.try_send(ControllerEvent::Notice(
+                                NoticeLevel::Warning,
+                                format!("P2P 数据通道失败，已回退中继: {reason}"),
+                            ));
+                        }
+                        let _ =
+                            events.try_send(ControllerEvent::Transport(p2p.transport_stats()));
+                    }
+                    None => {
+                        p2p.events = None;
+                        if p2p.active {
+                            p2p.deactivate("P2P 事件通道关闭");
+                            let _ = events.try_send(ControllerEvent::Transport(
+                                p2p.transport_stats(),
+                            ));
+                        }
+                    }
+                }
+            }
             _ = heartbeat.tick() => {
+                if heartbeat_expired(last_inbound, Instant::now(), HEARTBEAT_TIMEOUT) {
+                    return Err(Failure::Network(
+                        "心跳超时：30 秒未收到被控端消息".into(),
+                    ));
+                }
                 ping_seq += 1;
                 last_ping = Some((ping_seq, Instant::now()));
                 let message = ControlMessage::Ping { sequence: ping_seq };
                 send_control(&mut session, &mut wire, &message).await
                     .map_err(|err| Failure::Network(err.to_string()))?;
             }
+            _ = sweep.tick() => {
+                assembler.sweep(now_ms(), FRAME_REASSEMBLY_TIMEOUT_MS);
+            }
+            _ = p2p_watchdog.tick() => {
+                if let Some(requested_at) = p2p.requested_at {
+                    if requested_at.elapsed() > Duration::from_secs(6) {
+                        p2p.requested_at = None;
+                        p2p.fallback_reason = Some("P2P 协商超时".into());
+                        let _ = events.try_send(ControllerEvent::Notice(
+                            NoticeLevel::Info,
+                            "P2P 协商超时，继续使用中继".into(),
+                        ));
+                        let _ = events.try_send(ControllerEvent::Transport(
+                            p2p.transport_stats(),
+                        ));
+                    }
+                }
+                if p2p.active && p2p_data_expired(p2p.last_activity, Instant::now()) {
+                    p2p.deactivate("P2P 数据通道 5 秒无数据");
+                    let _ = events.try_send(ControllerEvent::Notice(
+                        NoticeLevel::Warning,
+                        "P2P 数据通道 5 秒无数据，已回退中继".into(),
+                    ));
+                    let _ = events.try_send(ControllerEvent::Transport(
+                        p2p.transport_stats(),
+                    ));
+                }
+            }
+            _ = transport_tick.tick() => {
+                let _ = events.try_send(ControllerEvent::Transport(p2p.transport_stats()));
+            }
+            clipboard_event = clipboard.recv(), if clipboard.is_enabled() => {
+                match clipboard_event {
+                    Some(text) => {
+                        let message = ControlMessage::ClipboardText { text };
+                        send_control(&mut session, &mut wire, &message).await
+                            .map_err(|err| Failure::Network(err.to_string()))?;
+                    }
+                    None => clipboard.shutdown(),
+                }
+            }
         }
     }
+}
+
+async fn recv_p2p_client_event(
+    events: &mut Option<mpsc::Receiver<P2pClientEvent>>,
+) -> Option<P2pClientEvent> {
+    match events {
+        Some(events) => events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn accept_frame(
+    gate: &mut FrameGate,
+    assembler: &mut FrameAssembler,
+    message: HostMessage,
+) -> Result<Option<AssembledFrame>, Failure> {
+    if let HostMessage::FrameChunk {
+        generation,
+        seq,
+        offset,
+        total_len,
+        ref data,
+        ..
+    } = message
+    {
+        if !gate.accepts(generation, seq, offset, total_len, data.len()) {
+            return Ok(None);
+        }
+    }
+    assembler
+        .push(message, now_ms())
+        .map_err(|err| Failure::Network(format!("画面分片无效: {err}")))
+}
+
+fn p2p_data_expired(last_activity: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_activity) > P2P_DATA_TIMEOUT
 }
 
 fn send_control<'a>(
@@ -458,7 +985,7 @@ fn send_control<'a>(
     })
 }
 
-fn decode_frame(frame: AssembledFrame) -> Result<RemoteFrame, Failure> {
+fn decode_frame(frame: AssembledFrame, via_p2p: bool) -> Result<RemoteFrame, Failure> {
     if frame.width == 0 || frame.height == 0 || frame.data.len() > aurora_proto::MAX_FRAME_BYTES {
         return Err(Failure::Network("被控端画面尺寸无效".into()));
     }
@@ -473,6 +1000,7 @@ fn decode_frame(frame: AssembledFrame) -> Result<RemoteFrame, Failure> {
         rgba: rgba.into_raw(),
         received_at: Instant::now(),
         jpeg_bytes: frame.data.len(),
+        via_p2p,
     })
 }
 
@@ -517,5 +1045,73 @@ mod tests {
     fn reconnected_session_accepts_frame_sequence_restart() {
         assert!(!accepts_frame(1200, 1));
         assert!(accepts_frame(0, 1));
+    }
+
+    #[test]
+    fn heartbeat_times_out_only_after_grace_period() {
+        let now = Instant::now();
+        let last = now.checked_sub(Duration::from_secs(20)).unwrap();
+        assert!(!heartbeat_expired(last, now, Duration::from_secs(30)));
+        let stale = now.checked_sub(Duration::from_secs(31)).unwrap();
+        assert!(heartbeat_expired(stale, now, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn welcome_requires_matching_protocol_and_session_code() {
+        assert!(validate_welcome(PROTOCOL_VERSION, "ABC-DEF-GHJ", "ABC-DEF-GHJ").is_ok());
+        assert!(validate_welcome(PROTOCOL_VERSION + 1, "ABC-DEF-GHJ", "ABC-DEF-GHJ").is_err());
+        assert!(validate_welcome(PROTOCOL_VERSION, "ABC-DEF-GHK", "ABC-DEF-GHJ").is_err());
+    }
+
+    #[test]
+    fn p2p_failure_keeps_relay_frames_flowing() {
+        let mut p2p = ClientP2p::default();
+        p2p.active = true;
+        p2p.generation = 4;
+        p2p.deactivate("P2P 握手失败");
+        assert!(!p2p.active);
+        assert_eq!(p2p.generation, 5);
+        assert_eq!(p2p.fallback_reason.as_deref(), Some("P2P 握手失败"));
+
+        // Relay frames use the new generation and must still pass the gate.
+        let mut gate = FrameGate::new();
+        assert!(gate.accepts(p2p.generation, 21, 0, 8, 4));
+        assert!(gate.accepts(p2p.generation, 21, 4, 8, 4));
+    }
+
+    #[test]
+    fn p2p_timeout_falls_back_to_relay_after_five_seconds() {
+        let now = Instant::now();
+        let fresh = now.checked_sub(Duration::from_secs(4)).unwrap();
+        let stale = now.checked_sub(Duration::from_secs(6)).unwrap();
+        assert!(!p2p_data_expired(fresh, now));
+        assert!(p2p_data_expired(stale, now));
+
+        let mut p2p = ClientP2p::default();
+        p2p.active = true;
+        p2p.generation = 7;
+        p2p.last_activity = stale;
+        if p2p_data_expired(p2p.last_activity, now) {
+            p2p.deactivate("P2P 数据通道 5 秒无数据");
+        }
+        assert!(!p2p.active);
+        assert_eq!(p2p.generation, 8);
+        assert_eq!(
+            p2p.fallback_reason.as_deref(),
+            Some("P2P 数据通道 5 秒无数据")
+        );
+    }
+
+    #[test]
+    fn relay_and_p2p_duplicates_are_dropped_by_generation_gate() {
+        let mut gate = FrameGate::new();
+        // P2P generation 2 frame is accepted exactly once.
+        assert!(gate.accepts(2, 30, 0, 8, 4));
+        assert!(gate.accepts(2, 30, 4, 8, 4));
+        assert!(!gate.accepts(2, 30, 0, 8, 4));
+        // A delayed relay copy from the previous generation is stale.
+        assert!(!gate.accepts(0, 30, 0, 8, 4));
+        // A duplicate P2P chunk after completion is also rejected.
+        assert!(!gate.accepts(2, 30, 4, 8, 4));
     }
 }

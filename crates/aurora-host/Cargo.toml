@@ -9,6 +9,8 @@ name = "aurora-host"
 path = "src/main.rs"
 
 [dependencies]
+aurora-clipboard = { path = "../aurora-clipboard" }
+aurora-p2p = { path = "../aurora-p2p" }
 aurora-proto = { path = "../aurora-proto" }
 anyhow.workspace = true
 async-trait = "0.1"
@@ -30,4 +32,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 xcap = "0.9.11"
+zeroize.workspace = true
 

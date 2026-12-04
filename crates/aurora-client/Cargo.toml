@@ -13,10 +13,11 @@ name = "aurora-smoke"
 path = "src/bin/smoke.rs"
 
 [dependencies]
+aurora-clipboard = { path = "../aurora-clipboard" }
+aurora-p2p = { path = "../aurora-p2p" }
 aurora-proto = { path = "../aurora-proto" }
 aurora-host = { path = "../aurora-host" }
 anyhow.workspace = true
-arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 async-trait = "0.1"
 base64.workspace = true
 bytes.workspace = true
@@ -32,6 +33,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

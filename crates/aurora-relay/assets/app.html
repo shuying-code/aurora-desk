@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aurora Desk · 浏览器客户端</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="client-body">
+  <div class="shell client-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="mark" aria-hidden="true">A</div>
+        <div>
+          <h1>Aurora Desk</h1>
+          <p>浏览器控制器 · 端到端加密</p>
+        </div>
+      </div>
+      <div class="status-pill" id="conn-pill" data-testid="conn-pill">
+        <span class="dot"></span><span id="status-text" data-testid="status-text">未连接</span>
+      </div>
+    </header>
+
+    <main class="client-main">
+      <section class="connect-panel" id="connect-panel">
+        <div class="connect-copy">
+          <p class="eyebrow">BROWSER CONTROLLER</p>
+          <h2>连接远程桌面</h2>
+          <p class="muted">Noise XXpsk3 握手与传输加密全部在本浏览器内完成。密码只用于本地派生 PSK，不会发送给 relay。</p>
+        </div>
+        <form id="connect-form" class="connect-form" autocomplete="off">
+          <label>
+            <span>Relay 地址</span>
+            <input id="relay-input" name="relay" placeholder="默认同源" spellcheck="false">
+          </label>
+          <label>
+            <span>会话码</span>
+            <input id="code-input" name="code" placeholder="ABC-DEF-GHJ" spellcheck="false" maxlength="16" required>
+          </label>
+          <label>
+            <span>密码</span>
+            <input id="password-input" name="password" type="password" placeholder="至少 12 位" maxlength="128" required>
+          </label>
+          <button id="connect-button" type="submit">建立加密连接</button>
+          <p class="form-hint" id="form-hint" data-testid="form-hint">支持鼠标移动、点击、滚轮与键盘；同一 host 同时仅允许 1 个 controller。</p>
+        </form>
+      </section>
+
+      <section class="viewer" id="viewer" hidden>
+        <div class="viewer-bar">
+          <div>
+            <strong id="host-name">远程桌面</strong>
+            <span class="muted" id="frame-meta">等待画面…</span>
+          </div>
+          <div class="viewer-actions">
+            <span class="tag" id="frame-stats" data-testid="frame-stats">0 帧</span>
+            <button id="disconnect-button" class="secondary" type="button">断开</button>
+          </div>
+        </div>
+        <div class="canvas-wrap" id="canvas-wrap" tabindex="0">
+          <canvas id="screen" width="1280" height="720" data-testid="screen"></canvas>
+          <div class="canvas-empty" id="canvas-empty">等待首帧…</div>
+        </div>
+      </section>
+
+      <section class="notes">
+        <p><strong>当前数据面：</strong>浏览器客户端走 relay 密文转发；桌面客户端才支持 UDP P2P 直连。relay 无法解密画面或输入。</p>
+        <p><strong>兼容性：</strong>客户端与控制台已在 Windows 实测 Chromium（Chrome/Edge）与 Firefox；Safari 未实机验收，其他当前版本浏览器不作兼容性承诺。</p>
+      </section>
+    </main>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

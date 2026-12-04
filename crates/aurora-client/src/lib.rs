@@ -8,5 +8,5 @@ pub mod transport;
 pub use app::AuroraApp;
 pub use session::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
-    RemoteFrame,
+    RemoteFrame, TransportStats,
 };

@@ -3,8 +3,11 @@ resolver = "2"
 members = [
     "crates/aurora-proto",
     "crates/aurora-relay",
+    "crates/aurora-p2p",
+    "crates/aurora-clipboard",
     "crates/aurora-host",
     "crates/aurora-client",
+    "crates/aurora-web-core",
 ]
 
 [workspace.package]

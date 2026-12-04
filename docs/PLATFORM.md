@@ -17,6 +17,7 @@
 | macOS 12+ | `xcap`，需「屏幕录制」授权 | `enigo`，需「辅助功能」授权 | 代码路径存在 | 未实机验证 |
 | Linux X11 | `xcap` 代码路径 | `enigo` 代码路径 | 代码路径存在 | 未实机验证 |
 | Linux Wayland | 需 portal，当前未适配 | 通常受限 | 代码路径存在 | 未实机验证 |
+| 浏览器（Chromium / Firefox） | 不采集本机屏幕 | 页面事件经 relay 发给 host 的 `enigo` | `/app` Web | Windows 本机已实测 Chromium 与 Firefox；Safari 未实测 |
 
 `xcap 0.9.11`、`enigo 0.6.1`、`arboard 3.7.0`、`snow 0.10.0` 已在当前锁文件中解析并编译。依赖能编译不等于对应平台采集/注入可用。
 
@@ -27,10 +28,10 @@
 ### 已验证
 
 - 显示器：`id=65537`、`x=0`、`y=0`、`3840×2160`、`scale_factor=1.5`。
-- 采集缩放目标：`1600×900`。
-- 真实 JPEG：`224263` 字节。
-- 输入屏障延迟：`5 ms / 4 ms / 2 ms / 0 ms / 1 ms / 1 ms`。
-- 鼠标：`(1995,1035) -> (409,317)`，`moved=true`。
+- 采集缩放目标：`1280×720`（`2026-12-04` 本轮 smoke）。
+- 真实 JPEG：`45215` 字节；重连会话多分片帧为 `127051` 字节。
+- 输入屏障延迟：`3 ms / 2 ms / 5 ms / 0 ms / 1 ms / 1 ms`。
+- 鼠标：`(1340,948) -> (410,316)`，`moved=true`。
 - `ShiftLeft`：按下 `true`、抬起 `true`。
 - host 日志确认 pointer、mouse button、key Down/Up 注入。
 - GUI 真实启动，连接页和被控页截图完成，密码已遮罩。
@@ -63,7 +64,23 @@ cargo test --workspace --offline
 cargo fmt --all -- --check
 ```
 
-本次结果：check 通过、tests 14/5/7/6 全部通过、fmt 通过。
+本次结果：check 通过、tests 20/16/19/1/15/15/3（89/89）全部通过、fmt 通过。
+
+## 浏览器（客户端与控制台）
+
+### 已验证
+
+- `aurora-relay` 同源控制台 `/admin`：Chromium/Edge 与 Firefox 161.0.1 均实测渲染、3 秒自动刷新、窄屏可用、无 console error、无完整房间码泄漏。
+- 浏览器客户端 `/app`：Edge 与 Firefox 161.0.1 均完成 WASM 自检并收到真实 `1600×900` JPEG 帧；Edge 还验证了鼠标移动、左键 down/up、Shift down/up 真实注入和 35 秒静置不断线。
+- 两个独立 Edge 进程同时打开控制台正常；桌面 + 浏览器两种客户端可连接不同 host 并行运行。
+- Safari 未实机验收。
+
+### 限制
+
+- 浏览器客户端只支持 relay 数据面，不支持 P2P、剪贴板、文件传输和显示器选择；默认使用第一个显示器。
+- 同一 host 同一时刻只允许 1 个 controller，不支持同一 host 多 controller。
+- WASM/JS 内存清零能力弱于桌面 Rust `Zeroizing`；密码输入框会在握手后清空，但不能宣称同等内存保障。
+- 页面与 WASM 由 relay 同源提供；被攻陷的 relay 可以篡改前端代码。这是 Web 部署边界。
 
 ## macOS
 
@@ -125,7 +142,7 @@ cargo build --workspace --release
 | 屏幕采集 | 已验证 | 需授权，未验证 | 未验证 | 未适配 |
 | 键鼠注入 | 已验证 | 需授权，未验证 | 未验证 | 通常受限 |
 | 多显示器 | 逻辑已接通，未实机 | 未验证 | 未验证 | 受限 |
-| 剪贴板 | 未实现 | 未实现 | 未实现 | 未实现 |
+| 剪贴板文本 | 代码/单测通过，待双机验收 | 未验证 | 未验证 | 依赖 X11/Wayland，未验证 |
 | 托盘/开机自启 | 未实现 | 未实现 | 未实现 | 未实现 |
 
 ## 验证记录要求

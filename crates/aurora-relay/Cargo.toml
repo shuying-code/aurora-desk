@@ -9,6 +9,7 @@ name = "aurora-relay"
 path = "src/main.rs"
 
 [dependencies]
+aurora-p2p = { path = "../aurora-p2p" }
 aurora-proto = { path = "../aurora-proto" }
 anyhow.workspace = true
 axum.workspace = true
