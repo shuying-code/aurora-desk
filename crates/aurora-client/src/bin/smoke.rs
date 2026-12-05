@@ -185,7 +185,7 @@ async fn run() -> Result<(), String> {
     let mut frame = None;
     let mut transport = TransportStats::default();
     let mut saw_p2p_frame = false;
-    let mut file_offers: Vec<(u32, String, u64, [u8; 32])> = Vec::new();
+    let mut file_offers: Vec<(u32, String, u64, Option<[u8; 32]>)> = Vec::new();
 
     while tokio::time::Instant::now() < deadline {
         let event = tokio::time::timeout_at(deadline, session.events.recv())
@@ -266,7 +266,9 @@ async fn run() -> Result<(), String> {
             } => {
                 println!(
                     "file offer id={transfer_id} name={name} size={size} sha256={}",
-                    hex::encode(sha256)
+                    sha256
+                        .map(|value| hex::encode(value))
+                        .unwrap_or_else(|| "pending".into())
                 );
                 file_offers.push((transfer_id, name, size, sha256));
             }
@@ -448,10 +450,13 @@ async fn run() -> Result<(), String> {
             wait_for_file_completion(&mut session, FileDirection::Download, deadline).await?;
         let actual_sha =
             aurora_file::hash_file(&path).map_err(|err| format!("计算下载文件哈希失败: {err}"))?;
-        if saved_sha != expected_sha || actual_sha != expected_sha {
+        let expected = expected_sha.unwrap_or(saved_sha);
+        if saved_sha != expected || actual_sha != expected {
             return Err(format!(
                 "下载文件哈希不一致: offer={} event={} disk={}",
-                hex::encode(expected_sha),
+                expected_sha
+                    .map(|value| hex::encode(value))
+                    .unwrap_or_else(|| "pending".into()),
                 hex::encode(saved_sha),
                 hex::encode(actual_sha)
             ));
@@ -576,9 +581,9 @@ async fn wait_for_reconnect(
 async fn wait_for_file_offer(
     session: &mut ControllerSession,
     wanted_name: &str,
-    offers: &mut Vec<(u32, String, u64, [u8; 32])>,
+    offers: &mut Vec<(u32, String, u64, Option<[u8; 32]>)>,
     deadline: tokio::time::Instant,
-) -> Result<(u32, String, u64, [u8; 32]), String> {
+) -> Result<(u32, String, u64, Option<[u8; 32]>), String> {
     if let Some(found) = offers
         .iter()
         .find(|(_, name, _, _)| name == wanted_name)
@@ -600,7 +605,9 @@ async fn wait_for_file_offer(
             } => {
                 println!(
                     "file offer id={transfer_id} name={name} size={size} sha256={}",
-                    hex::encode(sha256)
+                    sha256
+                        .map(|value| hex::encode(value))
+                        .unwrap_or_else(|| "pending".into())
                 );
                 if name == wanted_name {
                     return Ok((transfer_id, name, size, sha256));

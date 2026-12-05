@@ -186,6 +186,10 @@ impl AuroraApp {
                 .allow_file_transfer
                 .then(|| std::path::PathBuf::from(self.settings.file_share_dir.clone()))
                 .filter(|path| !path.as_os_str().is_empty()),
+            file_receive_quota_bytes: self
+                .settings
+                .allow_file_transfer
+                .then_some(self.settings.file_receive_quota_gb as u64 * 1024 * 1024 * 1024),
             p2p_server: Some(self.settings.p2p_server.clone()).filter(|v| !v.trim().is_empty()),
         };
         match HostSession::start_on(&self.runtime, config) {
@@ -1387,6 +1391,23 @@ impl AuroraApp {
                                 egui::TextEdit::singleline(&mut self.settings.file_share_dir)
                                     .hint_text("被控时可被下载的目录，留空则不下发文件")
                                     .desired_width(360.0),
+                            )
+                            .changed()
+                        {
+                            self.schedule_save();
+                        }
+                        ui.end_row();
+                        ui.label("接收配额");
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut self.settings.file_receive_quota_gb,
+                                    1..=1024,
+                                )
+                                .suffix(" GB"),
+                            )
+                            .on_hover_text(
+                                "被控端接收文件目录的总量上限；同时始终保留至少 512 MiB 磁盘空间。",
                             )
                             .changed()
                         {

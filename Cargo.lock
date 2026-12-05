@@ -313,10 +313,12 @@ name = "aurora-file"
 version = "0.1.0"
 dependencies = [
  "aurora-proto",
+ "libc",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

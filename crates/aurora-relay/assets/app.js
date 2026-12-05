@@ -237,7 +237,7 @@
   async function handleHostPayload(base64) {
     const event = call1("aurora_open_host", base64);
     if (event.kind === "welcome") {
-      if (event.version !== 2) {
+      if (event.version !== 3) {
         throw new Error(`协议版本不匹配: ${event.version}`);
       }
       if (normalizeCode(event.session_code) !== expectedCode) {

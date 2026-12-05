@@ -2,7 +2,7 @@
 
 本文固定 Aurora Desk `0.1.0` 的线上协议。字段、长度和顺序以 `crates/aurora-proto/src/lib.rs` 为准；本文区分已经实现的行为与仍未补齐的边界检查。
 
-协议版本：`2`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。
+协议版本：`3`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。版本 `2` → `3` 新增双向 `FileDigest` 并允许 `FileOffer.sha256` 使用全零待定哨兵。
 
 ## 1. 连接与分层
 
@@ -164,7 +164,7 @@ ControlMessage::P2pAck { generation: u32, seq: u64 }
 
 - 密码只在浏览器内用于 Argon2id 派生 PSK，不发送给 relay；PSK 与 Noise 密钥不出 WASM 内存边界。
 - 不得实现“relay 代理解密”或明文降级路径。
-- `Welcome` 必须校验 `version == 2` 且 `session_code` 归一化后与用户输入一致；否则拒绝会话。
+- `Welcome` 必须校验 `version == 3` 且 `session_code` 归一化后与用户输入一致；否则拒绝会话。
 - 浏览器当前不支持 P2P，仅走 relay 密文转发；不实现剪贴板、文件传输、显示器选择。
 
 ## 3. 会话码与密码
@@ -234,7 +234,7 @@ sequenceDiagram
 - PSK 使用 `Builder::psk(3, &psk)` 装入第 3 个 PSK 位置。
 - 握手消息不额外套 bincode，每条握手消息直接作为一个 relay `payload`。
 - 握手完成后，每条 Noise transport message 对应一个 `payload`，明文是一条 bincode `ControlMessage` 或 `HostMessage`。
-- 协议版本必须为 `2`；`Hello.version` 与 `Welcome.version` 不匹配时应拒绝会话。
+- 协议版本必须为 `3`；`Hello.version` 与 `Welcome.version` 不匹配时应拒绝会话。
 - 浏览器客户端使用同一协议名、同一 PSK 派生参数，由 `aurora-web-core` 内嵌的 snow/Argon2id 实现完成握手；固定向量测试要求 Rust 与 WASM 的 `msg1/msg2/msg3` 长度、握手哈希和密文互解一致。不许手写一套近似协议或放宽握手校验。
 
 错误密码必须导致 Noise 握手失败。协议测试 `wrong_password_fails_the_handshake` 通过；Windows 本机真实 relay 路径也已验证错误密码无法建立会话、host 不会发送帧。不得把“UI 显示密码错误”当成唯一验证。
@@ -256,7 +256,7 @@ sequenceDiagram
 | `Key` | `Text` / `Down` / `Up` | 文本输入或按键事件 |
 | `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
 | `ClipboardImage` | `width`、`height`、`rgba` | P1，未实现 |
-| `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
+| `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `P2pRequest` | `client_token: [u8;32]` | 请求建立 P2P 数据面；token 只经 relay Noise |
 | `P2pAck` | `generation`、`seq` | 确认收到 P2P 帧/心跳，走 relay 控制面 |
 | `Ping` | `sequence` | 应用层保活 |
@@ -276,7 +276,7 @@ sequenceDiagram
 | `FrameChunk` | 见下文 | JPEG 帧分片 |
 | `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
 | `ClipboardImage` | P1 | 未实现 |
-| `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
+| `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `Pong` | `sequence` | 对应 `Ping` |
 | `Notice` | `level`、`text` | 面向用户的提示，不得包含秘密 |
 | `Bye` | `reason` | 正常结束 |
@@ -318,17 +318,17 @@ FrameChunk {
 
 上传（controller -> host）：
 
-1. controller 发送 `FileOffer { transfer_id, name, size, sha256 }`，`sha256` 是整文件摘要。
+1. controller 发送 `FileOffer { transfer_id, name, size, sha256 }`；`sha256` 为 `[0u8; 32]`（`FILE_DIGEST_PENDING`）表示摘要稍后随 `FileDigest` 送达，不需要预先读完整文件。
 2. host 校验名称、大小并创建接收状态；成功回 `FileAccept`，失败回 `FileCancel`。
 3. controller 按 `offset` 从 0 递增发送 `FileChunk`，单块 `data` 不超过 60 KiB。
-4. controller 发送 `FileComplete`；host 校验已收字节数和 SHA-256，flush 后把同目录临时文件原子改名为最终文件，成功回 `FileComplete`，失败回 `FileCancel`。
+4. controller 在最后一块之后发送 `FileDigest { transfer_id, sha256 }`，再发送 `FileComplete`；host 校验已收字节数和摘要，flush 后把同目录临时文件原子改名为最终文件，成功回 `FileComplete`，失败回 `FileCancel`。
 5. 任一侧可发送 `FileCancel`；接收端删除临时文件。取消后重传必须从 0 开始，没有断点续传。
 
 下载（host -> controller）：
 
-1. host 以 `--share-dir` 启动时，在会话建立后扫描该目录顶层的普通文件（跳过符号链接、目录和超过 4 GiB 的文件，最多 16 个），逐个发送 `HostMessage::FileOffer`。协议没有目录浏览/任意路径读取接口。
-2. controller 对一个 offer 回 `FileAccept`；host 按 60 KiB 分片发送 `FileChunk`，最后发送 `FileComplete`。
-3. controller 使用与上传相同的临时文件 + 长度 + SHA-256 + 原子改名流程落盘；失败发送 `FileCancel`。
+1. host 以 `--share-dir` 启动时，只读取该目录顶层普通文件的元数据（跳过符号链接、目录和超过 4 GiB 的文件，最多 16 个），发送 `HostMessage::FileOffer { sha256: [0u8; 32] }`。枚举阶段不预哈希，不阻塞首帧。协议没有目录浏览/任意路径读取接口。
+2. controller 对一个 offer 回 `FileAccept`；host 在按 60 KiB 分片读取文件的同时增量计算 SHA-256，最后依次发送 `FileDigest` 与 `FileComplete`。
+3. controller 使用与上传相同的临时文件 + 长度 + SHA-256 + 原子改名流程落盘；`FileDigest` 必须先于 `FileComplete` 到达，否则拒绝落盘并发送 `FileCancel`。
 
 限制与标识：
 
@@ -336,6 +336,7 @@ FrameChunk {
 - 同一 host 会话同一时刻最多一个上传和一个下载；不能并发多个上传或多个下载。
 - controller 发起的上传 `transfer_id` 从 `0x8000_0000` 起，host 文件 offer 从 1 起，避免两个方向的完成/取消消息混淆。
 - 文件名只允许单个路径组件；拒绝 `..`、`.`、`/`、`\\`、NUL、Windows 保留设备名、`.aurora-` 前缀和符号链接目标。
+- 接收端默认保留 512 MiB 磁盘空间；host 另有 `file_receive_quota_bytes` 目录总量配额（`--receive-quota-gb`，默认 16 GiB，0 表示不限）。
 - 浏览器客户端只实现画面与键鼠，不支持文件传输；不要向浏览器宣传该能力。
 
 ## 6. 保活与重连
@@ -357,7 +358,8 @@ FrameChunk {
 - 拒绝 `..`、`.`、`/`、`\`、绝对路径、NUL、Windows 保留设备名、以 `.aurora-` 开头的名字。
 - 写入前调用 `safe_destination`；若目标已存在，生成 `name (1).ext` 等候选名。
 - 不跟随符号链接；`OutgoingFile` 与共享目录扫描都跳过符号链接，`safe_destination` 拒绝符号链接目标。
-- 接收方先写同目录 `.aurora-part-*` 临时文件，校验长度与 SHA-256 后 flush 并原子改名；失败或取消删除临时文件。
+- 接收方先写同目录 `.aurora-part-*` 临时文件，校验长度与 SHA-256 后 flush 并原子改名；失败或取消删除临时文件。摘要可由 offer 预先携带，也可由 `FileDigest` 在最后一块后补发；没有摘要不得完成落盘。
+- 接收前检查目标卷剩余空间（默认保留 512 MiB）和 host 配置的目录总量配额（默认 16 GiB），超出直接拒绝。
 - 文件传输默认关闭；host 只有配置 `--receive-dir`（接收上传）或 `--share-dir`（提供下载）才启用对应方向。
 
 文本剪贴板上限 12 KiB，随单条控制消息传输；图片剪贴板为 RGBA，未实现。剪贴板可能包含密码、令牌和隐私内容，默认关闭，必须由用户显式启用。
@@ -402,7 +404,7 @@ relay 当前限制：
 
 ## 10. 兼容性与变更规则
 
-- 协议版本为 `2`；任何不兼容的字段、顺序或握手变化都必须提升版本。
+- 协议版本为 `3`；任何不兼容的字段、顺序或握手变化都必须提升版本。
 - 新增可选字段必须评估 bincode 的兼容性；不能假设旧客户端会忽略未知字段。
 - 长度上限只能收紧或按版本切换，不能在未升版本时放宽到旧端无法处理的大小。
 - 文档与 `aurora-proto` 常量不一致时，以实现为准，并立即修正文档。

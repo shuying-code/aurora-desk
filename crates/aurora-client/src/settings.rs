@@ -18,6 +18,7 @@ pub struct Settings {
     pub allow_file_transfer: bool,
     pub file_download_dir: String,
     pub file_share_dir: String,
+    pub file_receive_quota_gb: u32,
     pub start_host_on_launch: bool,
     pub dark_theme: bool,
 }
@@ -37,6 +38,7 @@ impl Default for Settings {
             allow_file_transfer: false,
             file_download_dir: aurora_file::default_download_dir().display().to_string(),
             file_share_dir: String::new(),
+            file_receive_quota_gb: 16,
             start_host_on_launch: false,
             dark_theme: true,
         }
@@ -92,6 +94,7 @@ impl Settings {
             self.file_download_dir = aurora_file::default_download_dir().display().to_string();
         }
         self.file_share_dir = self.file_share_dir.trim().to_string();
+        self.file_receive_quota_gb = self.file_receive_quota_gb.clamp(1, 1024);
     }
 }
 
@@ -141,6 +144,7 @@ mod tests {
         assert!(!settings.relay_url.trim().is_empty());
         assert!(!settings.display_name.trim().is_empty());
         assert!(!settings.allow_clipboard_text);
+        assert_eq!(settings.file_receive_quota_gb, 16);
     }
 
     #[test]
@@ -149,6 +153,7 @@ mod tests {
             quality: 255,
             max_width: 10,
             target_fps: 0,
+            file_receive_quota_gb: 5000,
             relay_url: " ".into(),
             display_name: " ".into(),
             ..Settings::default()
@@ -157,6 +162,7 @@ mod tests {
         assert_eq!(settings.quality, 92);
         assert_eq!(settings.max_width, 480);
         assert_eq!(settings.target_fps, 1);
+        assert_eq!(settings.file_receive_quota_gb, 1024);
         assert!(!settings.relay_url.trim().is_empty());
         assert!(!settings.display_name.trim().is_empty());
     }

@@ -130,14 +130,15 @@ Invoke-RestMethod http://127.0.0.1:8765/health
 ```powershell
 aurora-host --relay wss://desk.example.com --password-file <密码文件> `
   --receive-dir D:\AuroraDesk\receive `
-  --share-dir D:\AuroraDesk\share
+  --share-dir D:\AuroraDesk\share `
+  --receive-quota-gb 16
 ```
 
-- `--receive-dir`：controller 上传文件写入此目录；host 会自动创建目录、拒绝路径穿越/保留名/符号链接目标，先写 `.aurora-part-*` 临时文件，校验长度和 SHA-256 后原子改名。
-- `--share-dir`：host 在会话建立时扫描该目录顶层普通文件（跳过目录和符号链接，最多 16 个，单文件 ≤ 4 GiB）并向 controller 发送 `FileOffer`；没有任意路径浏览接口。
+- `--receive-dir`：controller 上传文件写入此目录；host 会自动创建目录、拒绝路径穿越/保留名/符号链接目标，先写 `.aurora-part-*` 临时文件，校验长度和 SHA-256 后原子改名。接收前检查目标卷至少保留 512 MiB；`--receive-quota-gb`（默认 16，0 为不限）限制该目录普通文件总量，包含进行中的临时文件。
+- `--share-dir`：host 在会话建立时只读取该目录顶层普通文件元数据（跳过目录和符号链接，最多 16 个，单文件 ≤ 4 GiB）并向 controller 发送不含预哈希的 `FileOffer`；实际传输时才按 60 KiB 分片读取并计算摘要，不会因大文件预哈希卡住首帧。没有任意路径浏览接口。
 - 两个目录都应为专用最小权限目录，不要指向系统目录、用户主目录根或包含敏感文件的目录；建议单独磁盘配额和备份策略。
 - relay 不存储文件内容，也不感知文件名；文件块经现有 Noise 会话加密后只作为密文转发。浏览器 `/app` 不支持文件传输，只有桌面客户端可用。
-- 单文件上限 4 GiB，分片 60 KiB；同一会话同一时刻最多一个上传和一个下载；没有断点续传。跨公网大文件与弱网需要单独验收。
+- 单文件上限 4 GiB，分片 60 KiB；同一个会话同一时刻最多一个上传和一个下载；没有断点续传。跨公网大文件与弱网需要单独验收。
 
 ## 6. Web 控制台与浏览器客户端
 

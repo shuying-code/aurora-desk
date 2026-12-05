@@ -390,7 +390,8 @@ pub unsafe extern "C" fn aurora_open_host(payload_ptr: *const u8, payload_len: u
             | HostMessage::FileAccept { .. }
             | HostMessage::FileChunk { .. }
             | HostMessage::FileComplete { .. }
-            | HostMessage::FileCancel { .. } => Ok(succeed(json!({"ok": true, "kind": "ignored"}))),
+            | HostMessage::FileCancel { .. }
+            | HostMessage::FileDigest { .. } => Ok(succeed(json!({"ok": true, "kind": "ignored"}))),
         }
     })
 }

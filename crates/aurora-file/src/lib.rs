@@ -10,9 +10,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use aurora_proto::{safe_destination, safe_file_name, ProtoError, MAX_FILE_CHUNK, MAX_FILE_SIZE};
+use aurora_proto::{
+    safe_destination, safe_file_name, ProtoError, FILE_DIGEST_PENDING, MAX_FILE_CHUNK,
+    MAX_FILE_SIZE,
+};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+/// Keep at least this much free space after accepting a file. This protects
+/// the system volume from being filled by an otherwise valid transfer.
+pub const MIN_FREE_SPACE_RESERVE: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum FileError {
@@ -30,6 +37,16 @@ pub enum FileError {
     Incomplete { received: u64, expected: u64 },
     #[error("SHA-256 校验失败")]
     HashMismatch,
+    #[error("文件摘要缺失，接收端拒绝落盘")]
+    MissingDigest,
+    #[error("接收目录超出配额: 已用 {used}，本次 {requested}，上限 {limit} 字节")]
+    QuotaExceeded {
+        used: u64,
+        requested: u64,
+        limit: u64,
+    },
+    #[error("磁盘剩余空间不足: 剩余 {free}，需要 {required} 字节")]
+    InsufficientSpace { free: u64, required: u64 },
     #[error("文件不是普通文件或为符号链接")]
     NotRegularFile,
     #[error("文件名为空")]
@@ -46,7 +63,28 @@ pub struct FileOfferInfo {
     pub transfer_id: u32,
     pub name: String,
     pub size: u64,
-    pub sha256: [u8; 32],
+    /// `None` means the SHA-256 follows in a `FileDigest` message after the
+    /// chunks. The wire offer uses [`FILE_DIGEST_PENDING`] for this case.
+    pub sha256: Option<[u8; 32]>,
+}
+
+/// Local receive-side limits applied before an incoming file is accepted.
+#[derive(Debug, Clone, Copy)]
+pub struct ReceivePolicy {
+    /// Maximum total bytes of regular files allowed in the destination
+    /// directory after this transfer. `None` disables the quota.
+    pub max_total_bytes: Option<u64>,
+    /// Free space that must remain on the target volume after this transfer.
+    pub min_free_bytes: u64,
+}
+
+impl Default for ReceivePolicy {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: None,
+            min_free_bytes: MIN_FREE_SPACE_RESERVE,
+        }
+    }
 }
 
 /// Receives one file into a directory.
@@ -64,7 +102,7 @@ pub struct IncomingTransfer {
     hasher: Sha256,
     size: u64,
     received: u64,
-    sha256: [u8; 32],
+    sha256: Option<[u8; 32]>,
     finished: bool,
 }
 
@@ -88,6 +126,27 @@ impl IncomingTransfer {
         sha256: [u8; 32],
         dir: &Path,
     ) -> Result<Self, FileError> {
+        Self::begin_with_policy(
+            transfer_id,
+            name,
+            size,
+            sha256,
+            dir,
+            ReceivePolicy::default(),
+        )
+    }
+
+    /// Like [`IncomingTransfer::begin`], but applies a destination quota and a
+    /// required free-space reserve. The zero digest sentinel means the digest
+    /// arrives later through [`IncomingTransfer::set_sha256`].
+    pub fn begin_with_policy(
+        transfer_id: u32,
+        name: &str,
+        size: u64,
+        sha256: [u8; 32],
+        dir: &Path,
+        policy: ReceivePolicy,
+    ) -> Result<Self, FileError> {
         if size > MAX_FILE_SIZE {
             return Err(FileError::TooLarge(size));
         }
@@ -98,6 +157,22 @@ impl IncomingTransfer {
         std::fs::create_dir_all(dir)?;
         // Validate early so a session never starts for a colliding unsafe name.
         let _ = safe_destination(dir, &name)?;
+        if let Some(limit) = policy.max_total_bytes {
+            let used = directory_usage(dir)?;
+            if used.saturating_add(size) > limit {
+                return Err(FileError::QuotaExceeded {
+                    used,
+                    requested: size,
+                    limit,
+                });
+            }
+        }
+        if let Some(free) = available_space(dir)? {
+            let required = size.saturating_add(policy.min_free_bytes);
+            if free < required {
+                return Err(FileError::InsufficientSpace { free, required });
+            }
+        }
         let temp_name = format!(".aurora-part-{transfer_id}-{}", uuid::Uuid::new_v4());
         let temp_path = dir.join(temp_name);
         let file = OpenOptions::new()
@@ -113,7 +188,7 @@ impl IncomingTransfer {
             hasher: Sha256::new(),
             size,
             received: 0,
-            sha256,
+            sha256: (sha256 != FILE_DIGEST_PENDING).then_some(sha256),
             finished: false,
         })
     }
@@ -134,8 +209,21 @@ impl IncomingTransfer {
         self.received
     }
 
-    pub fn sha256(&self) -> [u8; 32] {
+    pub fn sha256(&self) -> Option<[u8; 32]> {
         self.sha256
+    }
+
+    /// Sets or replaces the expected digest before `finish`. Used for offers
+    /// whose digest arrives in a separate `FileDigest` message.
+    pub fn set_sha256(&mut self, sha256: [u8; 32]) -> Result<(), FileError> {
+        if self.finished {
+            return Err(FileError::MissingDigest);
+        }
+        if sha256 == FILE_DIGEST_PENDING {
+            return Err(FileError::MissingDigest);
+        }
+        self.sha256 = Some(sha256);
+        Ok(())
     }
 
     /// Writes the next chunk. Chunks must arrive in order and may not exceed
@@ -175,7 +263,8 @@ impl IncomingTransfer {
             });
         }
         let digest: [u8; 32] = self.hasher.clone().finalize().into();
-        if !constant_time_eq(&digest, &self.sha256) {
+        let expected = self.sha256.ok_or(FileError::MissingDigest)?;
+        if !constant_time_eq(&digest, &expected) {
             return Err(FileError::HashMismatch);
         }
         let mut file = self.file.take().ok_or(FileError::Incomplete {
@@ -217,6 +306,7 @@ pub struct OutgoingFile {
     path: PathBuf,
     file: File,
     offset: u64,
+    hasher: Option<Sha256>,
 }
 
 impl std::fmt::Debug for OutgoingFile {
@@ -230,7 +320,24 @@ impl std::fmt::Debug for OutgoingFile {
 }
 
 impl OutgoingFile {
+    /// Opens a file without hashing it. The digest is computed while chunks
+    /// are read and must be sent before `FileComplete`.
     pub fn open(transfer_id: u32, path: &Path) -> Result<Self, FileError> {
+        Self::open_inner(transfer_id, path, None)
+    }
+
+    /// Opens a file and hashes it immediately. Useful for callers that need a
+    /// digest before transfer (for example diagnostics or tests).
+    pub fn open_hashed(transfer_id: u32, path: &Path) -> Result<Self, FileError> {
+        let sha256 = hash_file(path)?;
+        Self::open_inner(transfer_id, path, Some(sha256))
+    }
+
+    fn open_inner(
+        transfer_id: u32,
+        path: &Path,
+        sha256: Option<[u8; 32]>,
+    ) -> Result<Self, FileError> {
         let metadata = std::fs::symlink_metadata(path)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(FileError::NotRegularFile);
@@ -243,8 +350,8 @@ impl OutgoingFile {
             .and_then(|value| value.to_str())
             .ok_or(FileError::MissingName)?;
         let name = safe_file_name(name)?;
-        let sha256 = hash_file(path)?;
         let file = File::open(path)?;
+        let hasher = sha256.is_none().then(Sha256::new);
         Ok(Self {
             offer: FileOfferInfo {
                 transfer_id,
@@ -255,6 +362,7 @@ impl OutgoingFile {
             path: path.to_path_buf(),
             file,
             offset: 0,
+            hasher,
         })
     }
 
@@ -274,9 +382,26 @@ impl OutgoingFile {
         let length = remaining.min(MAX_FILE_CHUNK as u64) as usize;
         let mut data = vec![0_u8; length];
         self.file.read_exact(&mut data)?;
+        if let Some(hasher) = self.hasher.as_mut() {
+            hasher.update(&data);
+        }
         let offset = self.offset;
         self.offset += length as u64;
         Ok(Some((offset, data)))
+    }
+
+    /// Returns the precomputed digest when the file was opened with one;
+    /// otherwise returns `Some` only after the declared length was read.
+    pub fn digest(&self) -> Option<[u8; 32]> {
+        if let Some(sha256) = self.offer.sha256 {
+            return Some(sha256);
+        }
+        if self.offset < self.offer.size {
+            return None;
+        }
+        self.hasher
+            .as_ref()
+            .map(|hasher| hasher.clone().finalize().into())
     }
 }
 
@@ -314,6 +439,69 @@ pub fn list_shared_files(dir: &Path, limit: usize) -> std::io::Result<Vec<PathBu
     files.sort();
     files.truncate(limit);
     Ok(files)
+}
+
+/// Sums the sizes of top-level regular files (including `.aurora-part-*`
+/// in-flight files) without following symlinks.
+pub fn directory_usage(dir: &Path) -> std::io::Result<u64> {
+    let mut total = 0_u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.is_file() && !metadata.file_type().is_symlink() {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
+}
+
+/// Best-effort free space for the volume containing `dir`.
+///
+/// Returns `Ok(None)` on platforms without an implemented query. Callers must
+/// treat that as "unknown", not as "unlimited".
+pub fn available_space(dir: &Path) -> std::io::Result<Option<u64>> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free = 0_u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(Some(free));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径包含 NUL"))?;
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        let rc = unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stats = unsafe { stats.assume_init() };
+        let free = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+        return Ok(Some(free));
+    }
+    #[allow(unreachable_code)]
+    Ok(None)
 }
 
 /// Default controller download directory.
@@ -428,6 +616,48 @@ mod tests {
     }
 
     #[test]
+    fn incoming_transfer_accepts_deferred_digest_before_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"lazy digest";
+        let mut transfer =
+            IncomingTransfer::begin(5, "lazy.bin", payload.len() as u64, [0_u8; 32], dir.path())
+                .unwrap();
+        assert!(transfer.write_chunk(0, payload).unwrap());
+        assert!(matches!(transfer.finish(), Err(FileError::MissingDigest)));
+
+        let mut transfer =
+            IncomingTransfer::begin(6, "lazy.bin", payload.len() as u64, [0_u8; 32], dir.path())
+                .unwrap();
+        assert!(transfer.write_chunk(0, payload).unwrap());
+        transfer.set_sha256(sha(payload)).unwrap();
+        let path = transfer.finish().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), payload);
+    }
+
+    #[test]
+    fn incoming_transfer_enforces_quota_and_free_space_reserve() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("existing.bin"), vec![0_u8; 100]).unwrap();
+        let quota = ReceivePolicy {
+            max_total_bytes: Some(120),
+            min_free_bytes: 0,
+        };
+        assert!(matches!(
+            IncomingTransfer::begin_with_policy(1, "new.bin", 30, [0_u8; 32], dir.path(), quota),
+            Err(FileError::QuotaExceeded { .. })
+        ));
+
+        let no_space = ReceivePolicy {
+            max_total_bytes: None,
+            min_free_bytes: u64::MAX,
+        };
+        assert!(matches!(
+            IncomingTransfer::begin_with_policy(2, "new.bin", 30, [0_u8; 32], dir.path(), no_space),
+            Err(FileError::InsufficientSpace { .. })
+        ));
+    }
+
+    #[test]
     fn incoming_transfer_rejects_overflow_and_incomplete_finish() {
         let dir = tempfile::tempdir().unwrap();
         let mut transfer =
@@ -452,7 +682,7 @@ mod tests {
         let mut outgoing = OutgoingFile::open(9, &path).unwrap();
         assert_eq!(outgoing.offer().name, "payload.bin");
         assert_eq!(outgoing.offer().size, payload.len() as u64);
-        assert_eq!(outgoing.offer().sha256, sha(&payload));
+        assert_eq!(outgoing.offer().sha256, None);
         let mut assembled = Vec::new();
         while let Some((offset, chunk)) = outgoing.next_chunk().unwrap() {
             assert_eq!(offset, assembled.len() as u64);
@@ -460,7 +690,18 @@ mod tests {
             assembled.extend_from_slice(&chunk);
         }
         assert_eq!(assembled, payload);
+        assert_eq!(outgoing.digest(), Some(sha(&payload)));
         assert!(outgoing.next_chunk().unwrap().is_none());
+    }
+
+    #[test]
+    fn outgoing_hashed_mode_reports_digest_before_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ready.bin");
+        std::fs::write(&path, b"ready").unwrap();
+        let outgoing = OutgoingFile::open_hashed(3, &path).unwrap();
+        assert_eq!(outgoing.offer().sha256, Some(sha(b"ready")));
+        assert_eq!(outgoing.digest(), Some(sha(b"ready")));
     }
 
     #[test]

@@ -18,7 +18,7 @@ Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应�
 - 会话码只负责寻址；密码独立生成，自动密码 16 位、最低 12 位，拒绝纯数字和低多样性密码。
 - `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 端到端加密；PSK 由密码和会话码经 Argon2id 派生，relay 不持有密码或 PSK。
 - 文本剪贴板双向同步已接入（默认关闭，12 KiB 上限，独立阻塞线程）；图片与文件剪贴板未实现。
-- 文件传输（桌面客户端）：controller 可上传本机文件到 host 的接收目录；host 以 `--share-dir` 启动后可把顶层文件提供给 controller 下载。文件内容走当前 Noise 会话加密，单文件 4 GiB、分片 60 KiB，接收端使用临时文件、SHA-256 校验与原子改名，默认关闭。
+- 文件传输（桌面客户端）：controller 可上传本机文件到 host 的接收目录；host 以 `--share-dir` 启动后可把顶层文件提供给 controller 下载。文件内容走当前 Noise 会话加密，单文件 4 GiB、分片 60 KiB；双方单遍流式读取、传输完成后用 `FileDigest` 校验 SHA-256，不再在会话建立或选择文件时预哈希；接收端使用临时文件与原子改名，默认保留 512 MiB 磁盘空间，host 接收目录默认执行 16 GiB 配额；默认关闭。
 
 ## 服务端组成
 
@@ -65,15 +65,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 
 | 范围 | 说明 |
 | --- | --- |
-| `aurora-proto` 协议与密码学 | 21 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、P2P session id、FrameGate 代际去重、帧重组与元数据一致性、路径净化、文件分片线宽等 |
-| `aurora-file` 文件传输状态机 | 8 个测试，覆盖路径穿越/保留名拒绝、临时文件原子改名、长度与 SHA-256 校验、乱序/超限分片拒绝、哈希失败清理、发送分片边界与共享目录过滤 |
+| `aurora-proto` 协议与密码学 | 22 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、P2P session id、FrameGate 代际去重、帧重组与元数据一致性、路径净化、文件分片线宽、`FileDigest` 往返等 |
+| `aurora-file` 文件传输状态机 | 11 个测试，覆盖路径穿越/保留名拒绝、临时文件原子改名、长度与 SHA-256 校验、延迟摘要校验、目录配额/剩余空间拒绝、乱序/超限分片拒绝、哈希失败清理、发送分片边界与共享目录过滤 |
 | relay 房间、转发与 Web 服务 | 16 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、默认回环绑定与非回环告警、可选 P2P 健康状态、同源 HTML/CSS/JS/WASM 资源、`/api/status` 不泄漏秘密、12 个并发状态请求 |
 | `aurora-p2p` rendezvous、STUN、打洞与 QUIC 数据面 | 19 个测试，覆盖探测帧编解码、房间配对、nonce 换代、房间过期、房间上限、按 IP 限流（含畸形包消耗令牌）、畸形/超长 UDP 包拒绝、STUN Binding（IPv4/IPv6）、UDP punch 双向收包与 Windows UDP 错误处理、打洞后 QUIC + Noise 往返、错误 session id 拒绝、60 KiB 多 datagram 分片 |
 | `aurora-clipboard` 文本剪贴板桥接 | 1 个测试，覆盖空文本、超限文本与 12 KiB 边界 |
 | host 采集/编码/输入映射/CLI | 15 个测试，包含负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、整帧分片时间戳一致、按键日志脱敏、密码掩码、密码来源互斥、P2P ACK 超时 |
 | client 设置/输入/传输 | 15 个测试，覆盖设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、心跳超时判定、P2P 失败/超时回退、双路径去重、剪贴板旧配置迁移、relay URL、Welcome 版本/会话码校验 |
 | `aurora-web-core` 浏览器 WASM 加密核心 | 3 个测试，覆盖 Rust/WASM 固定向量、Noise 握手与 Hello/Welcome/多分片 JPEG/鼠标控制互通、原生 RNG 桥接 |
-| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（98/98）、`cargo fmt --all -- --check` 均通过 |
+| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（102/102）、`cargo fmt --all -- --check` 均通过 |
 
 ### 已在 Windows 本机真实回环验证
 
@@ -86,10 +86,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 - GUI 已真实启动并截图；截图密码用 `AURORA_MASK_SECRETS=1` 遮罩。截图是连接页/被控页，真实远端帧由 smoke 单独保存。
 - relay 重启重连实测：首帧 seq=1 后杀掉 relay 并重启，controller 记录 `reconnect attempt=1/2`，重新 Noise 握手成功，host 与 controller 均自动恢复，第二会话收到 `1280×720`、JPEG `127051` 字节的新帧（新会话 seq 重新从 1 开始）。
 - P2P 数据面本机实测：独立 `aurora-p2p-server` + relay + host + smoke 三进程，输出 `1600×900` 帧、JPEG `174303` 字节（至少 3 个 60 KiB 分片），`frame via_p2p=true`，client UDP 计数 `sent=94 / received=909`，host `p2p_udp_datagrams_sent=784 / received=84`。
-- 服务端控制台真实浏览器实测：Chromium/Edge 与 Firefox 161.0.1 均打开 `/admin`，确认服务名 `aurora-desk-relay`、协议 `v2`、uptime 自动刷新、P2P 面板存在、无房间码泄漏、无 console error；两个独立 Edge 实例同时打开时均可显示 `2 / 2` host/controller。Firefox 161.0.1 的 `/app` 客户端也完成 WASM 自检并收到 `1600×900`、JPEG `169377` 字节真实帧。
+- 服务端控制台真实浏览器实测：Chromium/Edge 与 Firefox 161.0.1 均打开 `/admin`，确认服务名 `aurora-desk-relay`、协议版本正确、uptime 自动刷新、P2P 面板存在、无房间码泄漏、无 console error；两个独立 Edge 实例同时打开时均可显示 `2 / 2` host/controller。Firefox 161.0.1 的 `/app` 客户端也完成 WASM 自检并收到 `1600×900`、JPEG `169377` 字节真实帧。
 - 浏览器客户端真实三端实测：relay + host + Edge `/app`，收到 `1600×900`、JPEG `169403` 字节真实帧；鼠标移动改变系统光标，左键 down/up 与 Shift down/up 被 `GetAsyncKeyState` 确认真实注入；页面打开后静置 35 秒仍保持连接且帧数持续增长，无 console error。
 - 多客户端并行实测：两个 host + 两个 controller（桌面 `aurora-smoke` + 浏览器 `/app`）同时在线，`/api/status` 返回 `rooms=2, hosts=2, controllers=2`；桌面会话保存 `1280×720` PNG，浏览器会话收到 `1600×900`、JPEG `169477` 字节帧；两个独立 admin 浏览器实例同时看到 `2 / 2`。
 - 文件传输双向实测：relay + host（`--receive-dir` + `--share-dir`）+ `aurora-smoke --upload ... --download ...`，800033 字节上传与 500035 字节下载均完成；两端 SHA-256 与源文件一致，接收目录无 `.aurora-part-*` 临时文件残留。
+- 文件传输单遍摘要实测（`2026-12-05`）：协议 v3 的 `FileOffer.sha256` 显示 `pending`，上传 800033 字节、下载 500035 字节完成后由 `FileDigest` 校验 SHA-256，均与磁盘文件一致；接收目录临时文件残留为 0，整轮 smoke 耗时约 2.9 秒。
+- 浏览器 `/app` 协议 v3 自检（`2026-12-05`）：Headless Edge 加载同源 WASM，`AuroraCore.selfTest()` 返回 `ok=true`、固定向量哈希 `f63f7294...e1dc92`；relay `/api/status` 返回 `protocol=3`。
 
 ### 已实现但仅代码/单测，未跨平台实机
 
@@ -121,7 +123,7 @@ cargo check --workspace --offline
   -> 通过；仅本机 LNK4044 链接器选项警告，0 个项目代码警告
 
 cargo test --workspace --offline
-  -> 全部通过：proto 21、file 8、relay 16、p2p 19、clipboard 1、host 15、client 15、web-core 3（98/98）
+  -> 全部通过：proto 22、file 11、relay 16、p2p 19、clipboard 1、host 15、client 15、web-core 3（102/102）
 
 cargo fmt --all -- --check
   -> 通过
@@ -135,6 +137,8 @@ UDP rendezvous 本机验收（`2026-12-04`）：独立 `aurora-p2p-server` + 两
 P2P 屏幕数据面三进程 smoke（`2026-12-04`）：独立 `aurora-p2p-server` + relay + host + `aurora-smoke --require-p2p`，真实输出 `1600×900` 帧、JPEG `174303` 字节、`frame via_p2p=true`，client UDP 计数 `sent=94 / received=909`，host `p2p_udp_datagrams_sent=784 / received=84`。证据见下方文件。
 
 浏览器与多客户端验收（`2026-12-04`）：Edge `/app` 收到 `1600×900`、JPEG `169403` 字节帧；Firefox `/app` 收到 `169377` 字节帧；`aurora-web-core` WASM 固定向量哈希与 Rust 侧一致（`f63f7294...e1dc92`）；两个独立 admin 浏览器实例同时打开并刷新；两个 host + 桌面/浏览器两个 controller 并行成功，`/api/status` 记录 `rooms=2, hosts=2, controllers=2`。
+
+文件传输单遍摘要与浏览器 v3 自检（`2026-12-05`）：协议 v2→v3 新增双向 `FileDigest`；`FileOffer.sha256=pending` 表示摘要随后补发。真实 relay+host+smoke 完成 800033/500035 字节双向传输，SHA-256 全部一致且无临时文件残留；Headless Edge `/app` 自检 `ok=true`，固定向量哈希与 Rust 一致，`/api/status` 为 `protocol=3`。WASM 重建大小 409332 字节，SHA-256 `1B74489F090E...34DF87`（见 `docs/TESTING.md` 3.12、3.13）。
 
 真实回环证据（`2026-12-04` 本轮）：
 
@@ -249,7 +253,7 @@ $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 
 剪贴板文本同步默认关闭；需要时给 host 加 `--clipboard`，并在 GUI「设置」中启用「允许剪贴板文本同步」。单条文本上限 12 KiB，图片与文件剪贴板未实现。
 
-文件传输默认关闭。headless host 用 `--receive-dir <目录>` 接收 controller 上传，用 `--share-dir <目录>` 把该目录顶层普通文件提供给 controller 下载（跳过符号链接，单文件上限 4 GiB）。GUI 在「设置」中勾选「允许与被控端互传文件」并填写接收/共享目录；远程会话底栏打开「文件传输」窗口。浏览器 `/app` 不支持文件传输。
+文件传输默认关闭。headless host 用 `--receive-dir <目录>` 接收 controller 上传，用 `--share-dir <目录>` 把该目录顶层普通文件提供给 controller 下载（跳过符号链接，单文件上限 4 GiB）。`--receive-quota-gb` 默认 16，限制接收目录总量；`0` 表示不设总量上限，但仍会保留 512 MiB 磁盘空间。GUI 在「设置」中勾选「允许与被控端互传文件」并填写接收/共享目录与接收配额；远程会话底栏打开「文件传输」窗口。浏览器 `/app` 不支持文件传输。
 
 终端 3，用 `aurora-smoke` 连接并验证真实帧与输入。把 host 输出的会话码和密码填进环境变量，不要把真实值提交到仓库：
 
@@ -292,7 +296,7 @@ cargo run -p aurora-client --offline
 | 被控端屏幕采集与 JPEG | Windows 已实测 | `xcap` 真实采集；采集在线程 + 有界 channel 中运行 |
 | 主控端 GUI 查看 | Windows 已实测 | 真实帧解码、纹理更新、显示器切换、画质/帧率设置 |
 | 键鼠注入 | Windows 已实测 | `enigo` 真实移动与 Shift 按下/抬起 |
-| 会话码 + 独立密码 | 已测试并实测 | 协议层 20 测试；真实闭环使用独立密码 |
+| 会话码 + 独立密码 | 已测试并实测 | 协议层 22 测试；真实闭环使用独立密码 |
 | 断线重连 | Windows 已实测 | relay 重启后 host 最多 5 次、client 指数退避重连并重新 Noise 握手；认证后 30 秒心跳超时已接入 |
 | 多显示器选择 | 部分验证 | `monitor_id` 切换逻辑已接通；只有 1 台显示器实机测过 |
 | 多客户端并存 | 已实测 | 桌面 + 浏览器 controller 可连接各自独立会话；同一 host 仍只允许 1 个 controller |
@@ -300,7 +304,7 @@ cargo run -p aurora-client --offline
 | 在线密码失败锁定 | 部分实现 | 按房间 60 秒 10 次、按来源 IP 60 秒 60 次加入尝试限流，单 IP 活跃房间上限 8、10 分钟建房尝试上限 20；无法区分密码正确与否 |
 | tile/变化区域更新 | 未实现 | 每帧整帧 JPEG；接受 WebSocket/TCP 队头阻塞 |
 | 剪贴板文本 | 已实现，待双机验收 | 双向 UTF-8、默认关闭、12 KiB 上限；图片剪贴板未实现 |
-| 文件传输 | 桌面客户端已实现并实测 | 双向，单文件 4 GiB、分片 60 KiB；SHA-256 + 临时文件原子改名；默认关闭；浏览器客户端不支持；仅走 relay 密文通道 |
+| 文件传输 | 桌面客户端已实现并实测 | 双向，单文件 4 GiB、分片 60 KiB；单遍流式读取，`FileDigest` 传后校验 SHA-256，临时文件原子改名；host 接收目录默认 16 GiB 配额，所有接收端保留 512 MiB 空间；默认关闭；浏览器客户端不支持；仅走 relay 密文通道 |
 | 音频、录屏、托盘、自启、权限管理 | 未实现 | 见 [ROADMAP.md](docs/ROADMAP.md) |
 | macOS/Linux | 未实机验证 | 只有代码路径，不能宣称已支持 |
 | 安装包、签名、公证、自动更新 | 未实现 | 见 [ROADMAP.md](docs/ROADMAP.md) |
@@ -366,7 +370,7 @@ aurora-desk/
 - 认证后 30 秒心跳超时已在 host 与 client 两侧接入；relay 重启后的完整重连已在 Windows 本机实测，跨公网/弱网重连仍待验收。
 - `FrameAssembler` 已校验同一 `seq` 的元数据一致性，client 已每 2 秒驱动重组超时 `sweep`。
 - 剪贴板文本同步默认关闭且待双机实机验收；图片与文件剪贴板未实现。
-- 文件传输只在同机 relay 回环做过 800033/500035 字节双向实测；跨公网大文件、弱网、断点续传、同一会话并发多文件未验收；浏览器客户端不支持文件传输。
+- 文件传输只在同机 relay 回环做过双向实测；跨公网大文件、弱网、断点续传、同一会话并发多文件未验收；浏览器客户端不支持文件传输。
 - 按来源 IP 的加入/建房尝试限流已接入，但无法做密码失败专用锁定；无 tile 差分；无自适应码率。
 - UDP rendezvous/打洞不保证所有 NAT 类型可直连；没有 TURN，对称 NAT 或企业防火墙下屏幕流会回退 relay。P2P 数据面已在本机跑通，但跨公网真实 NAT/弱网未验收。
 - GUI 截图展示的是连接页和被控页，真实远端画面由 `aurora-smoke` 保存的 PNG 单独证明。

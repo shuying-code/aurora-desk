@@ -10,7 +10,7 @@ use snow::{Builder, HandshakeState, TransportState};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 /// Upper bound for one bincode-encoded control message. File chunks use
 /// 60 KiB payloads, so the envelope needs a little more room than ordinary
 /// pointer/key messages while still fitting inside [`MAX_WIRE_PAYLOAD`].
@@ -24,6 +24,10 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_INFLIGHT_FRAMES: usize = 4;
 pub const MAX_FILE_CHUNK: usize = 60 * 1024;
 pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+/// Sentinel in `FileOffer.sha256` meaning the digest follows in a
+/// `FileDigest` message after all chunks. This lets both directions stream a
+/// file while hashing once, instead of pre-reading it for an offer.
+pub const FILE_DIGEST_PENDING: [u8; 32] = [0_u8; 32];
 /// Clipboard text travels in a single control message, so it must stay
 /// below [`MAX_CONTROL_MESSAGE`] after bincode framing.
 pub const MAX_TEXT_CLIPBOARD: usize = 12 * 1024;
@@ -229,6 +233,12 @@ pub enum ControlMessage {
     FileCancel {
         transfer_id: u32,
     },
+    /// SHA-256 of a file whose offer used the zero digest sentinel. The host
+    /// verifies it when the controller finishes an upload.
+    FileDigest {
+        transfer_id: u32,
+        sha256: [u8; 32],
+    },
     Ping {
         sequence: u64,
     },
@@ -306,6 +316,12 @@ pub enum HostMessage {
     },
     FileCancel {
         transfer_id: u32,
+    },
+    /// SHA-256 of a shared file whose offer used the zero digest sentinel.
+    /// Sent after the last chunk and before `FileComplete`.
+    FileDigest {
+        transfer_id: u32,
+        sha256: [u8; 32],
     },
     Pong {
         sequence: u64,
@@ -1270,6 +1286,23 @@ mod tests {
         };
         let bytes = encode_control(&original).unwrap();
         assert_eq!(decode_control(&bytes).unwrap(), original);
+    }
+
+    #[test]
+    fn file_digest_messages_round_trip() {
+        let control = ControlMessage::FileDigest {
+            transfer_id: 7,
+            sha256: [0x42; 32],
+        };
+        let bytes = encode_control(&control).unwrap();
+        assert_eq!(decode_control(&bytes).unwrap(), control);
+
+        let host = HostMessage::FileDigest {
+            transfer_id: 8,
+            sha256: [0x24; 32],
+        };
+        let bytes = encode_host(&host).unwrap();
+        assert_eq!(decode_host(&bytes).unwrap(), host);
     }
 
     #[test]

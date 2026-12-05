@@ -6,8 +6,8 @@
 
 | crate | 类型 | 职责 | 当前状态 |
 | --- | --- | --- | --- |
-| `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、代际去重、路径净化、常量 | 已实现，21 个测试 |
-| `aurora-file` | library | 文件接收/发送状态机：安全文件名、临时文件、长度与 SHA-256 校验、原子改名、共享目录扫描 | 已实现，8 个测试；relay 回环双向文件 smoke 通过 |
+| `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、代际去重、路径净化、常量 | 已实现，22 个测试 |
+| `aurora-file` | library | 文件接收/发送状态机：安全文件名、临时文件、长度与 SHA-256 校验、原子改名、共享目录扫描、单遍摘要与磁盘配额 | 已实现，11 个测试；relay 回环双向文件 smoke 通过 |
 | `aurora-relay` | binary | WebSocket 房间、密文转发、按字节/按房间/按来源 IP 限流、背压、房间清理；同源只读 Web 控制台与浏览器客户端资源；可选内嵌 UDP rendezvous | 已实现，16 个测试，含真实 WebSocket、`/health` P2P 字段、同源 HTML/CSS/JS/WASM 资源、`/api/status` 秘密泄漏检查与 12 路并发轮询 |
 | `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-server` / `aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
 | `aurora-clipboard` | library | 独立阻塞线程上的文本剪贴板桥接 | 已实现，1 个测试；待双机实机验收 |
@@ -258,11 +258,13 @@ host: pointer px=409 py=317; mouse button; key kind/chars only
 
 文件传输已实现（桌面客户端、双向）：
 
-- 协议消息：`FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel`，全部在 Noise 会话内，仅走 relay 控制通道；浏览器不支持。
-- `aurora-file` 提供共享状态机：`IncomingTransfer` 先写同目录 `.aurora-part-*` 临时文件，校验长度与 SHA-256 后 flush 并原子改名；`OutgoingFile` 以 60 KiB 有界分片读取并预计算摘要。
-- host 的 `file_receive_dir` 接收 controller 上传；`file_share_dir` 把顶层普通文件（跳过符号链接和目录，最多 16 个）主动以 `FileOffer` 公布给 controller 下载。协议没有任意路径浏览/读取接口。
+- 协议消息：`FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest`，全部在 Noise 会话内，仅走 relay 控制通道；浏览器不支持。
+- `aurora-file` 提供共享状态机：`IncomingTransfer` 先写同目录 `.aurora-part-*` 临时文件，校验长度与 SHA-256 后 flush 并原子改名；`OutgoingFile` 以 60 KiB 有界分片读取，并在这同一遍读取中增量计算摘要。`FileOffer.sha256` 全零表示摘要稍后由 `FileDigest` 消息送达。
+- 单遍流式设计去掉了会话建立时对共享目录的预哈希，也去掉了 controller 选择大文件上传前的同步哈希；4 GiB 文件不会在发 offer 阶段阻塞画面或输入。
+- 接收端 `ReceivePolicy` 在 `IncomingTransfer::begin` 前检查目标卷剩余空间并保留 512 MiB；host 另有 `file_receive_quota_bytes`（CLI `--receive-quota-gb`，默认 16 GiB）限制接收目录内普通文件总量，包括进行中的 `.aurora-part-*` 临时文件。
+- host 的 `file_receive_dir` 接收 controller 上传；`file_share_dir` 只做快速元数据枚举，把顶层普通文件（跳过符号链接和目录，最多 16 个）以不含预哈希的 `FileOffer` 公布给 controller 下载，接收后才按 60 KiB 分片读取并计算摘要。协议没有任意路径浏览/读取接口。
 - controller 的上传 `transfer_id` 使用高半区（从 `0x8000_0000`），host 下载 offer 从 1 开始，避免两个方向混淆。
-- 限制：单文件 4 GiB，单块 60 KiB，单条控制消息 62 KiB；同一会话同一时刻最多一个上传和一个下载；没有断点续传/并发多文件；跨公网大文件与弱网未验收。
+- 限制：单文件 4 GiB，单块 60 KiB，单条控制消息 62 KiB；同一会话同一时刻最多一个上传和一个下载；接收配额为目录总量近似值（并发外部写入可能造成短暂超出）；没有断点续传/并发多文件；跨公网大文件与弱网未验收。
 - 安全边界：文件名净化、保留名拒绝、符号链接拒绝、重名候选与原子落盘都在接收端执行；文件内容不写日志。
 
 剪贴板图片与文件剪贴板仍未实现。

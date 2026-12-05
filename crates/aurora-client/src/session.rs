@@ -13,7 +13,7 @@ use aurora_proto::{
     decode_host, derive_p2p_session_id, encode_control, normalize_code, now_ms, AssembledFrame,
     ControlMessage, FrameAssembler, FrameGate, HostInfo, HostMessage, KeyEvent, MessageWire,
     MouseButton, MouseEventKind, NoticeLevel, ProtoError, QualityUpdate, SecureSession,
-    PROTOCOL_VERSION,
+    FILE_DIGEST_PENDING, PROTOCOL_VERSION,
 };
 use image::ImageFormat;
 use rand::Rng;
@@ -158,7 +158,7 @@ pub enum ControllerEvent {
         transfer_id: u32,
         name: String,
         size: u64,
-        sha256: [u8; 32],
+        sha256: Option<[u8; 32]>,
     },
     FileProgress {
         transfer_id: u32,
@@ -758,7 +758,7 @@ async fn connected_loop(
                                         transfer_id: offer.transfer_id,
                                         name: offer.name.clone(),
                                         size: offer.size,
-                                        sha256: offer.sha256,
+                                        sha256: offer.sha256.unwrap_or(FILE_DIGEST_PENDING),
                                     };
                                     send_control(&mut session, &mut wire, &message)
                                         .await
@@ -811,7 +811,7 @@ async fn connected_loop(
                                 transfer_id,
                                 &offer.name,
                                 offer.size,
-                                offer.sha256,
+                                offer.sha256.unwrap_or(FILE_DIGEST_PENDING),
                                 dir,
                             ) {
                                 Ok(transfer) => {
@@ -1061,14 +1061,14 @@ async fn connected_loop(
                                 transfer_id,
                                 name: name.clone(),
                                 size,
-                                sha256,
+                                sha256: (sha256 != FILE_DIGEST_PENDING).then_some(sha256),
                             },
                         );
                         let _ = events.try_send(ControllerEvent::FileOffer {
                             transfer_id,
                             name: name.clone(),
                             size,
-                            sha256,
+                            sha256: (sha256 != FILE_DIGEST_PENDING).then_some(sha256),
                         });
                         if config.download_dir.is_none() {
                             let _ = send_control(
@@ -1159,7 +1159,7 @@ async fn connected_loop(
                         if matches_download {
                             let transfer = incoming_download.take().expect("checked above");
                             let name = transfer.name().to_string();
-                            let sha256 = transfer.sha256();
+                            let sha256 = transfer.sha256().unwrap_or(FILE_DIGEST_PENDING);
                             match transfer.finish() {
                                 Ok(path) => {
                                     log::info!(
@@ -1195,7 +1195,41 @@ async fn connected_loop(
                                     direction: FileDirection::Upload,
                                     name: info.name,
                                     path,
-                                    sha256: info.sha256,
+                                    sha256: info.sha256.unwrap_or(FILE_DIGEST_PENDING),
+                                });
+                            }
+                        }
+                    }
+                    HostMessage::FileDigest {
+                        transfer_id,
+                        sha256,
+                    } => {
+                        let matches = incoming_download
+                            .as_ref()
+                            .map(|transfer| transfer.transfer_id() == transfer_id)
+                            .unwrap_or(false);
+                        if matches {
+                            let result = incoming_download
+                                .as_mut()
+                                .expect("checked above")
+                                .set_sha256(sha256);
+                            if let Err(err) = result {
+                                let name = incoming_download
+                                    .as_ref()
+                                    .map(|transfer| transfer.name().to_string())
+                                    .unwrap_or_else(|| "文件".into());
+                                incoming_download = None;
+                                let _ = send_control(
+                                    &mut session,
+                                    &mut wire,
+                                    &ControlMessage::FileCancel { transfer_id },
+                                )
+                                .await;
+                                let _ = events.try_send(ControllerEvent::FileFailed {
+                                    transfer_id,
+                                    direction: FileDirection::Download,
+                                    name,
+                                    error: format!("文件摘要无效: {err}"),
                                 });
                             }
                         }
@@ -1451,6 +1485,23 @@ async fn connected_loop(
                             }
                         }
                         Ok(None) => {
+                            let Some(digest) = file.digest() else {
+                                failed = Some("文件摘要未能生成".into());
+                                break;
+                            };
+                            if let Err(err) = send_control(
+                                &mut session,
+                                &mut wire,
+                                &ControlMessage::FileDigest {
+                                    transfer_id: offer.transfer_id,
+                                    sha256: digest,
+                                },
+                            )
+                            .await
+                            {
+                                failed = Some(err.to_string());
+                                break;
+                            }
                             match send_control(
                                 &mut session,
                                 &mut wire,
@@ -1461,8 +1512,10 @@ async fn connected_loop(
                             .await
                             {
                                 Ok(()) => {
+                                    let mut completed_offer = offer.clone();
+                                    completed_offer.sha256 = Some(digest);
                                     upload_ack =
-                                        Some((offer.clone(), file.path().to_path_buf()));
+                                        Some((completed_offer, file.path().to_path_buf()));
                                     finished = true;
                                 }
                                 Err(err) => failed = Some(err.to_string()),

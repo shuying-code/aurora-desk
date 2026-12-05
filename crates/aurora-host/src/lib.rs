@@ -10,13 +10,13 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_clipboard::ClipboardBridge;
-use aurora_file::{list_shared_files, IncomingTransfer, OutgoingFile};
+use aurora_file::{list_shared_files, IncomingTransfer, OutgoingFile, ReceivePolicy};
 use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
     decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
     normalize_code, now_ms, redact_code, ControlMessage, HostMessage, MessageWire, MonitorInfo,
     ProtoError, QualityUpdate, RelayClientMessage, RelayServerMessage, SecureSession,
-    MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
+    FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
 };
 use capture::{capture_jpeg, host_info, map_to_screen, CaptureTarget};
 use futures_util::{SinkExt, StreamExt};
@@ -58,6 +58,9 @@ pub struct HostConfig {
     /// Directory whose top-level regular files are offered to the controller.
     /// `None` disables outgoing file transfer.
     pub file_share_dir: Option<PathBuf>,
+    /// Maximum total bytes of regular files allowed in `file_receive_dir`.
+    /// `None` disables the total quota (the free-space reserve still applies).
+    pub file_receive_quota_bytes: Option<u64>,
     /// Optional UDP rendezvous address. Empty/None keeps the relay-only path.
     pub p2p_server: Option<String>,
 }
@@ -77,6 +80,7 @@ impl Default for HostConfig {
             allow_clipboard: false,
             file_receive_dir: None,
             file_share_dir: None,
+            file_receive_quota_bytes: Some(16 * 1024 * 1024 * 1024),
             p2p_server: None,
         }
     }
@@ -335,6 +339,7 @@ async fn serve_once(
         password,
         config.file_receive_dir.clone(),
         config.file_share_dir.clone(),
+        config.file_receive_quota_bytes,
     )
     .await
 }
@@ -513,6 +518,7 @@ async fn stream_loop(
     password: &str,
     file_receive_dir: Option<PathBuf>,
     file_share_dir: Option<PathBuf>,
+    file_receive_quota_bytes: Option<u64>,
 ) -> Result<()> {
     let mut injector = {
         let allow = state.allow_input;
@@ -568,7 +574,7 @@ async fn stream_loop(
                             transfer_id: offer.transfer_id,
                             name: offer.name.clone(),
                             size: offer.size,
-                            sha256: offer.sha256,
+                            sha256: offer.sha256.unwrap_or(FILE_DIGEST_PENDING),
                         },
                     )
                     .await?;
@@ -780,7 +786,13 @@ async fn stream_loop(
                             )
                             .await;
                         } else if let Some(dir) = file_receive_dir.as_deref() {
-                            match IncomingTransfer::begin(transfer_id, &name, size, sha256, dir) {
+                            let policy = ReceivePolicy {
+                                max_total_bytes: file_receive_quota_bytes,
+                                ..ReceivePolicy::default()
+                            };
+                            match IncomingTransfer::begin_with_policy(
+                                transfer_id, &name, size, sha256, dir, policy,
+                            ) {
                                 Ok(transfer) => {
                                     info!(
                                         transfer_id,
@@ -952,6 +964,43 @@ async fn stream_loop(
                             }
                         }
                     }
+                    ControlMessage::FileDigest {
+                        transfer_id,
+                        sha256,
+                    } => {
+                        let matches = incoming_upload
+                            .as_ref()
+                            .map(|transfer| transfer.transfer_id() == transfer_id)
+                            .unwrap_or(false);
+                        if matches {
+                            let result = incoming_upload
+                                .as_mut()
+                                .expect("checked above")
+                                .set_sha256(sha256);
+                            if let Err(err) = result {
+                                let name = incoming_upload
+                                    .as_ref()
+                                    .map(|transfer| transfer.name().to_string())
+                                    .unwrap_or_else(|| "文件".into());
+                                incoming_upload = None;
+                                let _ = send_host(
+                                    session,
+                                    wire,
+                                    &HostMessage::FileCancel { transfer_id },
+                                )
+                                .await;
+                                let _ = send_host(
+                                    session,
+                                    wire,
+                                    &HostMessage::Notice {
+                                        level: aurora_proto::NoticeLevel::Warning,
+                                        text: format!("{name} 摘要无效: {err}"),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     ControlMessage::FileCancel { transfer_id } => {
                         let matches = incoming_upload
                             .as_ref()
@@ -1077,6 +1126,23 @@ async fn stream_loop(
                             }
                         }
                         Ok(None) => {
+                            let Some(digest) = file.digest() else {
+                                failed = Some("文件摘要未能生成".into());
+                                break;
+                            };
+                            if let Err(err) = send_host(
+                                session,
+                                wire,
+                                &HostMessage::FileDigest {
+                                    transfer_id,
+                                    sha256: digest,
+                                },
+                            )
+                            .await
+                            {
+                                failed = Some(err.to_string());
+                                break;
+                            }
                             match send_host(
                                 session,
                                 wire,

@@ -39,6 +39,9 @@ struct Args {
     /// Directory where controller-uploaded files are stored (enables upload).
     #[arg(long, value_name = "DIR")]
     receive_dir: Option<std::path::PathBuf>,
+    /// Total size cap for the receive directory in GiB; 0 disables the quota.
+    #[arg(long, default_value_t = 16)]
+    receive_quota_gb: u64,
     /// Directory whose top-level regular files are offered for download.
     #[arg(long, value_name = "DIR")]
     share_dir: Option<std::path::PathBuf>,
@@ -132,6 +135,8 @@ async fn main() -> anyhow::Result<()> {
         allow_clipboard: args.clipboard,
         file_receive_dir: args.receive_dir,
         file_share_dir: args.share_dir,
+        file_receive_quota_bytes: (args.receive_quota_gb > 0)
+            .then(|| args.receive_quota_gb.saturating_mul(1024 * 1024 * 1024)),
         p2p_server: args.p2p,
         ..HostConfig::default()
     };
