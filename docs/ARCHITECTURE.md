@@ -6,7 +6,8 @@
 
 | crate | 类型 | 职责 | 当前状态 |
 | --- | --- | --- | --- |
-| `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、代际去重、路径净化、常量 | 已实现，20 个测试 |
+| `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、代际去重、路径净化、常量 | 已实现，21 个测试 |
+| `aurora-file` | library | 文件接收/发送状态机：安全文件名、临时文件、长度与 SHA-256 校验、原子改名、共享目录扫描 | 已实现，8 个测试；relay 回环双向文件 smoke 通过 |
 | `aurora-relay` | binary | WebSocket 房间、密文转发、按字节/按房间/按来源 IP 限流、背压、房间清理；同源只读 Web 控制台与浏览器客户端资源；可选内嵌 UDP rendezvous | 已实现，16 个测试，含真实 WebSocket、`/health` P2P 字段、同源 HTML/CSS/JS/WASM 资源、`/api/status` 秘密泄漏检查与 12 路并发轮询 |
 | `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-server` / `aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
 | `aurora-clipboard` | library | 独立阻塞线程上的文本剪贴板桥接 | 已实现，1 个测试；待双机实机验收 |
@@ -19,14 +20,17 @@
 ```mermaid
 flowchart LR
     P["aurora-proto"]
+    F["aurora-file"]
     P2["aurora-p2p"]
     B["aurora-clipboard"]
     P2 --> P
     R["aurora-relay"] --> P2
     H["aurora-host"] --> P
+    H --> F
     H --> P2
     H --> B
     C["aurora-client"] --> P
+    C --> F
     C --> P2
     C --> H
     C --> B
@@ -252,15 +256,16 @@ host: pointer px=409 py=317; mouse button; key kind/chars only
 - 通过 `ClipboardText` 控制/主机消息传输；内容不写日志。
 - 待双机实机验收；同机回环共享系统剪贴板，不能证明跨机同步。
 
-文件传输未实现：
+文件传输已实现（桌面客户端、双向）：
 
-协议层已有：
+- 协议消息：`FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel`，全部在 Noise 会话内，仅走 relay 控制通道；浏览器不支持。
+- `aurora-file` 提供共享状态机：`IncomingTransfer` 先写同目录 `.aurora-part-*` 临时文件，校验长度与 SHA-256 后 flush 并原子改名；`OutgoingFile` 以 60 KiB 有界分片读取并预计算摘要。
+- host 的 `file_receive_dir` 接收 controller 上传；`file_share_dir` 把顶层普通文件（跳过符号链接和目录，最多 16 个）主动以 `FileOffer` 公布给 controller 下载。协议没有任意路径浏览/读取接口。
+- controller 的上传 `transfer_id` 使用高半区（从 `0x8000_0000`），host 下载 offer 从 1 开始，避免两个方向混淆。
+- 限制：单文件 4 GiB，单块 60 KiB，单条控制消息 62 KiB；同一会话同一时刻最多一个上传和一个下载；没有断点续传/并发多文件；跨公网大文件与弱网未验收。
+- 安全边界：文件名净化、保留名拒绝、符号链接拒绝、重名候选与原子落盘都在接收端执行；文件内容不写日志。
 
-- `ClipboardText` / `ClipboardImage` 消息；
-- `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel`；
-- 文件名净化、保留名拒绝、符号链接目标拒绝、重名候选。
-
-但这不等于功能可用：没有实际文件读写、临时文件、SHA-256 校验、原子改名与并发限制。剪贴板图片与文件剪贴板也未实现。
+剪贴板图片与文件剪贴板仍未实现。
 
 ## 11. 界面形态
 
@@ -270,7 +275,7 @@ host: pointer px=409 py=317; mouse button; key kind/chars only
 
 - 「连接远程」：会话码、密码、连接状态；连接后显示远程画面、显示器切换、画质/帧率与延迟。
 - 「允许被控」：本机会话码/密码、启动/停止 `HostSession`、键鼠授权开关、平台提示。
-- 「设置」：relay 地址、设备名、画质、最大宽度、帧率、自动重连、剪贴板文本同步（默认关闭）。
+- 「设置」：relay 地址、设备名、画质、最大宽度、帧率、自动重连、剪贴板文本同步（默认关闭）、文件传输开关与接收/共享目录（默认关闭）。
 
 已真实启动并截图：
 
@@ -303,7 +308,7 @@ E:\Codex\2026-11-28\f-codex\outputs\aurora-gui-share.png
 1. relay 无内置 TLS 终止，公网依赖反向代理；部署路径见 `DEPLOYMENT.md`。
 2. P2P 屏幕数据面已在本机回环真实跑通（QUIC + Noise + relay 自动回退），但跨公网真实 NAT/弱网未验收；没有 TURN，对称 NAT 可能无法直连，此时只能回退 relay。
 3. 多显示器只完成单屏实机验证。
-4. 剪贴板图片、文件传输、音频、录屏、托盘、自启、权限管理未实现。
+4. 剪贴板图片、音频、录屏、托盘、自启、权限管理未实现；文件传输仅桌面客户端，浏览器不支持。
 5. macOS/Linux 未实机验证。
 6. 跨公网/弱网/NAT 重连未测试。
 7. 浏览器客户端未接入 P2P，只支持 relay 数据面；浏览器也不支持剪贴板、文件传输和显示器选择。

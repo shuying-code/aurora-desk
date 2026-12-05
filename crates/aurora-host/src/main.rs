@@ -36,6 +36,12 @@ struct Args {
     /// Optional UDP rendezvous address for direct P2P screen data, e.g. 1.2.3.4:8766.
     #[arg(long)]
     p2p: Option<String>,
+    /// Directory where controller-uploaded files are stored (enables upload).
+    #[arg(long, value_name = "DIR")]
+    receive_dir: Option<std::path::PathBuf>,
+    /// Directory whose top-level regular files are offered for download.
+    #[arg(long, value_name = "DIR")]
+    share_dir: Option<std::path::PathBuf>,
     #[arg(long)]
     show_password: bool,
 }
@@ -124,6 +130,8 @@ async fn main() -> anyhow::Result<()> {
         target_fps: args.fps,
         allow_input: !args.no_input,
         allow_clipboard: args.clipboard,
+        file_receive_dir: args.receive_dir,
+        file_share_dir: args.share_dir,
         p2p_server: args.p2p,
         ..HostConfig::default()
     };

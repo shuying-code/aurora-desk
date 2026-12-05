@@ -15,6 +15,9 @@ pub struct Settings {
     pub auto_reconnect: bool,
     pub allow_input: bool,
     pub allow_clipboard_text: bool,
+    pub allow_file_transfer: bool,
+    pub file_download_dir: String,
+    pub file_share_dir: String,
     pub start_host_on_launch: bool,
     pub dark_theme: bool,
 }
@@ -31,6 +34,9 @@ impl Default for Settings {
             auto_reconnect: true,
             allow_input: true,
             allow_clipboard_text: false,
+            allow_file_transfer: false,
+            file_download_dir: aurora_file::default_download_dir().display().to_string(),
+            file_share_dir: String::new(),
             start_host_on_launch: false,
             dark_theme: true,
         }
@@ -81,6 +87,11 @@ impl Settings {
             self.relay_url = Self::default().relay_url;
         }
         self.p2p_server = self.p2p_server.trim().to_string();
+        self.file_download_dir = self.file_download_dir.trim().to_string();
+        if self.file_download_dir.is_empty() {
+            self.file_download_dir = aurora_file::default_download_dir().display().to_string();
+        }
+        self.file_share_dir = self.file_share_dir.trim().to_string();
     }
 }
 

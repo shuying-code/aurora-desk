@@ -6,7 +6,7 @@ use std::{
 
 use aurora_client::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
-    TransportStats,
+    FileDirection, TransportStats,
 };
 use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
 
@@ -42,6 +42,9 @@ struct Args {
     max_width: u32,
     p2p: Option<String>,
     require_p2p: bool,
+    upload: Option<PathBuf>,
+    download: Option<String>,
+    download_dir: PathBuf,
 }
 
 impl Args {
@@ -60,6 +63,11 @@ impl Args {
         let mut max_width = 1280_u32;
         let mut p2p = std::env::var("AURORA_P2P").ok();
         let mut require_p2p = std::env::var_os("AURORA_REQUIRE_P2P").is_some();
+        let mut upload = None;
+        let mut download = None;
+        let mut download_dir = std::env::var_os("AURORA_DOWNLOAD_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(aurora_file::default_download_dir);
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -85,6 +93,9 @@ impl Args {
                 }
                 "--p2p" => p2p = Some(value("--p2p")?),
                 "--require-p2p" => require_p2p = true,
+                "--upload" => upload = Some(PathBuf::from(value("--upload")?)),
+                "--download" => download = Some(value("--download")?),
+                "--download-dir" => download_dir = PathBuf::from(value("--download-dir")?),
                 "--timeout" => {
                     let secs = value("--timeout")?
                         .parse::<u64>()
@@ -96,8 +107,9 @@ impl Args {
                         "aurora-smoke --relay URL --code CODE [--password PASSWORD] \
                          [--output FILE] [--timeout SECS] [--reconnect] [--marker FILE] \
                          [--quality 20-95] [--max-width PX] [--p2p IP:PORT] [--require-p2p]\n\
+                         [--upload FILE] [--download NAME] [--download-dir DIR]\n\
                          也可通过 AURORA_RELAY / AURORA_CODE / AURORA_PASSWORD / AURORA_P2P / \
-                         AURORA_REQUIRE_P2P / AURORA_SMOKE_OUTPUT 提供参数。"
+                         AURORA_REQUIRE_P2P / AURORA_SMOKE_OUTPUT / AURORA_DOWNLOAD_DIR 提供参数。"
                     );
                     std::process::exit(0);
                 }
@@ -131,6 +143,9 @@ impl Args {
             max_width,
             p2p,
             require_p2p,
+            upload,
+            download,
+            download_dir,
         })
     }
 }
@@ -160,6 +175,7 @@ async fn run() -> Result<(), String> {
         input_enabled: true,
         allow_clipboard: false,
         auto_reconnect: args.reconnect,
+        download_dir: Some(args.download_dir.clone()),
         p2p_server: args.p2p.clone(),
     };
     let mut session = ControllerSession::connect(&tokio::runtime::Handle::current(), config);
@@ -169,6 +185,7 @@ async fn run() -> Result<(), String> {
     let mut frame = None;
     let mut transport = TransportStats::default();
     let mut saw_p2p_frame = false;
+    let mut file_offers: Vec<(u32, String, u64, [u8; 32])> = Vec::new();
 
     while tokio::time::Instant::now() < deadline {
         let event = tokio::time::timeout_at(deadline, session.events.recv())
@@ -240,6 +257,54 @@ async fn run() -> Result<(), String> {
                 {
                     break;
                 }
+            }
+            ControllerEvent::FileOffer {
+                transfer_id,
+                name,
+                size,
+                sha256,
+            } => {
+                println!(
+                    "file offer id={transfer_id} name={name} size={size} sha256={}",
+                    hex::encode(sha256)
+                );
+                file_offers.push((transfer_id, name, size, sha256));
+            }
+            ControllerEvent::FileProgress {
+                transfer_id,
+                direction,
+                name,
+                transferred,
+                total,
+            } => {
+                println!(
+                    "file progress id={transfer_id} direction={direction:?} name={name} \
+                     transferred={transferred}/{total}"
+                );
+            }
+            ControllerEvent::FileCompleted {
+                transfer_id,
+                direction,
+                name,
+                path,
+                ..
+            } => {
+                println!(
+                    "file completed id={transfer_id} direction={direction:?} name={name} \
+                     path={}",
+                    path.display()
+                );
+            }
+            ControllerEvent::FileFailed {
+                transfer_id,
+                direction,
+                name,
+                error,
+            } => {
+                println!(
+                    "file failed id={transfer_id} direction={direction:?} name={name} \
+                     error={error}"
+                );
             }
             ControllerEvent::Status(_) => {}
         }
@@ -343,6 +408,61 @@ async fn run() -> Result<(), String> {
         .map_err(|_| "发送 Ctrl 抬起失败".to_string())?;
     barrier(&mut session).await?;
     let ctrl_c_released = !key_is_down(0x11) && !key_is_down(0x43);
+
+    if let Some(upload_path) = args.upload.clone() {
+        let expected_sha = aurora_file::hash_file(&upload_path)
+            .map_err(|err| format!("计算上传文件哈希失败: {err}"))?;
+        let expected_size = std::fs::metadata(&upload_path)
+            .map_err(|err| format!("读取上传文件信息失败: {err}"))?
+            .len();
+        session
+            .commands
+            .send(ControllerCommand::FileUpload(upload_path.clone()))
+            .await
+            .map_err(|_| "发送文件上传命令失败".to_string())?;
+        let (saved_path, saved_name, saved_sha) =
+            wait_for_file_completion(&mut session, FileDirection::Upload, deadline).await?;
+        if saved_sha != expected_sha {
+            return Err(format!(
+                "上传完成事件哈希不一致: expected={} actual={}",
+                hex::encode(expected_sha),
+                hex::encode(saved_sha)
+            ));
+        }
+        println!(
+            "file upload name={saved_name} bytes={expected_size} sha256={} local={}",
+            hex::encode(expected_sha),
+            saved_path.display()
+        );
+    }
+
+    if let Some(download_name) = args.download.clone() {
+        let (transfer_id, _name, size, expected_sha) =
+            wait_for_file_offer(&mut session, &download_name, &mut file_offers, deadline).await?;
+        session
+            .commands
+            .send(ControllerCommand::FileAccept { transfer_id })
+            .await
+            .map_err(|_| "发送文件接收命令失败".to_string())?;
+        let (path, saved_name, saved_sha) =
+            wait_for_file_completion(&mut session, FileDirection::Download, deadline).await?;
+        let actual_sha =
+            aurora_file::hash_file(&path).map_err(|err| format!("计算下载文件哈希失败: {err}"))?;
+        if saved_sha != expected_sha || actual_sha != expected_sha {
+            return Err(format!(
+                "下载文件哈希不一致: offer={} event={} disk={}",
+                hex::encode(expected_sha),
+                hex::encode(saved_sha),
+                hex::encode(actual_sha)
+            ));
+        }
+        println!(
+            "file download name={saved_name} bytes={size} sha256={} path={}",
+            hex::encode(actual_sha),
+            path.display()
+        );
+    }
+
     session.stop();
 
     let after = cursor_position().unwrap_or_default();
@@ -448,6 +568,102 @@ async fn wait_for_reconnect(
             }
             ControllerEvent::Frame(frame) if saw_connected => return Ok(frame),
             ControllerEvent::Notice(level, text) => println!("notice {level:?}: {text}"),
+            _ => {}
+        }
+    }
+}
+
+async fn wait_for_file_offer(
+    session: &mut ControllerSession,
+    wanted_name: &str,
+    offers: &mut Vec<(u32, String, u64, [u8; 32])>,
+    deadline: tokio::time::Instant,
+) -> Result<(u32, String, u64, [u8; 32]), String> {
+    if let Some(found) = offers
+        .iter()
+        .find(|(_, name, _, _)| name == wanted_name)
+        .cloned()
+    {
+        return Ok(found);
+    }
+    loop {
+        let event = tokio::time::timeout_at(deadline, session.events.recv())
+            .await
+            .map_err(|_| format!("等待文件提议超时: {wanted_name}"))?
+            .ok_or_else(|| "控制器事件通道已关闭".to_string())?;
+        match event {
+            ControllerEvent::FileOffer {
+                transfer_id,
+                name,
+                size,
+                sha256,
+            } => {
+                println!(
+                    "file offer id={transfer_id} name={name} size={size} sha256={}",
+                    hex::encode(sha256)
+                );
+                if name == wanted_name {
+                    return Ok((transfer_id, name, size, sha256));
+                }
+                offers.push((transfer_id, name, size, sha256));
+            }
+            ControllerEvent::Status(ControllerStatus::Stopped(reason)) => {
+                return Err(format!("等待文件提议时会话停止: {reason}"));
+            }
+            ControllerEvent::Status(ControllerStatus::AuthFailed(reason)) => {
+                return Err(format!("等待文件提议时认证失败: {reason}"));
+            }
+            ControllerEvent::Status(ControllerStatus::Reconnecting { reason, .. }) => {
+                return Err(format!("等待文件提议时连接中断: {reason}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn wait_for_file_completion(
+    session: &mut ControllerSession,
+    direction: FileDirection,
+    deadline: tokio::time::Instant,
+) -> Result<(PathBuf, String, [u8; 32]), String> {
+    loop {
+        let event = tokio::time::timeout_at(deadline, session.events.recv())
+            .await
+            .map_err(|_| format!("等待文件传输完成超时: {direction:?}"))?
+            .ok_or_else(|| "控制器事件通道已关闭".to_string())?;
+        match event {
+            ControllerEvent::FileCompleted {
+                direction: event_direction,
+                name,
+                path,
+                sha256,
+                ..
+            } if event_direction == direction => return Ok((path, name, sha256)),
+            ControllerEvent::FileFailed {
+                direction: event_direction,
+                name,
+                error,
+                ..
+            } if event_direction == direction => {
+                return Err(format!("文件传输失败: {name} · {error}"));
+            }
+            ControllerEvent::Status(ControllerStatus::Stopped(reason)) => {
+                return Err(format!("文件传输时会话停止: {reason}"));
+            }
+            ControllerEvent::Status(ControllerStatus::AuthFailed(reason)) => {
+                return Err(format!("文件传输时认证失败: {reason}"));
+            }
+            ControllerEvent::Status(ControllerStatus::Reconnecting { reason, .. }) => {
+                return Err(format!("文件传输时连接中断: {reason}"));
+            }
+            ControllerEvent::FileProgress {
+                direction: event_direction,
+                transferred,
+                total,
+                ..
+            } if event_direction == direction => {
+                println!("file progress {event_direction:?} {transferred}/{total}");
+            }
             _ => {}
         }
     }

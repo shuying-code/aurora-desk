@@ -1,0 +1,491 @@
+//! Bounded, hash-verified file transfer helpers shared by host and controller.
+//!
+//! The wire protocol lives in `aurora-proto`. This crate owns the local
+//! filesystem state machine: safe names, temporary files, atomic rename and
+//! SHA-256 verification.
+
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+use aurora_proto::{safe_destination, safe_file_name, ProtoError, MAX_FILE_CHUNK, MAX_FILE_SIZE};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum FileError {
+    #[error("文件名不安全: {0}")]
+    UnsafeName(String),
+    #[error("文件超过 4 GiB 上限: {0} 字节")]
+    TooLarge(u64),
+    #[error("分片偏移不连续: 期望 {expected}，实际 {actual}")]
+    BadOffset { expected: u64, actual: u64 },
+    #[error("分片为空或超过 60 KiB: {0} 字节")]
+    BadChunk(usize),
+    #[error("传输数据超过声明大小")]
+    Overflow,
+    #[error("传输未完成: 已接收 {received}/{expected} 字节")]
+    Incomplete { received: u64, expected: u64 },
+    #[error("SHA-256 校验失败")]
+    HashMismatch,
+    #[error("文件不是普通文件或为符号链接")]
+    NotRegularFile,
+    #[error("文件名为空")]
+    MissingName,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Proto(#[from] ProtoError),
+}
+
+/// Metadata carried by `FileOffer` in either direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileOfferInfo {
+    pub transfer_id: u32,
+    pub name: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Receives one file into a directory.
+///
+/// Data is first written to a unique `.aurora-part-*` file in the destination
+/// directory. `finish` verifies the declared length and SHA-256, flushes the
+/// file, then renames it atomically. Dropping an unfinished transfer removes
+/// the temporary file.
+pub struct IncomingTransfer {
+    transfer_id: u32,
+    dir: PathBuf,
+    name: String,
+    temp_path: PathBuf,
+    file: Option<File>,
+    hasher: Sha256,
+    size: u64,
+    received: u64,
+    sha256: [u8; 32],
+    finished: bool,
+}
+
+impl std::fmt::Debug for IncomingTransfer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncomingTransfer")
+            .field("transfer_id", &self.transfer_id)
+            .field("name", &self.name)
+            .field("size", &self.size)
+            .field("received", &self.received)
+            .field("finished", &self.finished)
+            .finish()
+    }
+}
+
+impl IncomingTransfer {
+    pub fn begin(
+        transfer_id: u32,
+        name: &str,
+        size: u64,
+        sha256: [u8; 32],
+        dir: &Path,
+    ) -> Result<Self, FileError> {
+        if size > MAX_FILE_SIZE {
+            return Err(FileError::TooLarge(size));
+        }
+        let name = safe_file_name(name).map_err(|err| match err {
+            ProtoError::UnsafePath(reason) => FileError::UnsafeName(reason),
+            other => FileError::Proto(other),
+        })?;
+        std::fs::create_dir_all(dir)?;
+        // Validate early so a session never starts for a colliding unsafe name.
+        let _ = safe_destination(dir, &name)?;
+        let temp_name = format!(".aurora-part-{transfer_id}-{}", uuid::Uuid::new_v4());
+        let temp_path = dir.join(temp_name);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        Ok(Self {
+            transfer_id,
+            dir: dir.to_path_buf(),
+            name,
+            temp_path,
+            file: Some(file),
+            hasher: Sha256::new(),
+            size,
+            received: 0,
+            sha256,
+            finished: false,
+        })
+    }
+
+    pub fn transfer_id(&self) -> u32 {
+        self.transfer_id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    /// Writes the next chunk. Chunks must arrive in order and may not exceed
+    /// `MAX_FILE_CHUNK`. Returns `true` when the declared byte count is reached.
+    pub fn write_chunk(&mut self, offset: u64, data: &[u8]) -> Result<bool, FileError> {
+        if data.is_empty() || data.len() > MAX_FILE_CHUNK {
+            return Err(FileError::BadChunk(data.len()));
+        }
+        if offset != self.received {
+            return Err(FileError::BadOffset {
+                expected: self.received,
+                actual: offset,
+            });
+        }
+        let end = self
+            .received
+            .checked_add(data.len() as u64)
+            .ok_or(FileError::Overflow)?;
+        if end > self.size {
+            return Err(FileError::Overflow);
+        }
+        let file = self.file.as_mut().ok_or(FileError::Incomplete {
+            received: self.received,
+            expected: self.size,
+        })?;
+        file.write_all(data)?;
+        self.hasher.update(data);
+        self.received = end;
+        Ok(self.received == self.size)
+    }
+
+    pub fn finish(mut self) -> Result<PathBuf, FileError> {
+        if self.received != self.size {
+            return Err(FileError::Incomplete {
+                received: self.received,
+                expected: self.size,
+            });
+        }
+        let digest: [u8; 32] = self.hasher.clone().finalize().into();
+        if !constant_time_eq(&digest, &self.sha256) {
+            return Err(FileError::HashMismatch);
+        }
+        let mut file = self.file.take().ok_or(FileError::Incomplete {
+            received: self.received,
+            expected: self.size,
+        })?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        // Re-check at completion in case another file appeared meanwhile.
+        let final_path = safe_destination(&self.dir, &self.name)?;
+        std::fs::rename(&self.temp_path, &final_path)?;
+        self.finished = true;
+        Ok(final_path)
+    }
+
+    pub fn cancel(mut self) {
+        self.cleanup();
+    }
+
+    fn cleanup(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_file(&self.temp_path);
+        self.finished = true;
+    }
+}
+
+impl Drop for IncomingTransfer {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cleanup();
+        }
+    }
+}
+
+/// Reads one local file into bounded chunks for sending.
+pub struct OutgoingFile {
+    offer: FileOfferInfo,
+    path: PathBuf,
+    file: File,
+    offset: u64,
+}
+
+impl std::fmt::Debug for OutgoingFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutgoingFile")
+            .field("offer", &self.offer)
+            .field("path", &self.path)
+            .field("offset", &self.offset)
+            .finish()
+    }
+}
+
+impl OutgoingFile {
+    pub fn open(transfer_id: u32, path: &Path) -> Result<Self, FileError> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(FileError::NotRegularFile);
+        }
+        if metadata.len() > MAX_FILE_SIZE {
+            return Err(FileError::TooLarge(metadata.len()));
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or(FileError::MissingName)?;
+        let name = safe_file_name(name)?;
+        let sha256 = hash_file(path)?;
+        let file = File::open(path)?;
+        Ok(Self {
+            offer: FileOfferInfo {
+                transfer_id,
+                name,
+                size: metadata.len(),
+                sha256,
+            },
+            path: path.to_path_buf(),
+            file,
+            offset: 0,
+        })
+    }
+
+    pub fn offer(&self) -> &FileOfferInfo {
+        &self.offer
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn next_chunk(&mut self) -> Result<Option<(u64, Vec<u8>)>, FileError> {
+        if self.offset >= self.offer.size {
+            return Ok(None);
+        }
+        let remaining = self.offer.size - self.offset;
+        let length = remaining.min(MAX_FILE_CHUNK as u64) as usize;
+        let mut data = vec![0_u8; length];
+        self.file.read_exact(&mut data)?;
+        let offset = self.offset;
+        self.offset += length as u64;
+        Ok(Some((offset, data)))
+    }
+}
+
+pub fn hash_file(path: &Path) -> Result<[u8; 32], FileError> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(FileError::NotRegularFile);
+    }
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; MAX_FILE_CHUNK];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Lists top-level regular files in a share directory, skipping symlinks.
+pub fn list_shared_files(dir: &Path, limit: usize) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.len() <= MAX_FILE_SIZE
+        {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    files.truncate(limit);
+    Ok(files)
+}
+
+/// Default controller download directory.
+pub fn default_download_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile).join("Downloads").join("Aurora Desk");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Downloads").join("Aurora Desk");
+        }
+    }
+    std::env::temp_dir().join("aurora-desk-downloads")
+}
+
+fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let mut diff = 0_u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn sha(data: &[u8]) -> [u8; 32] {
+        Sha256::digest(data).into()
+    }
+
+    #[test]
+    fn incoming_transfer_writes_atomically_after_hash_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"aurora file transfer payload";
+        let mut transfer = IncomingTransfer::begin(
+            7,
+            "report.txt",
+            payload.len() as u64,
+            sha(payload),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(transfer.write_chunk(0, &payload[..10]).unwrap() == false);
+        assert!(transfer.write_chunk(10, &payload[10..]).unwrap());
+        let final_path = transfer.finish().unwrap();
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+        assert_eq!(final_path.file_name().unwrap(), "report.txt");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".aurora-part-")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn incoming_transfer_rejects_traversal_and_reserved_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "../escape.txt",
+            "..\\escape.txt",
+            "CON.txt",
+            ".aurora-x",
+            "",
+        ] {
+            assert!(
+                IncomingTransfer::begin(1, name, 1, [0_u8; 32], dir.path()).is_err(),
+                "name should be rejected: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn incoming_transfer_rejects_out_of_order_and_bad_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut transfer = IncomingTransfer::begin(2, "a.bin", 8, [0_u8; 32], dir.path()).unwrap();
+        assert!(matches!(
+            transfer.write_chunk(1, b"abcd"),
+            Err(FileError::BadOffset { .. })
+        ));
+        assert!(matches!(
+            transfer.write_chunk(0, &[0_u8; MAX_FILE_CHUNK + 1]),
+            Err(FileError::BadChunk(_))
+        ));
+        assert!(matches!(
+            transfer.write_chunk(0, b""),
+            Err(FileError::BadChunk(0))
+        ));
+    }
+
+    #[test]
+    fn incoming_transfer_rejects_hash_mismatch_and_removes_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"tampered";
+        let mut transfer =
+            IncomingTransfer::begin(3, "x.bin", payload.len() as u64, [9_u8; 32], dir.path())
+                .unwrap();
+        assert!(transfer.write_chunk(0, payload).unwrap());
+        assert!(matches!(transfer.finish(), Err(FileError::HashMismatch)));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn incoming_transfer_rejects_overflow_and_incomplete_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut transfer =
+            IncomingTransfer::begin(4, "small.bin", 4, sha(b"abc"), dir.path()).unwrap();
+        assert!(matches!(
+            transfer.write_chunk(0, b"abcde"),
+            Err(FileError::Overflow)
+        ));
+        assert!(matches!(transfer.write_chunk(0, b"ab"), Ok(false)));
+        assert!(matches!(
+            transfer.finish(),
+            Err(FileError::Incomplete { .. })
+        ));
+    }
+
+    #[test]
+    fn outgoing_file_reports_metadata_and_bounded_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload.bin");
+        let payload = vec![0x5A_u8; MAX_FILE_CHUNK + 123];
+        std::fs::write(&path, &payload).unwrap();
+        let mut outgoing = OutgoingFile::open(9, &path).unwrap();
+        assert_eq!(outgoing.offer().name, "payload.bin");
+        assert_eq!(outgoing.offer().size, payload.len() as u64);
+        assert_eq!(outgoing.offer().sha256, sha(&payload));
+        let mut assembled = Vec::new();
+        while let Some((offset, chunk)) = outgoing.next_chunk().unwrap() {
+            assert_eq!(offset, assembled.len() as u64);
+            assert!(chunk.len() <= MAX_FILE_CHUNK);
+            assembled.extend_from_slice(&chunk);
+        }
+        assert_eq!(assembled, payload);
+        assert!(outgoing.next_chunk().unwrap().is_none());
+    }
+
+    #[test]
+    fn outgoing_rejects_directories_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            OutgoingFile::open(1, dir.path()),
+            Err(FileError::NotRegularFile)
+        ));
+        assert!(matches!(
+            OutgoingFile::open(1, &dir.path().join("missing.bin")),
+            Err(FileError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn shared_file_listing_skips_directories_and_honors_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            let mut file = File::create(dir.path().join(name)).unwrap();
+            file.write_all(b"x").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("subdir")).unwrap();
+        let files = list_shared_files(dir.path(), 2).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|path| path.is_file()));
+    }
+}

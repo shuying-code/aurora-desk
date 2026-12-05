@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/aurora-proto",
+    "crates/aurora-file",
     "crates/aurora-relay",
     "crates/aurora-p2p",
     "crates/aurora-clipboard",

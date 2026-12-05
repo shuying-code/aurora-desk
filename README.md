@@ -18,6 +18,7 @@ Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应�
 - 会话码只负责寻址；密码独立生成，自动密码 16 位、最低 12 位，拒绝纯数字和低多样性密码。
 - `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 端到端加密；PSK 由密码和会话码经 Argon2id 派生，relay 不持有密码或 PSK。
 - 文本剪贴板双向同步已接入（默认关闭，12 KiB 上限，独立阻塞线程）；图片与文件剪贴板未实现。
+- 文件传输（桌面客户端）：controller 可上传本机文件到 host 的接收目录；host 以 `--share-dir` 启动后可把顶层文件提供给 controller 下载。文件内容走当前 Noise 会话加密，单文件 4 GiB、分片 60 KiB，接收端使用临时文件、SHA-256 校验与原子改名，默认关闭。
 
 ## 服务端组成
 
@@ -64,14 +65,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 
 | 范围 | 说明 |
 | --- | --- |
-| `aurora-proto` 协议与密码学 | 20 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、P2P session id、FrameGate 代际去重、帧重组与元数据一致性、路径净化等 |
+| `aurora-proto` 协议与密码学 | 21 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、P2P session id、FrameGate 代际去重、帧重组与元数据一致性、路径净化、文件分片线宽等 |
+| `aurora-file` 文件传输状态机 | 8 个测试，覆盖路径穿越/保留名拒绝、临时文件原子改名、长度与 SHA-256 校验、乱序/超限分片拒绝、哈希失败清理、发送分片边界与共享目录过滤 |
 | relay 房间、转发与 Web 服务 | 16 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、默认回环绑定与非回环告警、可选 P2P 健康状态、同源 HTML/CSS/JS/WASM 资源、`/api/status` 不泄漏秘密、12 个并发状态请求 |
 | `aurora-p2p` rendezvous、STUN、打洞与 QUIC 数据面 | 19 个测试，覆盖探测帧编解码、房间配对、nonce 换代、房间过期、房间上限、按 IP 限流（含畸形包消耗令牌）、畸形/超长 UDP 包拒绝、STUN Binding（IPv4/IPv6）、UDP punch 双向收包与 Windows UDP 错误处理、打洞后 QUIC + Noise 往返、错误 session id 拒绝、60 KiB 多 datagram 分片 |
 | `aurora-clipboard` 文本剪贴板桥接 | 1 个测试，覆盖空文本、超限文本与 12 KiB 边界 |
 | host 采集/编码/输入映射/CLI | 15 个测试，包含负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、整帧分片时间戳一致、按键日志脱敏、密码掩码、密码来源互斥、P2P ACK 超时 |
 | client 设置/输入/传输 | 15 个测试，覆盖设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、心跳超时判定、P2P 失败/超时回退、双路径去重、剪贴板旧配置迁移、relay URL、Welcome 版本/会话码校验 |
 | `aurora-web-core` 浏览器 WASM 加密核心 | 3 个测试，覆盖 Rust/WASM 固定向量、Noise 握手与 Hello/Welcome/多分片 JPEG/鼠标控制互通、原生 RNG 桥接 |
-| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（89/89）、`cargo fmt --all -- --check` 均通过 |
+| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（98/98）、`cargo fmt --all -- --check` 均通过 |
 
 ### 已在 Windows 本机真实回环验证
 
@@ -87,6 +89,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 - 服务端控制台真实浏览器实测：Chromium/Edge 与 Firefox 161.0.1 均打开 `/admin`，确认服务名 `aurora-desk-relay`、协议 `v2`、uptime 自动刷新、P2P 面板存在、无房间码泄漏、无 console error；两个独立 Edge 实例同时打开时均可显示 `2 / 2` host/controller。Firefox 161.0.1 的 `/app` 客户端也完成 WASM 自检并收到 `1600×900`、JPEG `169377` 字节真实帧。
 - 浏览器客户端真实三端实测：relay + host + Edge `/app`，收到 `1600×900`、JPEG `169403` 字节真实帧；鼠标移动改变系统光标，左键 down/up 与 Shift down/up 被 `GetAsyncKeyState` 确认真实注入；页面打开后静置 35 秒仍保持连接且帧数持续增长，无 console error。
 - 多客户端并行实测：两个 host + 两个 controller（桌面 `aurora-smoke` + 浏览器 `/app`）同时在线，`/api/status` 返回 `rooms=2, hosts=2, controllers=2`；桌面会话保存 `1280×720` PNG，浏览器会话收到 `1600×900`、JPEG `169477` 字节帧；两个独立 admin 浏览器实例同时看到 `2 / 2`。
+- 文件传输双向实测：relay + host（`--receive-dir` + `--share-dir`）+ `aurora-smoke --upload ... --download ...`，800033 字节上传与 500035 字节下载均完成；两端 SHA-256 与源文件一致，接收目录无 `.aurora-part-*` 临时文件残留。
 
 ### 已实现但仅代码/单测，未跨平台实机
 
@@ -100,7 +103,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 
 ### 未实现
 
-- 剪贴板图片、文件传输、音频、录屏、托盘、开机自启、权限管理。
+- 剪贴板图片、音频、录屏、托盘、开机自启、权限管理。
 - 用户账号、设备目录、设备在线状态、连接同意/权限审批后台。
 - TURN/中继回退、跨公网 NAT 穿透验收（基础 STUN Binding 已兼容，不等于完整 STUN/TURN 服务）。
 - P2P 的跨公网真实 NAT/弱网验收；本机回环不能代表公网直连成功，对称 NAT 没有 TURN 时只能回退 relay。
@@ -111,14 +114,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 
 ## 最近验证
 
-核对日期：`2026-12-04`，Windows 11 `10.0.26200`，Rust `1.97.1`。
+核对日期：`2026-12-05`，Windows 11 `10.0.26200`，Rust `1.97.1`。
 
 ```text
 cargo check --workspace --offline
   -> 通过；仅本机 LNK4044 链接器选项警告，0 个项目代码警告
 
 cargo test --workspace --offline
-  -> 全部通过：proto 20、relay 16、p2p 19、clipboard 1、host 15、client 15、web-core 3（89/89）
+  -> 全部通过：proto 21、file 8、relay 16、p2p 19、clipboard 1、host 15、client 15、web-core 3（98/98）
 
 cargo fmt --all -- --check
   -> 通过
@@ -150,6 +153,8 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-browser-client-
 E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-multi-client-evidence-2026-12-04.json
 E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-admin-instance1-2026-12-04.png
 E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-admin-instance2-2026-12-04.png
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-file-smoke-2026-12-05.log
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-file-transfer-evidence-2026-12-05.txt
 ```
 
 上一轮源码快照（无 `.git`）由 `coord.py snapshot` 生成，哈希写入 `s1-final-6/evidence.txt` 与 QA 交接单；本轮改动后需重新生成快照。
@@ -244,6 +249,8 @@ $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 
 剪贴板文本同步默认关闭；需要时给 host 加 `--clipboard`，并在 GUI「设置」中启用「允许剪贴板文本同步」。单条文本上限 12 KiB，图片与文件剪贴板未实现。
 
+文件传输默认关闭。headless host 用 `--receive-dir <目录>` 接收 controller 上传，用 `--share-dir <目录>` 把该目录顶层普通文件提供给 controller 下载（跳过符号链接，单文件上限 4 GiB）。GUI 在「设置」中勾选「允许与被控端互传文件」并填写接收/共享目录；远程会话底栏打开「文件传输」窗口。浏览器 `/app` 不支持文件传输。
+
 终端 3，用 `aurora-smoke` 连接并验证真实帧与输入。把 host 输出的会话码和密码填进环境变量，不要把真实值提交到仓库：
 
 ```powershell
@@ -256,7 +263,7 @@ cargo run -p aurora-client --bin aurora-smoke --offline -- `
   --timeout 30
 ```
 
-`aurora-smoke` 会保存真实帧 PNG，验证鼠标移动和 `ShiftLeft` 注入；失败时以非零状态退出。它支持 `--relay`、`--code`、`--password`、`--output`、`--timeout`，也支持 `--p2p IP:PORT --require-p2p` 验证 P2P 数据面。环境变量包括 `AURORA_RELAY`、`AURORA_CODE`、`AURORA_PASSWORD`、`AURORA_P2P`、`AURORA_REQUIRE_P2P`、`AURORA_SMOKE_OUTPUT`。
+`aurora-smoke` 会保存真实帧 PNG，验证鼠标移动和 `ShiftLeft` 注入；失败时以非零状态退出。它支持 `--relay`、`--code`、`--password`、`--output`、`--timeout`，也支持 `--p2p IP:PORT --require-p2p` 验证 P2P 数据面；`--upload <文件>` 验证上传、`--download <文件名> --download-dir <目录>` 验证下载并校验 SHA-256。环境变量包括 `AURORA_RELAY`、`AURORA_CODE`、`AURORA_PASSWORD`、`AURORA_P2P`、`AURORA_REQUIRE_P2P`、`AURORA_SMOKE_OUTPUT`、`AURORA_DOWNLOAD_DIR`。
 
 ### GUI
 
@@ -293,7 +300,7 @@ cargo run -p aurora-client --offline
 | 在线密码失败锁定 | 部分实现 | 按房间 60 秒 10 次、按来源 IP 60 秒 60 次加入尝试限流，单 IP 活跃房间上限 8、10 分钟建房尝试上限 20；无法区分密码正确与否 |
 | tile/变化区域更新 | 未实现 | 每帧整帧 JPEG；接受 WebSocket/TCP 队头阻塞 |
 | 剪贴板文本 | 已实现，待双机验收 | 双向 UTF-8、默认关闭、12 KiB 上限；图片剪贴板未实现 |
-| 文件传输 | 未实现 | 只有路径净化函数与测试，传输流程不可用 |
+| 文件传输 | 桌面客户端已实现并实测 | 双向，单文件 4 GiB、分片 60 KiB；SHA-256 + 临时文件原子改名；默认关闭；浏览器客户端不支持；仅走 relay 密文通道 |
 | 音频、录屏、托盘、自启、权限管理 | 未实现 | 见 [ROADMAP.md](docs/ROADMAP.md) |
 | macOS/Linux | 未实机验证 | 只有代码路径，不能宣称已支持 |
 | 安装包、签名、公证、自动更新 | 未实现 | 见 [ROADMAP.md](docs/ROADMAP.md) |
@@ -310,7 +317,7 @@ cargo run -p aurora-client --offline
 - 反向代理后若要让 relay 按真实客户端 IP 限流，必须显式设置 `AURORA_TRUST_PROXY=1`，并只允许可信代理访问 relay；否则会使用 TCP 对端地址（代理 IP）。relay 看不到 Noise 握手结果，当前没有按密码失败次数锁定的能力。
 - 公网必须使用 `wss://` 并校验证书；relay 自身不做 TLS 终止，需由 Caddy/Nginx 等反向代理终止 TLS。
 - 日志不得记录密码、PSK、会话密钥、屏幕内容或剪贴板内容。host CLI 默认只打印掩码密码；`--show-password` 才会输出完整值，该输出同样不得贴到公开日志。
-- 文件接收路径净化函数已测试，但文件传输未实现；不能把“函数存在”当成“文件传输可用”。
+- 文件接收会拒绝路径穿越、保留设备名、NUL 与符号链接目标；先写临时文件、校验长度与 SHA-256 后原子改名。文件名和内容均只存在于 host/controller 本地与 Noise 密文中，不写入 relay 日志。
 
 详见 [SECURITY.md](docs/SECURITY.md)。
 
@@ -344,6 +351,7 @@ aurora-desk/
 │  └─ build-web-core.ps1   # 离线重建浏览器 WASM 核心
 └─ crates/
    ├─ aurora-proto/           # 协议、Noise、Argon2id、分片、路径净化
+   ├─ aurora-file/            # 文件传输状态机、SHA-256、临时文件原子落盘
    ├─ aurora-relay/           # WebSocket 房间中继 + 同源控制台/浏览器客户端资源
    ├─ aurora-p2p/             # UDP rendezvous 服务端、打洞客户端与 probe
    ├─ aurora-clipboard/       # 文本剪贴板桥接（独立阻塞线程）
@@ -358,6 +366,7 @@ aurora-desk/
 - 认证后 30 秒心跳超时已在 host 与 client 两侧接入；relay 重启后的完整重连已在 Windows 本机实测，跨公网/弱网重连仍待验收。
 - `FrameAssembler` 已校验同一 `seq` 的元数据一致性，client 已每 2 秒驱动重组超时 `sweep`。
 - 剪贴板文本同步默认关闭且待双机实机验收；图片与文件剪贴板未实现。
+- 文件传输只在同机 relay 回环做过 800033/500035 字节双向实测；跨公网大文件、弱网、断点续传、同一会话并发多文件未验收；浏览器客户端不支持文件传输。
 - 按来源 IP 的加入/建房尝试限流已接入，但无法做密码失败专用锁定；无 tile 差分；无自适应码率。
 - UDP rendezvous/打洞不保证所有 NAT 类型可直连；没有 TURN，对称 NAT 或企业防火墙下屏幕流会回退 relay。P2P 数据面已在本机跑通，但跨公网真实 NAT/弱网未验收。
 - GUI 截图展示的是连接页和被控页，真实远端画面由 `aurora-smoke` 保存的 PNG 单独证明。

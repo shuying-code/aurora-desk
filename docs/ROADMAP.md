@@ -123,13 +123,15 @@
 - [x] 保存不含明文密码的回环证据与 GUI 截图。
 - [x] relay 中断后的完整重连成功路径验收（`aurora-smoke --reconnect` + relay 进程重启）。
 - [x] 独立 `aurora-p2p-server` + relay + host + client 三进程 1600×900 P2P 数据面 smoke：`frame via_p2p=true`，UDP datagram 计数增长。
+- [x] relay + host + `aurora-smoke` 双向文件传输：800033 字节上传 + 500035 字节下载，SHA-256 一致，无临时文件残留。
 
 ## P1：可用性与质量
 
 - [~] 剪贴板文本同步：双向 UTF-8、默认关闭、12 KiB 上限、独立阻塞线程；单测通过，待双机实机验收。
 - [ ] 剪贴板图片同步，限制尺寸与内存。
-- [ ] 文件传输：offer/accept/chunk/complete/cancel。
-- [ ] 文件临时写入、SHA-256 校验、原子改名、并发和空间限制。
+- [x] 文件传输（桌面端）：offer/accept/chunk/complete/cancel，上传与共享目录下载双向。
+- [x] 文件临时写入、SHA-256 校验、原子改名；单文件 4 GiB、60 KiB 分片、单上传/单下载并发限制。
+- [~] 文件传输跨公网大文件、弱网、断点续传与多文件并发未验收；浏览器不支持。
 - [ ] 多显示器实机验证与坐标回归测试。
 - [ ] 基于队列/带宽的画质、分辨率、帧率自适应。
 - [ ] 变化区域或 tile 更新。

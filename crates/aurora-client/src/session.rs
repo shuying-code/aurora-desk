@@ -1,10 +1,13 @@
 use std::{
+    collections::HashMap,
     net::SocketAddr,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_clipboard::ClipboardBridge;
+use aurora_file::{FileOfferInfo, IncomingTransfer, OutgoingFile};
 use aurora_p2p::{connect_controller, P2pDataStats};
 use aurora_proto::{
     decode_host, derive_p2p_session_id, encode_control, normalize_code, now_ms, AssembledFrame,
@@ -30,6 +33,11 @@ const FRAME_REASSEMBLY_TIMEOUT_MS: u64 = 2_000;
 const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const P2P_DATA_TIMEOUT: Duration = Duration::from_secs(5);
 const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
+const FILE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const FILE_UPLOAD_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upload transfer ids live in the high half so they can never collide with
+/// host-offered download ids (which start at 1).
+const FILE_UPLOAD_ID_BASE: u32 = 0x8000_0000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControllerConfig {
@@ -43,6 +51,8 @@ pub struct ControllerConfig {
     pub input_enabled: bool,
     pub allow_clipboard: bool,
     pub auto_reconnect: bool,
+    /// Directory for files offered by the host. `None` rejects all downloads.
+    pub download_dir: Option<PathBuf>,
     /// Optional UDP rendezvous address. Empty/None keeps relay-only behavior.
     pub p2p_server: Option<String>,
 }
@@ -60,6 +70,7 @@ impl Default for ControllerConfig {
             input_enabled: true,
             allow_clipboard: false,
             auto_reconnect: true,
+            download_dir: Some(aurora_file::default_download_dir()),
             p2p_server: None,
         }
     }
@@ -143,6 +154,38 @@ pub enum ControllerEvent {
     Notice(NoticeLevel, String),
     ClipboardText(String),
     Transport(TransportStats),
+    FileOffer {
+        transfer_id: u32,
+        name: String,
+        size: u64,
+        sha256: [u8; 32],
+    },
+    FileProgress {
+        transfer_id: u32,
+        direction: FileDirection,
+        name: String,
+        transferred: u64,
+        total: u64,
+    },
+    FileCompleted {
+        transfer_id: u32,
+        direction: FileDirection,
+        name: String,
+        path: PathBuf,
+        sha256: [u8; 32],
+    },
+    FileFailed {
+        transfer_id: u32,
+        direction: FileDirection,
+        name: String,
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDirection {
+    Upload,
+    Download,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -176,6 +219,13 @@ pub enum ControllerCommand {
     SetQuality(QualityUpdate),
     RequestKeyframe,
     ClipboardText(String),
+    FileUpload(PathBuf),
+    FileAccept {
+        transfer_id: u32,
+    },
+    FileCancel {
+        transfer_id: u32,
+    },
     Ping,
     Stop,
 }
@@ -627,6 +677,15 @@ async fn connected_loop(
     let mut last_ping: Option<(u64, Instant)> = None;
     let mut last_inbound = Instant::now();
     let mut clipboard = ClipboardBridge::start(config.allow_clipboard);
+    let mut download_offers: HashMap<u32, FileOfferInfo> = HashMap::new();
+    let mut incoming_download: Option<IncomingTransfer> = None;
+    let mut pending_upload: Option<(OutgoingFile, Instant)> = None;
+    let mut active_upload: Option<OutgoingFile> = None;
+    let mut upload_ack: Option<(FileOfferInfo, PathBuf)> = None;
+    let mut next_upload_id = FILE_UPLOAD_ID_BASE;
+    let mut last_file_progress: Option<Instant> = None;
+    let mut file_tick = tokio::time::interval(Duration::from_millis(10));
+    file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -675,6 +734,205 @@ async fn connected_loop(
                             let message = ControlMessage::ClipboardText { text };
                             send_control(&mut session, &mut wire, &message).await
                                 .map_err(|err| Failure::Network(err.to_string()))?;
+                        }
+                    }
+                    ControllerCommand::FileUpload(path) => {
+                        if pending_upload.is_some()
+                            || active_upload.is_some()
+                            || upload_ack.is_some()
+                        {
+                            let _ = events.try_send(ControllerEvent::FileFailed {
+                                transfer_id: next_upload_id,
+                                direction: FileDirection::Upload,
+                                name: path
+                                    .file_name()
+                                    .map(|value| value.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                                error: "已有文件上传任务".into(),
+                            });
+                        } else {
+                            match OutgoingFile::open(next_upload_id, &path) {
+                                Ok(file) => {
+                                    let offer = file.offer().clone();
+                                    let message = ControlMessage::FileOffer {
+                                        transfer_id: offer.transfer_id,
+                                        name: offer.name.clone(),
+                                        size: offer.size,
+                                        sha256: offer.sha256,
+                                    };
+                                    send_control(&mut session, &mut wire, &message)
+                                        .await
+                                        .map_err(|err| Failure::Network(err.to_string()))?;
+                                    let _ = events.try_send(ControllerEvent::FileProgress {
+                                        transfer_id: offer.transfer_id,
+                                        direction: FileDirection::Upload,
+                                        name: offer.name.clone(),
+                                        transferred: 0,
+                                        total: offer.size,
+                                    });
+                                    pending_upload = Some((file, Instant::now()));
+                                    next_upload_id = next_upload_id.wrapping_add(1).max(1);
+                                }
+                                Err(err) => {
+                                    let _ = events.try_send(ControllerEvent::FileFailed {
+                                        transfer_id: next_upload_id,
+                                        direction: FileDirection::Upload,
+                                        name: path
+                                            .file_name()
+                                            .map(|value| value.to_string_lossy().to_string())
+                                            .unwrap_or_default(),
+                                        error: err.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    ControllerCommand::FileAccept { transfer_id } => {
+                        if incoming_download.is_some() {
+                            let _ = events.try_send(ControllerEvent::Notice(
+                                NoticeLevel::Warning,
+                                "已有文件下载任务".into(),
+                            ));
+                        } else if let Some(offer) = download_offers.remove(&transfer_id) {
+                            if config.download_dir.is_none() {
+                                let _ = send_control(
+                                    &mut session,
+                                    &mut wire,
+                                    &ControlMessage::FileCancel { transfer_id },
+                                )
+                                .await;
+                                let _ = events.try_send(ControllerEvent::Notice(
+                                    NoticeLevel::Warning,
+                                    "未配置下载目录，已拒绝文件".into(),
+                                ));
+                            } else {
+                                let dir = config.download_dir.as_deref().expect("checked above");
+                                match IncomingTransfer::begin(
+                                transfer_id,
+                                &offer.name,
+                                offer.size,
+                                offer.sha256,
+                                dir,
+                            ) {
+                                Ok(transfer) => {
+                                    send_control(
+                                        &mut session,
+                                        &mut wire,
+                                        &ControlMessage::FileAccept { transfer_id },
+                                    )
+                                    .await
+                                    .map_err(|err| Failure::Network(err.to_string()))?;
+                                    incoming_download = Some(transfer);
+                                    let _ = events.try_send(ControllerEvent::FileProgress {
+                                        transfer_id,
+                                        direction: FileDirection::Download,
+                                        name: offer.name.clone(),
+                                        transferred: 0,
+                                        total: offer.size,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = send_control(
+                                        &mut session,
+                                        &mut wire,
+                                        &ControlMessage::FileCancel { transfer_id },
+                                    )
+                                    .await;
+                                    let _ = events.try_send(ControllerEvent::FileFailed {
+                                        transfer_id,
+                                        direction: FileDirection::Download,
+                                        name: offer.name.clone(),
+                                        error: err.to_string(),
+                                    });
+                                }
+                            }
+                            }
+                        }
+                    }
+                    ControllerCommand::FileCancel { transfer_id } => {
+                        let mut handled = false;
+                        if incoming_download
+                            .as_ref()
+                            .map(|transfer| transfer.transfer_id() == transfer_id)
+                            .unwrap_or(false)
+                        {
+                            let transfer = incoming_download.take().expect("checked above");
+                            let name = transfer.name().to_string();
+                            transfer.cancel();
+                            let _ = send_control(
+                                &mut session,
+                                &mut wire,
+                                &ControlMessage::FileCancel { transfer_id },
+                            )
+                            .await;
+                            let _ = events.try_send(ControllerEvent::FileFailed {
+                                transfer_id,
+                                direction: FileDirection::Download,
+                                name,
+                                error: "已取消".into(),
+                            });
+                            handled = true;
+                        }
+                        if let Some((file, _)) = pending_upload.as_ref() {
+                            if file.offer().transfer_id == transfer_id {
+                                let name = file.offer().name.clone();
+                                pending_upload = None;
+                                let _ = send_control(
+                                    &mut session,
+                                    &mut wire,
+                                    &ControlMessage::FileCancel { transfer_id },
+                                )
+                                .await;
+                                let _ = events.try_send(ControllerEvent::FileFailed {
+                                    transfer_id,
+                                    direction: FileDirection::Upload,
+                                    name,
+                                    error: "已取消".into(),
+                                });
+                                handled = true;
+                            }
+                        }
+                        if active_upload
+                            .as_ref()
+                            .map(|file| file.offer().transfer_id == transfer_id)
+                            .unwrap_or(false)
+                        {
+                            let file = active_upload.take().expect("checked above");
+                            let name = file.offer().name.clone();
+                            let _ = send_control(
+                                &mut session,
+                                &mut wire,
+                                &ControlMessage::FileCancel { transfer_id },
+                            )
+                            .await;
+                            let _ = events.try_send(ControllerEvent::FileFailed {
+                                transfer_id,
+                                direction: FileDirection::Upload,
+                                name,
+                                error: "已取消".into(),
+                            });
+                            handled = true;
+                        }
+                        if let Some((info, _)) = upload_ack.as_ref() {
+                            if info.transfer_id == transfer_id {
+                                let info = info.clone();
+                                upload_ack = None;
+                                let _ = events.try_send(ControllerEvent::FileFailed {
+                                    transfer_id,
+                                    direction: FileDirection::Upload,
+                                    name: info.name,
+                                    error: "被控端已取消".into(),
+                                });
+                                handled = true;
+                            }
+                        }
+                        if !handled {
+                            let _ = send_control(
+                                &mut session,
+                                &mut wire,
+                                &ControlMessage::FileCancel { transfer_id },
+                            )
+                            .await;
                         }
                     }
                     ControllerCommand::Ping => {
@@ -788,6 +1046,219 @@ async fn connected_loop(
                         }
                         let _ = events.try_send(ControllerEvent::ClipboardText(text));
                     }
+                    HostMessage::FileOffer {
+                        transfer_id,
+                        name,
+                        size,
+                        sha256,
+                    } => {
+                        if download_offers.contains_key(&transfer_id) {
+                            continue;
+                        }
+                        download_offers.insert(
+                            transfer_id,
+                            FileOfferInfo {
+                                transfer_id,
+                                name: name.clone(),
+                                size,
+                                sha256,
+                            },
+                        );
+                        let _ = events.try_send(ControllerEvent::FileOffer {
+                            transfer_id,
+                            name: name.clone(),
+                            size,
+                            sha256,
+                        });
+                        if config.download_dir.is_none() {
+                            let _ = send_control(
+                                &mut session,
+                                &mut wire,
+                                &ControlMessage::FileCancel { transfer_id },
+                            )
+                            .await;
+                            let _ = events.try_send(ControllerEvent::Notice(
+                                NoticeLevel::Info,
+                                format!("收到文件提议 {name}，但未配置下载目录"),
+                            ));
+                        }
+                    }
+                    HostMessage::FileAccept { transfer_id } => {
+                        if let Some((file, requested_at)) = pending_upload.take() {
+                            if file.offer().transfer_id == transfer_id {
+                                log::info!(
+                                    "file upload accepted by host: transfer_id={} name={}",
+                                    transfer_id,
+                                    file.offer().name
+                                );
+                                active_upload = Some(file);
+                            } else {
+                                pending_upload = Some((file, requested_at));
+                            }
+                        }
+                    }
+                    HostMessage::FileChunk {
+                        transfer_id,
+                        offset,
+                        data,
+                    } => {
+                        let matches = incoming_download
+                            .as_ref()
+                            .map(|transfer| transfer.transfer_id() == transfer_id)
+                            .unwrap_or(false);
+                        if matches {
+                            let result = incoming_download
+                                .as_mut()
+                                .expect("checked above")
+                                .write_chunk(offset, &data);
+                            match result {
+                                Ok(_) => {
+                                    let transfer =
+                                        incoming_download.as_ref().expect("checked above");
+                                    let should_emit = last_file_progress
+                                        .map(|at| at.elapsed() >= FILE_PROGRESS_INTERVAL)
+                                        .unwrap_or(true);
+                                    if should_emit {
+                                        last_file_progress = Some(Instant::now());
+                                        let _ = events.try_send(ControllerEvent::FileProgress {
+                                            transfer_id,
+                                            direction: FileDirection::Download,
+                                            name: transfer.name().to_string(),
+                                            transferred: transfer.received(),
+                                            total: transfer.size(),
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    let name = incoming_download
+                                        .as_ref()
+                                        .map(|transfer| transfer.name().to_string())
+                                        .unwrap_or_else(|| "文件".into());
+                                    incoming_download = None;
+                                    let _ = send_control(
+                                        &mut session,
+                                        &mut wire,
+                                        &ControlMessage::FileCancel { transfer_id },
+                                    )
+                                    .await;
+                                    let _ = events.try_send(ControllerEvent::FileFailed {
+                                        transfer_id,
+                                        direction: FileDirection::Download,
+                                        name,
+                                        error: err.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    HostMessage::FileComplete { transfer_id } => {
+                        let matches_download = incoming_download
+                            .as_ref()
+                            .map(|transfer| transfer.transfer_id() == transfer_id)
+                            .unwrap_or(false);
+                        if matches_download {
+                            let transfer = incoming_download.take().expect("checked above");
+                            let name = transfer.name().to_string();
+                            let sha256 = transfer.sha256();
+                            match transfer.finish() {
+                                Ok(path) => {
+                                    log::info!(
+                                        "file download saved: transfer_id={} path={}",
+                                        transfer_id,
+                                        path.display()
+                                    );
+                                    let _ = events.try_send(ControllerEvent::FileCompleted {
+                                        transfer_id,
+                                        direction: FileDirection::Download,
+                                        name,
+                                        path,
+                                        sha256,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = events.try_send(ControllerEvent::FileFailed {
+                                        transfer_id,
+                                        direction: FileDirection::Download,
+                                        name,
+                                        error: err.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        if let Some((info, path)) = upload_ack.as_ref() {
+                            if info.transfer_id == transfer_id {
+                                let info = info.clone();
+                                let path = path.clone();
+                                upload_ack = None;
+                                let _ = events.try_send(ControllerEvent::FileCompleted {
+                                    transfer_id,
+                                    direction: FileDirection::Upload,
+                                    name: info.name,
+                                    path,
+                                    sha256: info.sha256,
+                                });
+                            }
+                        }
+                    }
+                    HostMessage::FileCancel { transfer_id } => {
+                        let matches = incoming_download
+                            .as_ref()
+                            .map(|transfer| transfer.transfer_id() == transfer_id)
+                            .unwrap_or(false);
+                        if matches {
+                            let transfer = incoming_download.take().expect("checked above");
+                            let name = transfer.name().to_string();
+                            transfer.cancel();
+                            let _ = events.try_send(ControllerEvent::FileFailed {
+                                transfer_id,
+                                direction: FileDirection::Download,
+                                name,
+                                error: "被控端已取消".into(),
+                            });
+                        }
+                        if let Some((file, _)) = pending_upload.as_ref() {
+                            if file.offer().transfer_id == transfer_id {
+                                let name = file.offer().name.clone();
+                                pending_upload = None;
+                                let _ = events.try_send(ControllerEvent::FileFailed {
+                                    transfer_id,
+                                    direction: FileDirection::Upload,
+                                    name,
+                                    error: "被控端拒绝或取消".into(),
+                                });
+                            }
+                        }
+                        if active_upload
+                            .as_ref()
+                            .map(|file| file.offer().transfer_id == transfer_id)
+                            .unwrap_or(false)
+                        {
+                            let name = active_upload
+                                .take()
+                                .expect("checked above")
+                                .offer()
+                                .name
+                                .clone();
+                            let _ = events.try_send(ControllerEvent::FileFailed {
+                                transfer_id,
+                                direction: FileDirection::Upload,
+                                name,
+                                error: "被控端已取消".into(),
+                            });
+                        }
+                        if let Some((info, _)) = upload_ack.as_ref() {
+                            if info.transfer_id == transfer_id {
+                                let name = info.name.clone();
+                                upload_ack = None;
+                                let _ = events.try_send(ControllerEvent::FileFailed {
+                                    transfer_id,
+                                    direction: FileDirection::Upload,
+                                    name,
+                                    error: "被控端校验失败".into(),
+                                });
+                            }
+                        }
+                    }
                     HostMessage::Bye { reason } => {
                         return Err(Failure::Network(format!("被控端结束会话: {reason}")));
                     }
@@ -894,6 +1365,25 @@ async fn connected_loop(
             }
             _ = sweep.tick() => {
                 assembler.sweep(now_ms(), FRAME_REASSEMBLY_TIMEOUT_MS);
+                if let Some((file, requested_at)) = pending_upload.as_ref() {
+                    if requested_at.elapsed() > FILE_UPLOAD_ACCEPT_TIMEOUT {
+                        let transfer_id = file.offer().transfer_id;
+                        let name = file.offer().name.clone();
+                        pending_upload = None;
+                        let _ = send_control(
+                            &mut session,
+                            &mut wire,
+                            &ControlMessage::FileCancel { transfer_id },
+                        )
+                        .await;
+                        let _ = events.try_send(ControllerEvent::FileFailed {
+                            transfer_id,
+                            direction: FileDirection::Upload,
+                            name,
+                            error: "等待被控端接受文件超时".into(),
+                        });
+                    }
+                }
             }
             _ = p2p_watchdog.tick() => {
                 if let Some(requested_at) = p2p.requested_at {
@@ -922,6 +1412,87 @@ async fn connected_loop(
             }
             _ = transport_tick.tick() => {
                 let _ = events.try_send(ControllerEvent::Transport(p2p.transport_stats()));
+            }
+            _ = file_tick.tick(), if active_upload.is_some() => {
+                let mut file = active_upload.take().expect("guard checked");
+                let offer = file.offer().clone();
+                let mut finished = false;
+                let mut failed: Option<String> = None;
+                for _ in 0..8 {
+                    match file.next_chunk() {
+                        Ok(Some((offset, data))) => {
+                            let transferred = offset.saturating_add(data.len() as u64);
+                            if let Err(err) = send_control(
+                                &mut session,
+                                &mut wire,
+                                &ControlMessage::FileChunk {
+                                    transfer_id: offer.transfer_id,
+                                    offset,
+                                    data,
+                                },
+                            )
+                            .await
+                            {
+                                failed = Some(err.to_string());
+                                break;
+                            }
+                            let should_emit = last_file_progress
+                                .map(|at| at.elapsed() >= FILE_PROGRESS_INTERVAL)
+                                .unwrap_or(true);
+                            if should_emit {
+                                last_file_progress = Some(Instant::now());
+                                let _ = events.try_send(ControllerEvent::FileProgress {
+                                    transfer_id: offer.transfer_id,
+                                    direction: FileDirection::Upload,
+                                    name: offer.name.clone(),
+                                    transferred,
+                                    total: offer.size,
+                                });
+                            }
+                        }
+                        Ok(None) => {
+                            match send_control(
+                                &mut session,
+                                &mut wire,
+                                &ControlMessage::FileComplete {
+                                    transfer_id: offer.transfer_id,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    upload_ack =
+                                        Some((offer.clone(), file.path().to_path_buf()));
+                                    finished = true;
+                                }
+                                Err(err) => failed = Some(err.to_string()),
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            failed = Some(err.to_string());
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = failed {
+                    let _ = send_control(
+                        &mut session,
+                        &mut wire,
+                        &ControlMessage::FileCancel {
+                            transfer_id: offer.transfer_id,
+                        },
+                    )
+                    .await;
+                    let _ = events.try_send(ControllerEvent::FileFailed {
+                        transfer_id: offer.transfer_id,
+                        direction: FileDirection::Upload,
+                        name: offer.name,
+                        error,
+                    });
+                } else if !finished {
+                    active_upload = Some(file);
+                }
             }
             clipboard_event = clipboard.recv(), if clipboard.is_enabled() => {
                 match clipboard_event {

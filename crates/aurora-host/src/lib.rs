@@ -2,12 +2,15 @@ pub mod capture;
 pub mod input;
 
 use std::{
+    collections::HashMap,
     net::SocketAddr,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_clipboard::ClipboardBridge;
+use aurora_file::{list_shared_files, IncomingTransfer, OutgoingFile};
 use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
     decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
@@ -49,6 +52,12 @@ pub struct HostConfig {
     pub target_fps: u8,
     pub allow_input: bool,
     pub allow_clipboard: bool,
+    /// Directory where controller-uploaded files are written. `None` disables
+    /// incoming file transfer.
+    pub file_receive_dir: Option<PathBuf>,
+    /// Directory whose top-level regular files are offered to the controller.
+    /// `None` disables outgoing file transfer.
+    pub file_share_dir: Option<PathBuf>,
     /// Optional UDP rendezvous address. Empty/None keeps the relay-only path.
     pub p2p_server: Option<String>,
 }
@@ -66,6 +75,8 @@ impl Default for HostConfig {
             target_fps: 20,
             allow_input: true,
             allow_clipboard: false,
+            file_receive_dir: None,
+            file_share_dir: None,
             p2p_server: None,
         }
     }
@@ -322,6 +333,8 @@ async fn serve_once(
         p2p_server,
         code,
         password,
+        config.file_receive_dir.clone(),
+        config.file_share_dir.clone(),
     )
     .await
 }
@@ -498,6 +511,8 @@ async fn stream_loop(
     p2p_server: Option<SocketAddr>,
     code: &str,
     password: &str,
+    file_receive_dir: Option<PathBuf>,
+    file_share_dir: Option<PathBuf>,
 ) -> Result<()> {
     let mut injector = {
         let allow = state.allow_input;
@@ -522,6 +537,52 @@ async fn stream_loop(
     let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
     p2p_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut clipboard = ClipboardBridge::start(state.allow_clipboard);
+    let mut incoming_upload: Option<IncomingTransfer> = None;
+    let mut offered_files: HashMap<u32, OutgoingFile> = HashMap::new();
+    let mut active_download: Option<OutgoingFile> = None;
+    let mut file_tick = tokio::time::interval(Duration::from_millis(10));
+    file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    if let Some(share_dir) = file_share_dir.clone() {
+        let prepared = tokio::task::spawn_blocking(move || {
+            let paths = list_shared_files(&share_dir, 16).map_err(|err| err.to_string())?;
+            let mut files = Vec::new();
+            for (index, path) in paths.into_iter().enumerate() {
+                let transfer_id = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                match OutgoingFile::open(transfer_id, &path) {
+                    Ok(file) => files.push(file),
+                    Err(err) => warn!(path = %path.display(), error = %err, "shared file skipped"),
+                }
+            }
+            Ok::<_, String>(files)
+        })
+        .await;
+        match prepared {
+            Ok(Ok(files)) => {
+                for file in files {
+                    let offer = file.offer().clone();
+                    send_host(
+                        session,
+                        wire,
+                        &HostMessage::FileOffer {
+                            transfer_id: offer.transfer_id,
+                            name: offer.name.clone(),
+                            size: offer.size,
+                            sha256: offer.sha256,
+                        },
+                    )
+                    .await?;
+                    offered_files.insert(offer.transfer_id, file);
+                }
+                if !offered_files.is_empty() {
+                    info!(count = offered_files.len(), "file offers announced");
+                }
+            }
+            Ok(Err(err)) => warn!(error = %err, "share directory scan failed"),
+            Err(err) => warn!(error = %err, "share directory task failed"),
+        }
+    }
+
     loop {
         tokio::select! {
             capture = capture_rx.recv() => {
@@ -696,20 +757,228 @@ async fn stream_loop(
                         }
                     }
                     ControlMessage::ClipboardImage { .. } => {}
-                    ControlMessage::FileOffer { .. }
-                    | ControlMessage::FileAccept { .. }
-                    | ControlMessage::FileChunk { .. }
-                    | ControlMessage::FileComplete { .. }
-                    | ControlMessage::FileCancel { .. } => {
-                        let _ = send_host(
-                            session,
-                            wire,
-                            &HostMessage::Notice {
-                                level: aurora_proto::NoticeLevel::Info,
-                                text: "文件传输尚未启用".into(),
-                            },
-                        )
-                        .await;
+                    ControlMessage::FileOffer {
+                        transfer_id,
+                        name,
+                        size,
+                        sha256,
+                    } => {
+                        if incoming_upload.is_some() {
+                            let _ = send_host(
+                                session,
+                                wire,
+                                &HostMessage::FileCancel { transfer_id },
+                            )
+                            .await;
+                            let _ = send_host(
+                                session,
+                                wire,
+                                &HostMessage::Notice {
+                                    level: aurora_proto::NoticeLevel::Warning,
+                                    text: "已有文件上传任务，请等待完成".into(),
+                                },
+                            )
+                            .await;
+                        } else if let Some(dir) = file_receive_dir.as_deref() {
+                            match IncomingTransfer::begin(transfer_id, &name, size, sha256, dir) {
+                                Ok(transfer) => {
+                                    info!(
+                                        transfer_id,
+                                        name = %transfer.name(),
+                                        size,
+                                        "file upload accepted"
+                                    );
+                                    incoming_upload = Some(transfer);
+                                    send_host(
+                                        session,
+                                        wire,
+                                        &HostMessage::FileAccept { transfer_id },
+                                    )
+                                    .await?;
+                                }
+                                Err(err) => {
+                                    let _ = send_host(
+                                        session,
+                                        wire,
+                                        &HostMessage::FileCancel { transfer_id },
+                                    )
+                                    .await;
+                                    let _ = send_host(
+                                        session,
+                                        wire,
+                                        &HostMessage::Notice {
+                                            level: aurora_proto::NoticeLevel::Warning,
+                                            text: format!("文件被拒绝: {err}"),
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
+                        } else {
+                            let _ = send_host(
+                                session,
+                                wire,
+                                &HostMessage::FileCancel { transfer_id },
+                            )
+                            .await;
+                            let _ = send_host(
+                                session,
+                                wire,
+                                &HostMessage::Notice {
+                                    level: aurora_proto::NoticeLevel::Info,
+                                    text: "被控端未启用文件接收".into(),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    ControlMessage::FileAccept { transfer_id } => {
+                        if let Some(file) = offered_files.remove(&transfer_id) {
+                            if active_download.is_some() {
+                                let _ = send_host(
+                                    session,
+                                    wire,
+                                    &HostMessage::FileCancel { transfer_id },
+                                )
+                                .await;
+                                let _ = send_host(
+                                    session,
+                                    wire,
+                                    &HostMessage::Notice {
+                                        level: aurora_proto::NoticeLevel::Warning,
+                                        text: "已有文件下载任务，请等待完成".into(),
+                                    },
+                                )
+                                .await;
+                            } else {
+                                info!(
+                                    transfer_id,
+                                    name = %file.offer().name,
+                                    size = file.offer().size,
+                                    "file download accepted"
+                                );
+                                active_download = Some(file);
+                            }
+                        }
+                    }
+                    ControlMessage::FileChunk {
+                        transfer_id,
+                        offset,
+                        data,
+                    } => {
+                        let matches = incoming_upload
+                            .as_ref()
+                            .map(|transfer| transfer.transfer_id() == transfer_id)
+                            .unwrap_or(false);
+                        if matches {
+                            let result = incoming_upload
+                                .as_mut()
+                                .expect("checked above")
+                                .write_chunk(offset, &data);
+                            if let Err(err) = result {
+                                let name = incoming_upload
+                                    .as_ref()
+                                    .map(|transfer| transfer.name().to_string())
+                                    .unwrap_or_else(|| "文件".into());
+                                incoming_upload = None;
+                                let _ = send_host(
+                                    session,
+                                    wire,
+                                    &HostMessage::FileCancel { transfer_id },
+                                )
+                                .await;
+                                let _ = send_host(
+                                    session,
+                                    wire,
+                                    &HostMessage::Notice {
+                                        level: aurora_proto::NoticeLevel::Error,
+                                        text: format!("{name} 接收失败: {err}"),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    ControlMessage::FileComplete { transfer_id } => {
+                        let matches = incoming_upload
+                            .as_ref()
+                            .map(|transfer| transfer.transfer_id() == transfer_id)
+                            .unwrap_or(false);
+                        if matches {
+                            let transfer = incoming_upload.take().expect("checked above");
+                            let name = transfer.name().to_string();
+                            let size = transfer.size();
+                            match transfer.finish() {
+                                Ok(path) => {
+                                    info!(
+                                        transfer_id,
+                                        path = %path.display(),
+                                        size,
+                                        "file upload saved"
+                                    );
+                                    send_host(
+                                        session,
+                                        wire,
+                                        &HostMessage::FileComplete { transfer_id },
+                                    )
+                                    .await?;
+                                    let _ = send_host(
+                                        session,
+                                        wire,
+                                        &HostMessage::Notice {
+                                            level: aurora_proto::NoticeLevel::Info,
+                                            text: format!("已接收文件 {name}（{size} 字节）"),
+                                        },
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    let _ = send_host(
+                                        session,
+                                        wire,
+                                        &HostMessage::FileCancel { transfer_id },
+                                    )
+                                    .await;
+                                    let _ = send_host(
+                                        session,
+                                        wire,
+                                        &HostMessage::Notice {
+                                            level: aurora_proto::NoticeLevel::Error,
+                                            text: format!("{name} 校验失败: {err}"),
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                    ControlMessage::FileCancel { transfer_id } => {
+                        let matches = incoming_upload
+                            .as_ref()
+                            .map(|transfer| transfer.transfer_id() == transfer_id)
+                            .unwrap_or(false);
+                        if matches {
+                            let transfer = incoming_upload.take().expect("checked above");
+                            let name = transfer.name().to_string();
+                            transfer.cancel();
+                            let _ = send_host(
+                                session,
+                                wire,
+                                &HostMessage::Notice {
+                                    level: aurora_proto::NoticeLevel::Info,
+                                    text: format!("文件上传已取消: {name}"),
+                                },
+                            )
+                            .await;
+                        }
+                        if active_download
+                            .as_ref()
+                            .map(|file| file.offer().transfer_id == transfer_id)
+                            .unwrap_or(false)
+                        {
+                            active_download = None;
+                            info!(transfer_id, "file download cancelled by controller");
+                        }
                     }
                     ControlMessage::Ping { sequence } => {
                         send_host(session, wire, &HostMessage::Pong { sequence }).await?;
@@ -782,6 +1051,62 @@ async fn stream_loop(
                 if p2p.active && p2p_ack_expired(p2p.last_ack, Instant::now()) {
                     fallback_host_p2p(session, wire, &mut p2p, "P2P 数据通道 4 秒无确认")
                         .await?;
+                }
+            }
+            _ = file_tick.tick(), if active_download.is_some() => {
+                let mut file = active_download.take().expect("guard checked");
+                let transfer_id = file.offer().transfer_id;
+                let mut finished = false;
+                let mut failed: Option<String> = None;
+                for _ in 0..8 {
+                    match file.next_chunk() {
+                        Ok(Some((offset, data))) => {
+                            if let Err(err) = send_host(
+                                session,
+                                wire,
+                                &HostMessage::FileChunk {
+                                    transfer_id,
+                                    offset,
+                                    data,
+                                },
+                            )
+                            .await
+                            {
+                                failed = Some(err.to_string());
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            match send_host(
+                                session,
+                                wire,
+                                &HostMessage::FileComplete { transfer_id },
+                            )
+                            .await
+                            {
+                                Ok(()) => finished = true,
+                                Err(err) => failed = Some(err.to_string()),
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            failed = Some(err.to_string());
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = failed {
+                    warn!(transfer_id, %error, "file download failed");
+                    let _ = send_host(
+                        session,
+                        wire,
+                        &HostMessage::FileCancel { transfer_id },
+                    )
+                    .await;
+                } else if finished {
+                    info!(transfer_id, "file download finished");
+                } else {
+                    active_download = Some(file);
                 }
             }
             _ = liveness.tick() => {

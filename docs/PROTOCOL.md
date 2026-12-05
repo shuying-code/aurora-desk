@@ -243,7 +243,7 @@ sequenceDiagram
 
 ### 5.1 控制消息：controller -> host
 
-使用 `bincode` 序列化 `ControlMessage`，编码后上限 16 KiB。
+使用 `bincode` 序列化 `ControlMessage`，编码后上限 62 KiB（文件分片为 60 KiB，仍必须满足 `MAX_WIRE_PAYLOAD`）。
 
 | 消息 | 关键字段 | 说明 |
 | --- | --- | --- |
@@ -256,7 +256,7 @@ sequenceDiagram
 | `Key` | `Text` / `Down` / `Up` | 文本输入或按键事件 |
 | `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
 | `ClipboardImage` | `width`、`height`、`rgba` | P1，未实现 |
-| `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` | 见代码定义 | P1，未实现 |
+| `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `P2pRequest` | `client_token: [u8;32]` | 请求建立 P2P 数据面；token 只经 relay Noise |
 | `P2pAck` | `generation`、`seq` | 确认收到 P2P 帧/心跳，走 relay 控制面 |
 | `Ping` | `sequence` | 应用层保活 |
@@ -276,7 +276,7 @@ sequenceDiagram
 | `FrameChunk` | 见下文 | JPEG 帧分片 |
 | `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
 | `ClipboardImage` | P1 | 未实现 |
-| `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` | P1 | 未实现 |
+| `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `Pong` | `sequence` | 对应 `Ping` |
 | `Notice` | `level`、`text` | 面向用户的提示，不得包含秘密 |
 | `Bye` | `reason` | 正常结束 |
@@ -312,6 +312,32 @@ FrameChunk {
 - 重组超时为 2 秒；`aurora-client` 连接循环每 2 秒调用 `FrameAssembler::sweep` 清理过期未完成帧。
 - 完成条件是 `next_offset == total_len`；完成前不得把部分数据当作 JPEG 显示。
 
+### 5.4 文件传输
+
+桌面客户端已实现双向文件传输，浏览器 `/app` 不支持。文件消息全部经当前 Noise 会话加密，走 relay 可靠控制通道，不使用 UDP P2P；relay 仍只看到密文。
+
+上传（controller -> host）：
+
+1. controller 发送 `FileOffer { transfer_id, name, size, sha256 }`，`sha256` 是整文件摘要。
+2. host 校验名称、大小并创建接收状态；成功回 `FileAccept`，失败回 `FileCancel`。
+3. controller 按 `offset` 从 0 递增发送 `FileChunk`，单块 `data` 不超过 60 KiB。
+4. controller 发送 `FileComplete`；host 校验已收字节数和 SHA-256，flush 后把同目录临时文件原子改名为最终文件，成功回 `FileComplete`，失败回 `FileCancel`。
+5. 任一侧可发送 `FileCancel`；接收端删除临时文件。取消后重传必须从 0 开始，没有断点续传。
+
+下载（host -> controller）：
+
+1. host 以 `--share-dir` 启动时，在会话建立后扫描该目录顶层的普通文件（跳过符号链接、目录和超过 4 GiB 的文件，最多 16 个），逐个发送 `HostMessage::FileOffer`。协议没有目录浏览/任意路径读取接口。
+2. controller 对一个 offer 回 `FileAccept`；host 按 60 KiB 分片发送 `FileChunk`，最后发送 `FileComplete`。
+3. controller 使用与上传相同的临时文件 + 长度 + SHA-256 + 原子改名流程落盘；失败发送 `FileCancel`。
+
+限制与标识：
+
+- 单文件上限 4 GiB；`MAX_FILE_CHUNK = 60 KiB`；单条控制消息上限 62 KiB。
+- 同一 host 会话同一时刻最多一个上传和一个下载；不能并发多个上传或多个下载。
+- controller 发起的上传 `transfer_id` 从 `0x8000_0000` 起，host 文件 offer 从 1 起，避免两个方向的完成/取消消息混淆。
+- 文件名只允许单个路径组件；拒绝 `..`、`.`、`/`、`\\`、NUL、Windows 保留设备名、`.aurora-` 前缀和符号链接目标。
+- 浏览器客户端只实现画面与键鼠，不支持文件传输；不要向浏览器宣传该能力。
+
 ## 6. 保活与重连
 
 - relay 层 `ping` / `pong` 用于连接存活检测。
@@ -324,14 +350,15 @@ FrameChunk {
 
 ## 7. 文件与剪贴板边界
 
-文件传输为 P1，当前仅定义了消息与路径净化函数：
+文件传输在桌面客户端已实现（见 5.4），浏览器不支持：
 
-- 单个文件最大 4 GiB，块上限 64 KiB。
-- `FileOffer.name` 必须是单个文件名；接收端必须调用 `safe_file_name`。
+- 单个文件最大 4 GiB，块上限 60 KiB；编码后的文件块必须同时满足 62 KiB 控制消息上限与 Noise `MAX_WIRE_PAYLOAD`。
+- `FileOffer.name` 必须是单个文件名；接收端调用 `safe_file_name`。
 - 拒绝 `..`、`.`、`/`、`\`、绝对路径、NUL、Windows 保留设备名、以 `.aurora-` 开头的名字。
-- 写入前必须调用 `safe_destination`；若目标已存在，生成 `name (1).ext` 等候选名。
-- 不得跟随符号链接；候选路径若为符号链接必须拒绝或跳过。
-- 接收方必须先写入临时文件，校验长度与 SHA-256 后再原子改名。当前尚未实现传输流程。
+- 写入前调用 `safe_destination`；若目标已存在，生成 `name (1).ext` 等候选名。
+- 不跟随符号链接；`OutgoingFile` 与共享目录扫描都跳过符号链接，`safe_destination` 拒绝符号链接目标。
+- 接收方先写同目录 `.aurora-part-*` 临时文件，校验长度与 SHA-256 后 flush 并原子改名；失败或取消删除临时文件。
+- 文件传输默认关闭；host 只有配置 `--receive-dir`（接收上传）或 `--share-dir`（提供下载）才启用对应方向。
 
 文本剪贴板上限 12 KiB，随单条控制消息传输；图片剪贴板为 RGBA，未实现。剪贴板可能包含密码、令牌和隐私内容，默认关闭，必须由用户显式启用。
 

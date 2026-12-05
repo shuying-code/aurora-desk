@@ -11,7 +11,7 @@ use zeroize::Zeroize;
 use crate::input::{key_event_from_key, modifier_events, shortcut_modifier_active};
 use crate::session::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
-    TransportStats,
+    FileDirection, TransportStats,
 };
 use crate::settings::Settings;
 use crate::theme;
@@ -34,6 +34,24 @@ struct RemoteView {
     latency_ms: Option<u32>,
     command_monitor: u32,
     remote_monitors: Vec<aurora_proto::MonitorInfo>,
+}
+
+#[derive(Clone)]
+struct FileOfferView {
+    transfer_id: u32,
+    name: String,
+    size: u64,
+}
+
+#[derive(Clone)]
+struct FileTransferView {
+    transfer_id: u32,
+    direction: FileDirection,
+    name: String,
+    transferred: u64,
+    total: u64,
+    status: String,
+    path: Option<std::path::PathBuf>,
 }
 
 impl Default for RemoteView {
@@ -86,6 +104,10 @@ pub struct AuroraApp {
     last_modifiers: egui::Modifiers,
     last_pointer_sent: Option<Instant>,
     pending_pointer: Option<(u32, f64, f64)>,
+    file_window_open: bool,
+    file_upload_path: String,
+    file_offers: Vec<FileOfferView>,
+    file_transfers: Vec<FileTransferView>,
 }
 
 impl AuroraApp {
@@ -116,6 +138,10 @@ impl AuroraApp {
             last_modifiers: egui::Modifiers::default(),
             last_pointer_sent: None,
             pending_pointer: None,
+            file_window_open: false,
+            file_upload_path: String::new(),
+            file_offers: Vec::new(),
+            file_transfers: Vec::new(),
         }
     }
 
@@ -151,6 +177,15 @@ impl AuroraApp {
             target_fps: self.settings.target_fps,
             allow_input: self.settings.allow_input,
             allow_clipboard: self.settings.allow_clipboard_text,
+            file_receive_dir: self
+                .settings
+                .allow_file_transfer
+                .then(|| std::path::PathBuf::from(self.settings.file_download_dir.clone())),
+            file_share_dir: self
+                .settings
+                .allow_file_transfer
+                .then(|| std::path::PathBuf::from(self.settings.file_share_dir.clone()))
+                .filter(|path| !path.as_os_str().is_empty()),
             p2p_server: Some(self.settings.p2p_server.clone()).filter(|v| !v.trim().is_empty()),
         };
         match HostSession::start_on(&self.runtime, config) {
@@ -207,6 +242,10 @@ impl AuroraApp {
             input_enabled: true,
             allow_clipboard: self.settings.allow_clipboard_text,
             auto_reconnect: self.settings.auto_reconnect,
+            download_dir: self
+                .settings
+                .allow_file_transfer
+                .then(|| std::path::PathBuf::from(self.settings.file_download_dir.clone())),
             p2p_server: Some(self.settings.p2p_server.clone()).filter(|v| !v.trim().is_empty()),
         };
         self.session = Some(ControllerSession::connect(&self.runtime, config));
@@ -229,38 +268,119 @@ impl AuroraApp {
         let mut frames = Vec::new();
         let mut notices = Vec::new();
         let mut clipboard_notice = None;
+        let mut events = Vec::new();
         if let Some(session) = self.session.as_mut() {
             while let Ok(event) = session.events.try_recv() {
-                match event {
-                    ControllerEvent::Status(status) => {
-                        if let ControllerStatus::Connected { monitors, .. } = &status {
-                            self.remote.begin_session();
-                            self.pending_pointer = None;
-                            self.last_modifiers = egui::Modifiers::default();
-                            self.remote.remote_monitors = monitors.clone();
-                            if let Some(first) = monitors.first() {
-                                self.remote.command_monitor = first.id;
-                            }
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                ControllerEvent::Status(status) => {
+                    if let ControllerStatus::Connected { monitors, .. } = &status {
+                        self.remote.begin_session();
+                        self.pending_pointer = None;
+                        self.last_modifiers = egui::Modifiers::default();
+                        self.remote.remote_monitors = monitors.clone();
+                        if let Some(first) = monitors.first() {
+                            self.remote.command_monitor = first.id;
                         }
-                        self.status = status;
                     }
-                    ControllerEvent::Frame(frame) => frames.push(frame),
-                    ControllerEvent::Latency(ms) => self.remote.latency_ms = Some(ms),
-                    ControllerEvent::Notice(level, text) => {
-                        let color = match level {
-                            aurora_proto::NoticeLevel::Info => theme::ACCENT,
-                            aurora_proto::NoticeLevel::Warning => theme::WARN,
-                            aurora_proto::NoticeLevel::Error => theme::DANGER,
-                        };
-                        notices.push((text, color));
+                    self.status = status;
+                }
+                ControllerEvent::Frame(frame) => frames.push(frame),
+                ControllerEvent::Latency(ms) => self.remote.latency_ms = Some(ms),
+                ControllerEvent::Notice(level, text) => {
+                    let color = match level {
+                        aurora_proto::NoticeLevel::Info => theme::ACCENT,
+                        aurora_proto::NoticeLevel::Warning => theme::WARN,
+                        aurora_proto::NoticeLevel::Error => theme::DANGER,
+                    };
+                    notices.push((text, color));
+                }
+                ControllerEvent::ClipboardText(text) => {
+                    clipboard_notice =
+                        Some(format!("对端剪贴板更新（{} 字符）", text.chars().count()));
+                }
+                ControllerEvent::Transport(stats) => {
+                    self.transport = Some(stats);
+                }
+                ControllerEvent::FileOffer {
+                    transfer_id,
+                    name,
+                    size,
+                    ..
+                } => {
+                    if !self
+                        .file_offers
+                        .iter()
+                        .any(|offer| offer.transfer_id == transfer_id)
+                    {
+                        self.file_offers.push(FileOfferView {
+                            transfer_id,
+                            name,
+                            size,
+                        });
                     }
-                    ControllerEvent::ClipboardText(text) => {
-                        clipboard_notice =
-                            Some(format!("对端剪贴板更新（{} 字符）", text.chars().count()));
-                    }
-                    ControllerEvent::Transport(stats) => {
-                        self.transport = Some(stats);
-                    }
+                }
+                ControllerEvent::FileProgress {
+                    transfer_id,
+                    direction,
+                    name,
+                    transferred,
+                    total,
+                } => {
+                    self.upsert_file_transfer(
+                        transfer_id,
+                        direction,
+                        name,
+                        transferred,
+                        total,
+                        "传输中".into(),
+                        None,
+                    );
+                }
+                ControllerEvent::FileCompleted {
+                    transfer_id,
+                    direction,
+                    name,
+                    path,
+                    ..
+                } => {
+                    self.upsert_file_transfer(
+                        transfer_id,
+                        direction,
+                        name.clone(),
+                        1,
+                        1,
+                        "已完成".into(),
+                        Some(path.clone()),
+                    );
+                    self.file_offers
+                        .retain(|offer| offer.transfer_id != transfer_id);
+                    self.push_notice(
+                        format!("文件传输完成: {name} → {}", path.display()),
+                        theme::TEAL,
+                    );
+                }
+                ControllerEvent::FileFailed {
+                    transfer_id,
+                    direction,
+                    name,
+                    error,
+                } => {
+                    self.upsert_file_transfer(
+                        transfer_id,
+                        direction,
+                        name.clone(),
+                        0,
+                        1,
+                        format!("失败: {error}"),
+                        None,
+                    );
+                    self.file_offers
+                        .retain(|offer| offer.transfer_id != transfer_id);
+                    self.push_notice(format!("文件传输失败: {name} · {error}"), theme::DANGER);
                 }
             }
         }
@@ -304,6 +424,43 @@ impl AuroraApp {
         self.notices.push((Instant::now(), text, color));
         if self.notices.len() > 6 {
             self.notices.remove(0);
+        }
+    }
+
+    fn upsert_file_transfer(
+        &mut self,
+        transfer_id: u32,
+        direction: FileDirection,
+        name: String,
+        transferred: u64,
+        total: u64,
+        status: String,
+        path: Option<std::path::PathBuf>,
+    ) {
+        if let Some(existing) = self
+            .file_transfers
+            .iter_mut()
+            .find(|transfer| transfer.transfer_id == transfer_id && transfer.direction == direction)
+        {
+            existing.transferred = transferred;
+            existing.total = total;
+            existing.status = status;
+            if path.is_some() {
+                existing.path = path;
+            }
+        } else {
+            self.file_transfers.push(FileTransferView {
+                transfer_id,
+                direction,
+                name,
+                transferred,
+                total,
+                status,
+                path,
+            });
+        }
+        if self.file_transfers.len() > 12 {
+            self.file_transfers.remove(0);
         }
     }
 
@@ -843,8 +1000,132 @@ impl AuroraApp {
                 if ui.small_button("请求关键帧").clicked() {
                     self.command(ControllerCommand::RequestKeyframe);
                 }
+                if ui.small_button("文件传输").clicked() {
+                    self.file_window_open = true;
+                }
             });
         });
+    }
+
+    fn file_window(&mut self, ctx: &egui::Context) {
+        if !self.status.is_live() {
+            self.file_window_open = false;
+            return;
+        }
+        let mut open = self.file_window_open;
+        egui::Window::new("文件传输")
+            .open(&mut open)
+            .default_width(520.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                if !self.settings.allow_file_transfer {
+                    ui.label(
+                        RichText::new("文件传输已在「设置」中关闭；启用后重连生效。")
+                            .size(12.0)
+                            .color(theme::WARN),
+                    );
+                    return;
+                }
+                ui.label(
+                    RichText::new(
+                        "文件内容经当前 Noise 会话加密，单文件上限 4 GiB；被控端需启用文件接收或共享目录。",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new("发送本机文件").size(13.0).strong());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.file_upload_path)
+                            .hint_text("本机文件完整路径")
+                            .desired_width(360.0),
+                    );
+                    let send = egui::Button::new("发送");
+                    if ui
+                        .add_enabled(!self.file_upload_path.trim().is_empty(), send)
+                        .clicked()
+                    {
+                        self.command(ControllerCommand::FileUpload(std::path::PathBuf::from(
+                            self.file_upload_path.trim(),
+                        )));
+                    }
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(RichText::new("来自被控端的文件").size(13.0).strong());
+                if self.file_offers.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "暂无文件提议。被控端以 --share-dir 启动后，文件会出现在这里。",
+                        )
+                        .size(11.0)
+                        .color(theme::MUTED),
+                    );
+                } else {
+                    let offers = self.file_offers.clone();
+                    for offer in offers {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} · {}", offer.name, human_size(offer.size)));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("拒绝").clicked() {
+                                    self.command(ControllerCommand::FileCancel {
+                                        transfer_id: offer.transfer_id,
+                                    });
+                                    self.file_offers
+                                        .retain(|item| item.transfer_id != offer.transfer_id);
+                                }
+                                if ui.small_button("接收").clicked() {
+                                    self.command(ControllerCommand::FileAccept {
+                                        transfer_id: offer.transfer_id,
+                                    });
+                                    self.file_offers
+                                        .retain(|item| item.transfer_id != offer.transfer_id);
+                                }
+                            });
+                        });
+                    }
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(RichText::new("传输记录").size(13.0).strong());
+                if self.file_transfers.is_empty() {
+                    ui.label(RichText::new("暂无传输").size(11.0).color(theme::MUTED));
+                }
+                for transfer in &self.file_transfers {
+                    let arrow = match transfer.direction {
+                        FileDirection::Upload => "↑ 发送",
+                        FileDirection::Download => "↓ 接收",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} {}", arrow, transfer.name)).size(12.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let color = if transfer.status == "已完成" {
+                                theme::TEAL
+                            } else if transfer.status.starts_with("失败") {
+                                theme::DANGER
+                            } else {
+                                theme::MUTED
+                            };
+                            ui.label(RichText::new(&transfer.status).size(11.0).color(color));
+                        });
+                    });
+                    if transfer.total > 0 {
+                        let fraction =
+                            (transfer.transferred as f32 / transfer.total as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .text(format!(
+                                    "{} / {}",
+                                    human_size(transfer.transferred),
+                                    human_size(transfer.total)
+                                ))
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                }
+            });
+        self.file_window_open = open;
     }
 
     fn share_page(&mut self, ui: &mut egui::Ui) {
@@ -923,7 +1204,9 @@ impl AuroraApp {
                             &mut self.settings.allow_clipboard_text,
                             "允许剪贴板文本同步（默认关闭）",
                         ))
-                        .on_hover_text("仅同步 UTF-8 文本，单次上限 12 KiB；图片与文件未实现。")
+                        .on_hover_text(
+                            "仅同步 UTF-8 文本，单次上限 12 KiB；图片剪贴板未实现，文件请用远程会话中的「文件传输」。",
+                        )
                         .changed()
                     {
                         self.schedule_save();
@@ -1075,6 +1358,41 @@ impl AuroraApp {
                             self.schedule_save();
                         }
                         ui.end_row();
+                        ui.label("文件传输");
+                        if ui
+                            .checkbox(
+                                &mut self.settings.allow_file_transfer,
+                                "允许与被控端互传文件（默认关闭）",
+                            )
+                            .changed()
+                        {
+                            self.schedule_save();
+                        }
+                        ui.end_row();
+                        ui.label("文件目录");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.settings.file_download_dir)
+                                    .hint_text("接收文件保存目录")
+                                    .desired_width(360.0),
+                            )
+                            .changed()
+                        {
+                            self.schedule_save();
+                        }
+                        ui.end_row();
+                        ui.label("共享目录");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.settings.file_share_dir)
+                                    .hint_text("被控时可被下载的目录，留空则不下发文件")
+                                    .desired_width(360.0),
+                            )
+                            .changed()
+                        {
+                            self.schedule_save();
+                        }
+                        ui.end_row();
                     });
             });
         ui.add_space(14.0);
@@ -1146,6 +1464,7 @@ impl eframe::App for AuroraApp {
                 Page::Share => self.share_page(ui),
                 Page::Settings => self.settings_page(ui),
             });
+        self.file_window(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1177,6 +1496,22 @@ fn initial_page() -> Page {
 
 fn column_width(ui: &egui::Ui) -> f32 {
     (ui.available_width() - 4.0).max(80.0)
+}
+
+fn human_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn platform_notes() -> Vec<&'static str> {

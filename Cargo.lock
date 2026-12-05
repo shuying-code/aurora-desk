@@ -275,6 +275,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "aurora-clipboard",
+ "aurora-file",
  "aurora-host",
  "aurora-p2p",
  "aurora-proto",
@@ -284,6 +285,7 @@ dependencies = [
  "egui",
  "env_logger",
  "futures-util",
+ "hex",
  "image",
  "log",
  "rand 0.8.8",
@@ -307,12 +309,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-file"
+version = "0.1.0"
+dependencies = [
+ "aurora-proto",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "aurora-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "aurora-clipboard",
+ "aurora-file",
  "aurora-p2p",
  "aurora-proto",
  "base64 0.22.1",

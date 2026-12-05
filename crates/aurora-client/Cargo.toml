@@ -14,6 +14,7 @@ path = "src/bin/smoke.rs"
 
 [dependencies]
 aurora-clipboard = { path = "../aurora-clipboard" }
+aurora-file = { path = "../aurora-file" }
 aurora-p2p = { path = "../aurora-p2p" }
 aurora-proto = { path = "../aurora-proto" }
 aurora-host = { path = "../aurora-host" }
@@ -25,6 +26,7 @@ eframe.workspace = true
 egui.workspace = true
 env_logger.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 image.workspace = true
 log.workspace = true
 rand.workspace = true

@@ -4,12 +4,12 @@
 
 ## 1. 当前结论
 
-核对时间：`2026-12-04`。环境：Windows 11 `10.0.26200`，`rustc 1.97.1`，`cargo 1.97.1`。
+核对时间：`2026-12-05`。环境：Windows 11 `10.0.26200`，`rustc 1.97.1`，`cargo 1.97.1`。
 
 | 检查 | 结果 |
 | --- | --- |
 | `cargo check --workspace --offline` | 通过；0 个项目代码警告，仅本机 LNK4044 链接器选项警告 |
-| `cargo test --workspace --offline` | 通过：proto 20、relay 16、p2p 19、clipboard 1、host 15、client 15、web-core 3（89/89） |
+| `cargo test --workspace --offline` | 通过：proto 21、file 8、relay 16、p2p 19、clipboard 1、host 15、client 15、web-core 3（98/98） |
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo build --workspace --release --offline` | 通过 |
 | 真实 relay + host + controller 回环 | 通过（Windows 本机） |
@@ -25,7 +25,8 @@
 | 多客户端并行 | 通过（两个 host + 桌面/浏览器两个 controller，`rooms=2 hosts=2 controllers=2`） |
 | macOS/Linux 实机测试 | 未执行 |
 | 剪贴板文本 | 代码与单测通过，默认关闭；待双机实机验收 |
-| 剪贴板图片、文件传输 | 未实现，不验收 |
+| 文件传输（桌面端双向） | 通过（Windows 本机：800033 字节上传 + 500035 字节下载，SHA-256 一致，无临时文件残留） |
+| 剪贴板图片 | 未实现，不验收 |
 
 本次构建必须使用独立构建目录，避免占用紧张的 F 盘：
 
@@ -49,7 +50,8 @@ cargo build --workspace --release --offline
 测试计数：
 
 ```text
-aurora-proto      20 passed
+aurora-proto      21 passed
+aurora-file        8 passed
 aurora-relay      16 passed
 aurora-p2p        19 passed
 aurora-clipboard   1 passed
@@ -79,13 +81,14 @@ cargo test -p aurora-web-core --offline
 - Argon2id PSK 的确定性、密码绑定与会话码绑定。
 - `Noise_XXpsk3` 相同密码握手、密文往返、错误密码失败。
 - `FrameChunk` 重组、乱序拒绝、空分片拒绝、同 `seq` 元数据一致性、4 个 inflight 上限、超时清理。
-- 控制消息 bincode 往返与 16 KiB 上限。
+- 控制消息 bincode 往返与 62 KiB 上限；60 KiB 文件分片同时满足控制消息与 Noise 单包上限。
 - relay JSON base64、错误 JSON 无重复 `type` 键。
 - relay 创建/加入房间、重复创建、满房、无效码、按字节限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、可信代理头，以及真实 WebSocket 生命周期与 payload 转发。
 - P2P 探测帧编解码、host/controller 配对、nonce 换代清理旧 peer、房间过期、房间上限、按 IP 限流、畸形 UDP 包拒绝、基础 STUN Binding/XOR-MAPPED-ADDRESS、双 socket 打洞、等待期间缓存打洞包与大 JSON 回复不触发 Windows `WSAEMSGSIZE`。
 - P2P 数据面：打洞后 QUIC + Noise 双向消息往返、错误 `session_id` 无法完成握手、60 KiB `FrameChunk` 跨多个 UDP datagram 传输、QUIC keep-alive/idle timeout、传输统计中的 UDP datagram/字节计数。
 - P2P 回退与去重：`ClientP2p::deactivate` 后 generation 递增且继续接受 relay 帧、5 秒 P2P 数据超时判定、host 4 秒 ACK 超时判定、`FrameGate` 丢弃重复/旧 generation/乱序分片。
 - 文件名穿越、绝对路径、Windows 保留名、NUL、符号链接目标与重名。
+- `aurora-file`：临时文件原子改名、SHA-256/长度校验、乱序与超限分片拒绝、哈希失败清理、发送分片边界、共享目录过滤。
 - host 负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、同一帧所有分片共用时间戳。
 - client 设置钳制、relay URL、按键映射、修饰键事件、状态判定、心跳超时判定。
 - clipboard 文本为空/超限拒绝与 12 KiB 边界。
@@ -97,7 +100,7 @@ cargo test -p aurora-web-core --offline
 - 多显示器实机切换（本机只有 1 台显示器）。
 - macOS/Linux 采集和注入。
 - 跨机剪贴板文本实机同步。
-- 剪贴板图片与文件传输（功能未实现）。
+- 剪贴板图片（未实现）；文件传输跨公网/弱网与断点续传（本机 smoke 已覆盖基础双向）。
 
 ## 3. 真实回环步骤
 
@@ -149,7 +152,7 @@ $env:RUST_LOG = 'aurora_host=info,warn'
 host 参数：
 
 ```text
---relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --clipboard --p2p --show-password
+--relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --clipboard --p2p --receive-dir --share-dir --show-password
 ```
 
 host 默认在本地 stdout 打印会话码和掩码密码。需要完整密码完成本机配对时，显式加 `--show-password`；完整值不得贴进公开 issue、聊天记录或验收截图。密码推荐用 `--password-stdin` 或 `--password-file`，避免 `--password` 出现在进程命令行。
@@ -171,10 +174,10 @@ cargo run -p aurora-client --bin aurora-smoke --offline -- `
 `aurora-smoke` 参数：
 
 ```text
---relay --code --password --output --timeout --reconnect --marker --quality --max-width --p2p --require-p2p
+--relay --code --password --output --timeout --reconnect --marker --quality --max-width --p2p --require-p2p --upload --download --download-dir
 ```
 
-也支持环境变量 `AURORA_RELAY`、`AURORA_CODE`、`AURORA_PASSWORD`、`AURORA_P2P`、`AURORA_REQUIRE_P2P`、`AURORA_SMOKE_OUTPUT`。它会：
+也支持环境变量 `AURORA_RELAY`、`AURORA_CODE`、`AURORA_PASSWORD`、`AURORA_P2P`、`AURORA_REQUIRE_P2P`、`AURORA_SMOKE_OUTPUT`、`AURORA_DOWNLOAD_DIR`。它会：
 
 1. 作为 Noise initiator 连接并完成握手。
 2. 收到至少一帧真实 JPEG，解码为 RGBA 并保存 PNG。
@@ -182,6 +185,7 @@ cargo run -p aurora-client --bin aurora-smoke --offline -- `
 4. 发送 `ShiftLeft` 按下/抬起，检查系统按键状态。
 5. 任一步失败时以非零状态退出。
 6. 配置 `--p2p` 时，事件流会打印 `transport ... p2p_active/.../udp_sent/udp_received`；配置 `--require-p2p` 时，若首帧未走 P2P 会继续等待直到收到真实 P2P 帧，超时或只收到 relay 帧则非零退出。
+7. 配置 `--upload` 时执行真实文件上传并等待被控端校验确认；配置 `--download` 时等待同名 `FileOffer`、接受并校验落盘 SHA-256；两者都失败则非零退出。
 
 验收输出应包含类似内容（数值可因桌面环境变化）：
 
@@ -452,6 +456,52 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-admin-instance1
 E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-admin-instance2-2026-12-04.png
 ```
 
+### 3.11 文件传输双向 smoke
+
+目标：用 relay + 独立 host + `aurora-smoke` 三进程验证 controller 上传和 host 共享目录下载，并确认 SHA-256 与临时文件清理。
+
+准备：
+
+1. `receive/`：host 接收 controller 上传的目录，对应 `--receive-dir`。
+2. `share/`：host 提供给 controller 下载的目录，对应 `--share-dir`；其中放一个测试文件。
+3. `upload-src.bin`：controller 本地上传文件。
+4. `download/`：controller 的 `--download-dir`。
+
+启动：
+
+```powershell
+# host
+aurora-host --relay ws://127.0.0.1:19765 --code ABC-DEF-GHJ --password-file <密码文件> `
+  --receive-dir <receive目录> --share-dir <share目录>
+
+# controller
+aurora-smoke --relay ws://127.0.0.1:19765 --code ABC-DEF-GHJ --password <密码> `
+  --upload <upload-src.bin> --download <共享文件名> --download-dir <download目录> --timeout 90
+```
+
+`2026-12-05` 实测（Windows 本机回环）：
+
+```text
+file offer id=1 name=shared-report.bin size=500035 sha256=c9670f90...136e2
+file progress Upload 0/800033
+file progress Upload 61440/800033
+file upload name=upload-src.bin bytes=800033 sha256=5a51c46f...5af9fd98 local=...\upload-src.bin
+file progress Download 0/500035
+file download name=shared-report.bin bytes=500035 sha256=c9670f90...136e2 path=...\download\shared-report.bin
+frame size=1600x900 jpeg bytes=115000
+```
+
+落盘核对：`receive/upload-src.bin` 与 `download/shared-report.bin` 的 SHA-256 分别与源文件一致；接收目录 `.aurora-part-*` 临时文件计数为 0。该 smoke 也同时完成真实帧与键鼠注入验证。
+
+证据文件：
+
+```text
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-file-smoke-2026-12-05.log
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-file-transfer-evidence-2026-12-05.txt
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-file2-smoke-2026-12-05.log
+E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-final-acceptance-2026-12-05.txt
+```
+
 ## 4. 错误密码验收
 
 错误密码必须让 Noise 握手失败，而不是只在 UI 上显示“密码错误”。协议层已有 `wrong_password_fails_the_handshake`。本次真实 relay 路径也验证了 controller 无法建立会话，host 记录握手超时/认证失败，且不会发送任何帧。
@@ -521,7 +571,8 @@ AURORA_MASK_SECRETS=1
 - [ ] 公网 `wss://` 证书校验运行测试；relay 自身无 TLS 终止。
 - [ ] GUI 密码克隆生命周期审计（输入缓冲区已在断开/退出时清零）。
 - [ ] 日志全量脱敏检查。
-- [ ] 文件传输临时文件、哈希校验、原子改名（功能未实现）。
+- [x] 文件传输临时文件、长度与 SHA-256 校验、原子改名：`aurora-file` 8 个单测 + relay/host/smoke 双向 800033/500035 字节实测。
+- [ ] 文件传输跨公网大文件、弱网、断点续传、多文件并发。
 - [ ] 跨机剪贴板文本实机同步与远端写入确认（当前默认关闭）。
 
 ## 7. 日志与截图
@@ -553,7 +604,7 @@ cargo run -p aurora-relay --offline 2>&1 | Tee-Object -FilePath E:\Codex\2026-11
 ### 构建与测试
 
 - [x] `cargo check --workspace --offline` 通过。
-- [x] `cargo test --workspace --offline` 全部通过（20 + 16 + 19 + 1 + 15 + 15 + 3 = 89）。
+- [x] `cargo test --workspace --offline` 全部通过（21 + 8 + 16 + 19 + 1 + 15 + 15 + 3 = 98）。
 - [x] `cargo fmt --all -- --check` 通过。
 
 ### 核心闭环
@@ -570,6 +621,7 @@ cargo run -p aurora-relay --offline 2>&1 | Tee-Object -FilePath E:\Codex\2026-11
 - [x] 服务端控制台：Chromium/Edge 与 Firefox 真实浏览器渲染、3 秒刷新、窄屏可用、无秘密泄漏。
 - [x] 浏览器客户端：Edge 与 Firefox 均收到真实 1600×900 JPEG；Edge 键鼠真实注入、35 秒静置不断线。
 - [x] 多客户端：两个 host + 桌面/浏览器两个 controller 并行成功，`/api/status` 为 2/2/2；两个独立 admin 实例同时刷新。
+- [x] 文件传输：800033 字节上传 + 500035 字节下载，SHA-256 与源文件一致，无 `.aurora-part-*` 残留。
 
 ### GUI
 
@@ -589,7 +641,7 @@ cargo run -p aurora-relay --offline 2>&1 | Tee-Object -FilePath E:\Codex\2026-11
 - [ ] 跨公网 NAT 打洞、弱网与 TURN 回退验收。
 - [ ] Safari 浏览器实机验收（当前只实测 Chromium 与 Firefox）。
 - [x] P2P 屏幕数据面接入（QUIC + Noise + relay 自动回退，本机已验收）。
-- [ ] 剪贴板图片、文件传输、音频、录屏、托盘、自启、权限管理。
+- [ ] 剪贴板图片、音频、录屏、托盘、自启、权限管理；浏览器端文件传输。
 - [ ] 安装包、签名、公证、自动更新。
 
 本项目当前可以描述为“Windows 本机核心闭环已验证的开发版”；不能描述为“生产可用”或“完整支持 macOS/Linux”。

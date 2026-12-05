@@ -11,7 +11,10 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub const PROTOCOL_VERSION: u16 = 2;
-pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
+/// Upper bound for one bincode-encoded control message. File chunks use
+/// 60 KiB payloads, so the envelope needs a little more room than ordinary
+/// pointer/key messages while still fitting inside [`MAX_WIRE_PAYLOAD`].
+pub const MAX_CONTROL_MESSAGE: usize = 62 * 1024;
 pub const MAX_WS_MESSAGE: usize = 2 * 1024 * 1024;
 /// Maximum Noise transport plaintext size: the 65,535-byte wire message
 /// limit minus the 16-byte AEAD tag.
@@ -19,7 +22,7 @@ pub const MAX_WIRE_PAYLOAD: usize = 65_535 - 16;
 pub const MAX_FRAME_CHUNK: usize = 60 * 1024;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_INFLIGHT_FRAMES: usize = 4;
-pub const MAX_FILE_CHUNK: usize = 64 * 1024;
+pub const MAX_FILE_CHUNK: usize = 60 * 1024;
 pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// Clipboard text travels in a single control message, so it must stay
 /// below [`MAX_CONTROL_MESSAGE`] after bincode framing.
@@ -1278,6 +1281,19 @@ mod tests {
             encode_control(&message),
             Err(ProtoError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn maximum_file_chunk_fits_control_and_wire_limits() {
+        let message = ControlMessage::FileChunk {
+            transfer_id: 1,
+            offset: 0,
+            data: vec![0x5A; MAX_FILE_CHUNK],
+        };
+        let encoded = encode_control(&message).unwrap();
+        assert!(encoded.len() <= MAX_CONTROL_MESSAGE);
+        assert!(encoded.len() + 16 <= MAX_WIRE_PAYLOAD);
+        assert_eq!(decode_control(&encoded).unwrap(), message);
     }
 
     #[tokio::test]

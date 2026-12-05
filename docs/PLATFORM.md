@@ -64,7 +64,7 @@ cargo test --workspace --offline
 cargo fmt --all -- --check
 ```
 
-本次结果：check 通过、tests 20/16/19/1/15/15/3（89/89）全部通过、fmt 通过。
+本次结果：check 通过、tests 21/8/16/19/1/15/15/3（98/98）全部通过、fmt 通过。
 
 ## 浏览器（客户端与控制台）
 
