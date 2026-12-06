@@ -1,3 +1,5 @@
+mod admin;
+
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
@@ -11,31 +13,41 @@ use aurora_p2p::{
 };
 use aurora_proto::{
     normalize_code, redact_code, RelayClientMessage, RelayError, RelayHttpInfo, RelayServerMessage,
-    DEFAULT_PORT, MAX_WS_MESSAGE, PROTOCOL_VERSION, ROOM_LIFETIME_SECS, SESSION_IDLE_SECS,
+    DEFAULT_PORT, MAX_WIRE_PAYLOAD, MAX_WS_MESSAGE, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
+    SESSION_IDLE_SECS,
 };
 use axum::{
     extract::{
         connect_info::ConnectInfo,
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        DefaultBodyLimit, State,
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, uri::Authority, HeaderMap, HeaderValue, StatusCode, Uri},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::admin::{AdminAuth, AdminLoginError};
+
 const MAX_ROOMS_DEFAULT: usize = 512;
-const MAX_PAYLOAD_BYTES: usize = 768 * 1024;
+/// Every relay payload is one complete Noise transport message, so the wire
+/// limit is 65,535 bytes including the 16-byte AEAD tag.
+const MAX_PAYLOAD_BYTES: usize = MAX_WIRE_PAYLOAD + 16;
 // Frame chunks dominate traffic; count bytes, not messages, so a 20 fps
 // 1600x900 stream does not trip the limiter. This is ~16 MiB/s sustained.
 const RATE_BYTES_PER_SECOND: f64 = 16.0 * 1024.0 * 1024.0;
 const RATE_BYTE_BURST: f64 = 24.0 * 1024.0 * 1024.0;
-const OUTBOUND_QUEUE: usize = 256;
+// Keep relay buffering bounded so a slow client cannot accumulate hundreds of
+// encrypted frame chunks in memory. Backpressure is preferable to queueing
+// seconds of stale screen data.
+const OUTBOUND_QUEUE: usize = 8;
 const JOIN_ATTEMPTS_WINDOW: Duration = Duration::from_secs(60);
 const JOIN_ATTEMPTS_LIMIT: usize = 10;
 // Per-source-IP abuse controls. A single public NAT can legitimately host a
@@ -45,6 +57,7 @@ const IP_CREATE_LIMIT: usize = 20;
 const IP_ACTIVE_ROOMS_LIMIT: usize = 8;
 const IP_JOIN_WINDOW: Duration = Duration::from_secs(60);
 const IP_JOIN_LIMIT: usize = 60;
+const ADMIN_COOKIE_NAME: &str = "aurora_admin_session";
 
 #[derive(Debug, Clone)]
 struct Room {
@@ -85,15 +98,30 @@ fn retain_recent(attempts: &mut VecDeque<Instant>, now: Instant, window: Duratio
 }
 
 #[derive(Debug, Clone)]
+enum PeerOutbound {
+    Json(RelayServerMessage),
+    Payload(Bytes),
+}
+
+#[derive(Debug, Clone)]
 struct PeerHandle {
     id: u64,
-    tx: mpsc::Sender<RelayServerMessage>,
+    tx: mpsc::Sender<PeerOutbound>,
+    ip: IpAddr,
+    connected_at: Instant,
 }
 
 impl PeerHandle {
     async fn send(&self, message: RelayServerMessage) -> anyhow::Result<()> {
         self.tx
-            .send(message)
+            .send(PeerOutbound::Json(message))
+            .await
+            .map_err(|_| anyhow::anyhow!("peer write queue closed"))
+    }
+
+    async fn send_payload(&self, data: Bytes) -> anyhow::Result<()> {
+        self.tx
+            .send(PeerOutbound::Payload(data))
             .await
             .map_err(|_| anyhow::anyhow!("peer write queue closed"))
     }
@@ -131,23 +159,55 @@ struct AppState {
     inner: Arc<Mutex<RelayState>>,
     trust_proxy: bool,
     p2p: Option<RendezvousServer>,
+    admin: AdminAuth,
+    /// Extra browser origins allowed to open `/ws`. Empty keeps the secure
+    /// same-origin default for `/app`; native clients send no Origin header.
+    allowed_origins: Vec<String>,
 }
 
 impl AppState {
     #[cfg(test)]
     fn new(max_rooms: usize) -> Self {
-        Self::build(max_rooms, false, None)
+        Self::build(max_rooms, false, None, AdminAuth::disabled(), Vec::new())
     }
 
+    #[cfg(test)]
     fn with_p2p(max_rooms: usize, p2p: Option<RendezvousServer>) -> Self {
-        Self::build(max_rooms, env_flag("AURORA_TRUST_PROXY"), p2p)
+        Self::with_p2p_and_admin(max_rooms, p2p, AdminAuth::disabled())
     }
 
-    fn build(max_rooms: usize, trust_proxy: bool, p2p: Option<RendezvousServer>) -> Self {
+    fn with_p2p_and_admin(
+        max_rooms: usize,
+        p2p: Option<RendezvousServer>,
+        admin: AdminAuth,
+    ) -> Self {
+        Self::build(
+            max_rooms,
+            env_flag("AURORA_TRUST_PROXY"),
+            p2p,
+            admin,
+            allowed_origins_from_env(),
+        )
+    }
+
+    #[cfg(test)]
+    fn with_admin(max_rooms: usize, admin: AdminAuth) -> Self {
+        Self::build(max_rooms, false, None, admin, Vec::new())
+    }
+
+    fn build(
+        max_rooms: usize,
+        trust_proxy: bool,
+        p2p: Option<RendezvousServer>,
+        admin: AdminAuth,
+        allowed_origins: Vec<String>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(RelayState::new(max_rooms))),
             trust_proxy,
             p2p,
+            admin,
+            allowed_origins,
         }
     }
 }
@@ -177,8 +237,14 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(MAX_ROOMS_DEFAULT);
+    let admin = load_admin_auth()?;
+    if admin.is_enabled() {
+        info!("administrator console authentication enabled");
+    } else {
+        warn!("administrator console login is disabled; set AURORA_ADMIN_PASSWORD to enable it");
+    }
     let p2p = start_p2p().await?;
-    let state = AppState::with_p2p(max_rooms, p2p);
+    let state = AppState::with_p2p_and_admin(max_rooms, p2p, admin);
     spawn_janitor(state.clone());
 
     let app = router(state);
@@ -249,9 +315,15 @@ fn router(state: AppState) -> Router {
         .route("/app", get(browser_app))
         .route("/api/info", get(root))
         .route("/api/status", get(status))
+        .route("/api/admin/session", get(admin_session))
+        .route("/api/admin/login", post(admin_login))
+        .route("/api/admin/logout", post(admin_logout))
+        .route("/api/admin/overview", get(admin_overview))
         .route("/assets/{name}", get(asset))
         .route("/health", get(health))
         .route("/ws", get(ws_handler))
+        .layer(DefaultBodyLimit::max(8 * 1024))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
 
@@ -271,23 +343,60 @@ async fn root() -> Json<RootInfo> {
 }
 
 const ADMIN_HTML: &str = include_str!("../assets/admin.html");
+const ADMIN_JS: &str = include_str!("../assets/admin.js");
 const APP_HTML: &str = include_str!("../assets/app.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const APP_CSS: &str = include_str!("../assets/app.css");
 const WEB_CORE_WASM: &[u8] = include_bytes!("../assets/aurora_core.wasm");
 
-async fn admin_page() -> Html<&'static str> {
-    Html(ADMIN_HTML)
+async fn admin_page() -> Response {
+    html_response(ADMIN_HTML)
 }
 
-async fn browser_app() -> Html<&'static str> {
-    Html(APP_HTML)
+async fn browser_app() -> Response {
+    html_response(APP_HTML)
+}
+
+fn html_response(body: &'static str) -> Response {
+    let mut response = Html(body).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn security_headers(request: axum::extract::Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data: blob:; script-src 'self' 'wasm-unsafe-eval'; \
+             style-src 'self'; connect-src 'self' ws: wss:; object-src 'none'; \
+             frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+    );
+    response
 }
 
 async fn asset(
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Result<Response, StatusCode> {
     let (content_type, body): (&'static str, &'static [u8]) = match name.as_str() {
+        "admin.js" => ("application/javascript; charset=utf-8", ADMIN_JS.as_bytes()),
         "app.js" => ("application/javascript; charset=utf-8", APP_JS.as_bytes()),
         "app.css" => ("text/css; charset=utf-8", APP_CSS.as_bytes()),
         "aurora_core.wasm" => ("application/wasm", WEB_CORE_WASM),
@@ -333,7 +442,10 @@ async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, R
         .inner
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "relay lock poisoned").into_response())?;
-    let now = Instant::now();
+    Ok(Json(build_status(&state, &guard, Instant::now())))
+}
+
+fn build_status(state: &AppState, guard: &RelayState, now: Instant) -> StatusResponse {
     let hosts = guard
         .rooms
         .values()
@@ -371,7 +483,7 @@ async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, R
             rate_limited: 0,
         },
     };
-    Ok(Json(StatusResponse {
+    StatusResponse {
         service: "aurora-desk-relay",
         version: env!("CARGO_PKG_VERSION"),
         protocol: PROTOCOL_VERSION,
@@ -382,7 +494,244 @@ async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, R
         controllers,
         last_activity_secs,
         p2p,
-    }))
+    }
+}
+
+#[derive(Serialize)]
+struct AdminOverviewResponse {
+    status: StatusResponse,
+    sessions: Vec<AdminSessionInfo>,
+}
+
+#[derive(Serialize)]
+struct AdminSessionInfo {
+    session_code: String,
+    phase: &'static str,
+    can_control: bool,
+    created_secs_ago: u64,
+    idle_secs: u64,
+    host: Option<AdminPeerInfo>,
+    controller: Option<AdminPeerInfo>,
+}
+
+#[derive(Serialize)]
+struct AdminPeerInfo {
+    ip: String,
+    connected_secs: u64,
+}
+
+#[derive(Serialize)]
+struct AdminSessionResponse {
+    enabled: bool,
+    authenticated: bool,
+    username: Option<String>,
+    idle_timeout_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct AdminLoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct AdminLoginResponse {
+    authenticated: bool,
+    username: String,
+    idle_timeout_secs: u64,
+}
+
+async fn admin_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let enabled = state.admin.is_enabled();
+    let token = admin_cookie_token(&headers);
+    let authenticated = token
+        .as_deref()
+        .is_some_and(|token| state.admin.validate(token));
+    let cookie = if authenticated {
+        token
+            .as_deref()
+            .map(|token| admin_session_cookie(token, request_is_https(&headers, state.trust_proxy)))
+    } else if token.is_some() {
+        Some(clear_admin_session_cookie(request_is_https(
+            &headers,
+            state.trust_proxy,
+        )))
+    } else {
+        None
+    };
+    admin_json(
+        AdminSessionResponse {
+            enabled,
+            authenticated,
+            username: authenticated.then(|| state.admin.username().unwrap_or_default().to_string()),
+            idle_timeout_secs: admin::SESSION_IDLE.as_secs(),
+        },
+        cookie,
+    )
+}
+
+async fn admin_login(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<AdminLoginRequest>,
+) -> Response {
+    let peer_ip = resolve_client_ip(peer.ip(), &headers, state.trust_proxy);
+    if request.username.chars().count() > 64 || request.password.chars().count() > 128 {
+        return admin_error(StatusCode::UNAUTHORIZED, "用户名或密码错误");
+    }
+    match state
+        .admin
+        .login(&request.username, &request.password, peer_ip)
+    {
+        Ok(token) => {
+            info!(ip = %peer_ip, "administrator signed in");
+            let secure = request_is_https(&headers, state.trust_proxy);
+            admin_json(
+                AdminLoginResponse {
+                    authenticated: true,
+                    username: state.admin.username().unwrap_or_default().to_string(),
+                    idle_timeout_secs: admin::SESSION_IDLE.as_secs(),
+                },
+                Some(admin_session_cookie(&token, secure)),
+            )
+        }
+        Err(AdminLoginError::Disabled) => admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "管理员登录尚未配置，请设置 AURORA_ADMIN_PASSWORD",
+        ),
+        Err(AdminLoginError::RateLimited) => {
+            warn!(ip = %peer_ip, "administrator login rate limited");
+            admin_error(StatusCode::TOO_MANY_REQUESTS, "登录尝试过多，请稍后再试")
+        }
+        Err(AdminLoginError::InvalidCredentials) => {
+            warn!(ip = %peer_ip, "administrator login failed");
+            admin_error(StatusCode::UNAUTHORIZED, "用户名或密码错误")
+        }
+        Err(AdminLoginError::Unavailable) => {
+            admin_error(StatusCode::INTERNAL_SERVER_ERROR, "管理员登录暂不可用")
+        }
+    }
+}
+
+async fn admin_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = admin_cookie_token(&headers) {
+        state.admin.logout(&token);
+    }
+    admin_json(
+        serde_json::json!({ "ok": true }),
+        Some(clear_admin_session_cookie(request_is_https(
+            &headers,
+            state.trust_proxy,
+        ))),
+    )
+}
+
+async fn admin_overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(token) = admin_cookie_token(&headers) else {
+        return admin_error(StatusCode::UNAUTHORIZED, "请先登录管理员控制台");
+    };
+    if !state.admin.validate(&token) {
+        return admin_error(StatusCode::UNAUTHORIZED, "登录已过期，请重新登录");
+    }
+    let guard = match state.inner.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            return admin_error(StatusCode::INTERNAL_SERVER_ERROR, "relay lock poisoned");
+        }
+    };
+    let now = Instant::now();
+    let status = build_status(&state, &guard, now);
+    let mut rooms: Vec<_> = guard.rooms.iter().collect();
+    rooms.sort_by(|(_, left), (_, right)| right.created_at.cmp(&left.created_at));
+    let sessions = rooms
+        .into_iter()
+        .map(|(code, room)| AdminSessionInfo {
+            session_code: code.clone(),
+            phase: if room.controller.is_some() {
+                "connected"
+            } else {
+                "waiting"
+            },
+            can_control: room.host.is_some() && room.controller.is_none(),
+            created_secs_ago: now.saturating_duration_since(room.created_at).as_secs(),
+            idle_secs: now.saturating_duration_since(room.last_activity).as_secs(),
+            host: room.host.as_ref().map(|peer| AdminPeerInfo {
+                ip: peer.ip.to_string(),
+                connected_secs: now.saturating_duration_since(peer.connected_at).as_secs(),
+            }),
+            controller: room.controller.as_ref().map(|peer| AdminPeerInfo {
+                ip: peer.ip.to_string(),
+                connected_secs: now.saturating_duration_since(peer.connected_at).as_secs(),
+            }),
+        })
+        .collect();
+    drop(guard);
+    let secure = request_is_https(&headers, state.trust_proxy);
+    admin_json(
+        AdminOverviewResponse { status, sessions },
+        Some(admin_session_cookie(&token, secure)),
+    )
+}
+
+fn admin_json<T: Serialize>(value: T, cookie: Option<String>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, private"),
+    );
+    if let Some(cookie) = cookie {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            headers.insert(header::SET_COOKIE, value);
+        }
+    }
+    (headers, Json(value)).into_response()
+}
+
+fn admin_error(status: StatusCode, message: &'static str) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, private"),
+    );
+    (
+        status,
+        headers,
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
+}
+
+fn admin_cookie_token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::COOKIE)?.to_str().ok()?;
+    value.split(';').find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        (name.trim() == ADMIN_COOKIE_NAME).then(|| value.trim().to_string())
+    })
+}
+
+fn admin_session_cookie(token: &str, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "{ADMIN_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
+        admin::SESSION_IDLE.as_secs()
+    )
+}
+
+fn clear_admin_session_cookie(secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{ADMIN_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
+}
+
+fn request_is_https(headers: &HeaderMap, trust_proxy: bool) -> bool {
+    if !trust_proxy {
+        return false;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
 }
 
 #[derive(Serialize)]
@@ -437,10 +786,98 @@ async fn ws_handler(
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
+    if !websocket_origin_allowed(&headers, &state.allowed_origins) {
+        return (
+            StatusCode::FORBIDDEN,
+            "cross-origin WebSocket connections are not allowed",
+        )
+            .into_response();
+    }
     let peer_ip = resolve_client_ip(peer.ip(), &headers, state.trust_proxy);
     ws.max_message_size(MAX_WS_MESSAGE)
         .max_frame_size(MAX_WS_MESSAGE)
         .on_upgrade(move |socket| handle_socket(socket, state, peer_ip))
+}
+
+fn allowed_origins_from_env() -> Vec<String> {
+    std::env::var("AURORA_ALLOWED_ORIGINS")
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(|origin| origin.trim_end_matches('/').to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Native desktop clients do not send an `Origin` header. Browsers do, and a
+/// browser page served by another site must not be able to use a viewer's
+/// network to create or join relay rooms. Same-origin and explicitly
+/// configured cross-origin deployments remain supported.
+fn websocket_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return true;
+    };
+    let normalized_origin = origin.trim_end_matches('/');
+    if allowed_origins.iter().any(|allowed| {
+        allowed
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(normalized_origin)
+    }) {
+        return true;
+    }
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    origin_matches_host(normalized_origin, host)
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Ok(origin_uri) = origin.parse::<Uri>() else {
+        return false;
+    };
+    let (Some(scheme), Some(origin_host)) = (origin_uri.scheme_str(), origin_uri.host()) else {
+        return false;
+    };
+    let origin_port = origin_uri
+        .port_u16()
+        .or_else(|| default_port_for_scheme(scheme));
+    let Ok(authority) = host.parse::<Authority>() else {
+        return false;
+    };
+    let host_name = trim_host_brackets(authority.host());
+    if !host_name.eq_ignore_ascii_case(trim_host_brackets(origin_host)) {
+        return false;
+    }
+    let host_port = authority
+        .port_u16()
+        .or_else(|| default_port_for_scheme(scheme));
+    host_port == origin_port
+}
+
+fn trim_host_brackets(host: &str) -> &str {
+    host.trim_matches(['[', ']'])
+}
+
+fn default_port_for_scheme(scheme: &str) -> Option<u16> {
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") {
+        Some(443)
+    } else if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") {
+        Some(80)
+    } else {
+        None
+    }
 }
 
 /// Behind a trusted reverse proxy, the socket peer is the proxy itself.
@@ -487,16 +924,43 @@ fn env_flag(name: &str) -> bool {
     )
 }
 
+fn load_admin_auth() -> anyhow::Result<AdminAuth> {
+    let username = std::env::var("AURORA_ADMIN_USERNAME").unwrap_or_else(|_| "admin".into());
+    let username_len = username.chars().count();
+    if !(1..=64).contains(&username_len) {
+        anyhow::bail!("AURORA_ADMIN_USERNAME must contain between 1 and 64 characters");
+    }
+    match std::env::var("AURORA_ADMIN_PASSWORD") {
+        Ok(password) => {
+            let password_len = password.chars().count();
+            if !(12..=128).contains(&password_len) {
+                anyhow::bail!("AURORA_ADMIN_PASSWORD must contain between 12 and 128 characters");
+            }
+            Ok(AdminAuth::enabled(username, password))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(AdminAuth::disabled()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("AURORA_ADMIN_PASSWORD must be valid Unicode")
+        }
+    }
+}
+
 async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: IpAddr) {
     let (mut sender, mut receiver) = socket.split();
-    let (tx, rx) = mpsc::channel::<RelayServerMessage>(OUTBOUND_QUEUE);
+    let (tx, rx) = mpsc::channel::<PeerOutbound>(OUTBOUND_QUEUE);
     let writer = tokio::spawn(async move {
         let mut rx = rx;
         while let Some(message) = rx.recv().await {
-            let Ok(text) = serde_json::to_string(&message) else {
-                continue;
+            let sent = match message {
+                PeerOutbound::Json(message) => {
+                    let Ok(text) = serde_json::to_string(&message) else {
+                        continue;
+                    };
+                    sender.send(Message::text(text)).await
+                }
+                PeerOutbound::Payload(data) => sender.send(Message::Binary(data)).await,
             };
-            if sender.send(Message::text(text)).await.is_err() {
+            if sent.is_err() {
                 break;
             }
         }
@@ -507,9 +971,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: IpAddr) {
         Err(reason) => {
             debug!(reason, "closing relay client before create/join");
             let _ = tx
-                .send(RelayServerMessage::Error {
+                .send(PeerOutbound::Json(RelayServerMessage::Error {
                     error: RelayError::Protocol(reason),
-                })
+                }))
                 .await;
             drop(tx);
             let _ = writer.await;
@@ -524,7 +988,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: IpAddr) {
                     code: code.clone(),
                     expires_in_secs: ROOM_LIFETIME_SECS,
                 };
-                if tx.send(created).await.is_err() {
+                if tx.send(PeerOutbound::Json(created)).await.is_err() {
                     leave_room(&state, &code, Role::Host, peer.id);
                     drop(tx);
                     let _ = writer.await;
@@ -533,7 +997,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: IpAddr) {
                 (code, peer, Role::Host)
             }
             Err(error) => {
-                let _ = tx.send(RelayServerMessage::Error { error }).await;
+                let _ = tx
+                    .send(PeerOutbound::Json(RelayServerMessage::Error { error }))
+                    .await;
                 drop(tx);
                 let _ = writer.await;
                 return;
@@ -542,7 +1008,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: IpAddr) {
         RelayClientMessage::Join { code } => match join_room(&state, &code, &tx, peer_ip) {
             Ok((code, peer)) => {
                 let joined = RelayServerMessage::Joined { code: code.clone() };
-                if tx.send(joined).await.is_err() {
+                if tx.send(PeerOutbound::Json(joined)).await.is_err() {
                     leave_room(&state, &code, Role::Controller, peer.id);
                     drop(tx);
                     let _ = writer.await;
@@ -551,7 +1017,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: IpAddr) {
                 (code, peer, Role::Controller)
             }
             Err(error) => {
-                let _ = tx.send(RelayServerMessage::Error { error }).await;
+                let _ = tx
+                    .send(PeerOutbound::Json(RelayServerMessage::Error { error }))
+                    .await;
                 drop(tx);
                 let _ = writer.await;
                 return;
@@ -559,9 +1027,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: IpAddr) {
         },
         _ => {
             let _ = tx
-                .send(RelayServerMessage::Error {
+                .send(PeerOutbound::Json(RelayServerMessage::Error {
                     error: RelayError::Protocol("first message must be create or join".into()),
-                })
+                }))
                 .await;
             drop(tx);
             let _ = writer.await;
@@ -604,7 +1072,7 @@ impl Role {
 fn create_room(
     state: &AppState,
     code: &str,
-    tx: &mpsc::Sender<RelayServerMessage>,
+    tx: &mpsc::Sender<PeerOutbound>,
     peer_ip: IpAddr,
 ) -> Result<(String, PeerHandle), RelayError> {
     let mut guard = state.inner.lock().map_err(|_| RelayError::Conflict)?;
@@ -628,6 +1096,8 @@ fn create_room(
     let peer = PeerHandle {
         id: guard.next_peer,
         tx: tx.clone(),
+        ip: peer_ip,
+        connected_at: now,
     };
     guard.next_peer = guard.next_peer.wrapping_add(1);
     guard.rooms.insert(
@@ -650,7 +1120,7 @@ fn create_room(
 fn join_room(
     state: &AppState,
     code: &str,
-    tx: &mpsc::Sender<RelayServerMessage>,
+    tx: &mpsc::Sender<PeerOutbound>,
     peer_ip: IpAddr,
 ) -> Result<(String, PeerHandle), RelayError> {
     let mut guard = state.inner.lock().map_err(|_| RelayError::Conflict)?;
@@ -680,6 +1150,8 @@ fn join_room(
     let peer = PeerHandle {
         id: next_peer,
         tx: tx.clone(),
+        ip: peer_ip,
+        connected_at: Instant::now(),
     };
     guard.next_peer = next_peer.wrapping_add(1);
     if let Some(room) = guard.rooms.get_mut(&code) {
@@ -696,50 +1168,75 @@ async fn run_peer(
     code: &str,
     peer_id: u64,
     role: Role,
-    tx: &mpsc::Sender<RelayServerMessage>,
+    tx: &mpsc::Sender<PeerOutbound>,
     receiver: &mut futures_util::stream::SplitStream<WebSocket>,
 ) -> anyhow::Result<()> {
     let mut limiter = RateLimiter::new(RATE_BYTE_BURST, RATE_BYTES_PER_SECOND);
     loop {
-        let message = match next_json(receiver, Duration::from_secs(120)).await {
+        let message = match next_peer_message(receiver, Duration::from_secs(120)).await {
             Ok(message) => message,
             Err(_) => return Ok(()),
         };
-        let cost = match &message {
-            RelayClientMessage::Payload { data } => data.len().max(1) as f64,
-            _ => 64.0,
-        };
-        if !limiter.allow(cost) {
-            let _ = tx
-                .send(RelayServerMessage::Error {
-                    error: RelayError::RateLimited,
-                })
-                .await;
-            return Ok(());
-        }
         match message {
-            RelayClientMessage::Payload { data } => {
-                if data.len() > MAX_PAYLOAD_BYTES {
+            PeerInput::Payload(data) => {
+                let cost = data.len().max(1) as f64;
+                if !limiter.allow(cost) {
                     let _ = tx
-                        .send(RelayServerMessage::Error {
-                            error: RelayError::Protocol("payload too large".into()),
-                        })
+                        .send(PeerOutbound::Json(RelayServerMessage::Error {
+                            error: RelayError::RateLimited,
+                        }))
                         .await;
                     return Ok(());
                 }
-                forward_payload(state, code, role, data).await?;
+                if data.len() > MAX_PAYLOAD_BYTES {
+                    let _ = tx
+                        .send(PeerOutbound::Json(RelayServerMessage::Error {
+                            error: RelayError::Protocol("payload too large".into()),
+                        }))
+                        .await;
+                    return Ok(());
+                }
+                forward_payload_bytes(state, code, role, data).await?;
                 touch_room(state, code);
             }
-            RelayClientMessage::Ping => {
-                let _ = tx.send(RelayServerMessage::Pong).await;
-            }
-            RelayClientMessage::Leave => return Ok(()),
-            RelayClientMessage::Create { .. } | RelayClientMessage::Join { .. } => {
-                let _ = tx
-                    .send(RelayServerMessage::Error {
-                        error: RelayError::Protocol("already in a room".into()),
-                    })
-                    .await;
+            PeerInput::Json(message) => {
+                let cost = match &message {
+                    RelayClientMessage::Payload { data } => data.len().max(1) as f64,
+                    _ => 64.0,
+                };
+                if !limiter.allow(cost) {
+                    let _ = tx
+                        .send(PeerOutbound::Json(RelayServerMessage::Error {
+                            error: RelayError::RateLimited,
+                        }))
+                        .await;
+                    return Ok(());
+                }
+                match message {
+                    RelayClientMessage::Payload { data } => {
+                        if data.len() > MAX_PAYLOAD_BYTES {
+                            let _ = tx
+                                .send(PeerOutbound::Json(RelayServerMessage::Error {
+                                    error: RelayError::Protocol("payload too large".into()),
+                                }))
+                                .await;
+                            return Ok(());
+                        }
+                        forward_payload(state, code, role, data).await?;
+                        touch_room(state, code);
+                    }
+                    RelayClientMessage::Ping => {
+                        let _ = tx.send(PeerOutbound::Json(RelayServerMessage::Pong)).await;
+                    }
+                    RelayClientMessage::Leave => return Ok(()),
+                    RelayClientMessage::Create { .. } | RelayClientMessage::Join { .. } => {
+                        let _ = tx
+                            .send(PeerOutbound::Json(RelayServerMessage::Error {
+                                error: RelayError::Protocol("already in a room".into()),
+                            }))
+                            .await;
+                    }
+                }
             }
         }
         if !peer_is_present(state, code, role, peer_id) {
@@ -748,26 +1245,29 @@ async fn run_peer(
     }
 }
 
+async fn forward_payload_bytes(
+    state: &AppState,
+    code: &str,
+    role: Role,
+    data: Bytes,
+) -> anyhow::Result<()> {
+    let target = target_peer(state, code, role)?;
+    if let Some(target) = target {
+        target
+            .send_payload(data)
+            .await
+            .map_err(|_| anyhow::anyhow!("peer write queue closed"))?;
+    }
+    Ok(())
+}
+
 async fn forward_payload(
     state: &AppState,
     code: &str,
     role: Role,
     data: Vec<u8>,
 ) -> anyhow::Result<()> {
-    let target = {
-        let guard = state
-            .inner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("lock poisoned"))?;
-        let room = guard
-            .rooms
-            .get(code)
-            .ok_or_else(|| anyhow::anyhow!("room disappeared"))?;
-        match role {
-            Role::Host => room.controller.clone(),
-            Role::Controller => room.host.clone(),
-        }
-    };
+    let target = target_peer(state, code, role)?;
     if let Some(target) = target {
         target
             .send(RelayServerMessage::Payload { data })
@@ -775,6 +1275,21 @@ async fn forward_payload(
             .map_err(|_| anyhow::anyhow!("peer write queue closed"))?;
     }
     Ok(())
+}
+
+fn target_peer(state: &AppState, code: &str, role: Role) -> anyhow::Result<Option<PeerHandle>> {
+    let guard = state
+        .inner
+        .lock()
+        .map_err(|_| anyhow::anyhow!("lock poisoned"))?;
+    let room = guard
+        .rooms
+        .get(code)
+        .ok_or_else(|| anyhow::anyhow!("room disappeared"))?;
+    Ok(match role {
+        Role::Host => room.controller.clone(),
+        Role::Controller => room.host.clone(),
+    })
 }
 
 fn peer_is_present(state: &AppState, code: &str, role: Role, peer_id: u64) -> bool {
@@ -836,13 +1351,17 @@ fn leave_room(state: &AppState, code: &str, role: Role, peer_id: u64) {
         Role::Host => {
             // Without a host the room cannot serve anyone; both sides will reconnect.
             if let Some(controller) = room.controller.as_ref() {
-                let _ = controller.tx.try_send(RelayServerMessage::PeerLeft);
+                let _ = controller
+                    .tx
+                    .try_send(PeerOutbound::Json(RelayServerMessage::PeerLeft));
             }
         }
         Role::Controller => {
             room.controller = None;
             if let Some(host) = room.host.as_ref() {
-                let _ = host.tx.try_send(RelayServerMessage::PeerLeft);
+                let _ = host
+                    .tx
+                    .try_send(PeerOutbound::Json(RelayServerMessage::PeerLeft));
             }
             return;
         }
@@ -882,6 +1401,43 @@ async fn next_json(
                     return Err("message too large".into());
                 }
                 return serde_json::from_slice(&data).map_err(|_| "invalid relay message".into());
+            }
+            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Close(_) => return Err("closed".into()),
+        }
+    }
+}
+
+enum PeerInput {
+    Json(RelayClientMessage),
+    Payload(Bytes),
+}
+
+async fn next_peer_message(
+    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
+    timeout: Duration,
+) -> Result<PeerInput, String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let message = tokio::time::timeout_at(deadline, receiver.next())
+            .await
+            .map_err(|_| "idle timeout".to_string())?
+            .ok_or_else(|| "socket closed".to_string())?
+            .map_err(|_| "websocket error".to_string())?;
+        match message {
+            Message::Text(text) => {
+                if text.len() > MAX_WS_MESSAGE {
+                    return Err("message too large".into());
+                }
+                return serde_json::from_str(text.as_str())
+                    .map(PeerInput::Json)
+                    .map_err(|_| "invalid relay message".into());
+            }
+            Message::Binary(data) => {
+                if data.len() > MAX_PAYLOAD_BYTES {
+                    return Err("payload too large".into());
+                }
+                return Ok(PeerInput::Payload(data));
             }
             Message::Ping(_) | Message::Pong(_) => continue,
             Message::Close(_) => return Err("closed".into()),
@@ -991,10 +1547,10 @@ mod tests {
         assert_eq!(code, "ABC-DEF-GHJ");
         assert_eq!(peer.id, 2);
         notify_peer(&state, &code, Role::Host, RelayServerMessage::PeerJoined).await;
-        assert_eq!(
+        assert!(matches!(
             host_rx.recv().await.unwrap(),
-            RelayServerMessage::PeerJoined
-        );
+            PeerOutbound::Json(RelayServerMessage::PeerJoined)
+        ));
         assert!(matches!(
             join_room(&state, "ABC-DEF-GHJ", &ctrl_tx, ip),
             Err(RelayError::RoomFull)
@@ -1383,6 +1939,15 @@ mod tests {
         assert_eq!(recv_client(&mut host).await, RelayServerMessage::PeerJoined);
 
         let chunk = vec![7_u8; 50 * 1024];
+        let chunk_len = chunk.len();
+        let observer = tokio::spawn(async move {
+            for _ in 0..120 {
+                assert!(matches!(
+                    recv_client(&mut host).await,
+                    RelayServerMessage::Payload { data } if data.len() == chunk_len
+                ));
+            }
+        });
         for _ in 0..120 {
             send_client(
                 &mut controller,
@@ -1392,12 +1957,7 @@ mod tests {
             )
             .await;
         }
-        for _ in 0..120 {
-            assert!(matches!(
-                recv_client(&mut host).await,
-                RelayServerMessage::Payload { data } if data.len() == chunk.len()
-            ));
-        }
+        observer.await.unwrap();
 
         server.abort();
     }
@@ -1424,6 +1984,30 @@ mod tests {
         for path in ["/", "/admin", "/app"] {
             let response = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
+            let headers = response.headers();
+            assert_eq!(
+                headers
+                    .get("x-frame-options")
+                    .and_then(|value| value.to_str().ok()),
+                Some("DENY")
+            );
+            assert_eq!(
+                headers
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff")
+            );
+            assert!(headers
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .contains("frame-ancestors 'none'"));
+            assert_eq!(
+                headers
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store")
+            );
             assert!(response
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -1468,6 +2052,21 @@ mod tests {
         assert!(js.contains("expectedCode"));
         assert!(js.contains("session_code"));
 
+        let admin_js = reqwest::get(format!("http://{addr}/assets/admin.js"))
+            .await
+            .unwrap();
+        assert!(admin_js
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("application/javascript"));
+        let admin_js = admin_js.text().await.unwrap();
+        assert!(admin_js.contains("/api/admin/session"));
+        assert!(admin_js.contains("/api/admin/overview"));
+        assert!(admin_js.contains("aurora.admin.handoff"));
+        assert!(!admin_js.contains("innerHTML"));
+
         let wasm = reqwest::get(format!("http://{addr}/assets/aurora_core.wasm"))
             .await
             .unwrap();
@@ -1487,6 +2086,49 @@ mod tests {
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
         server.abort();
+    }
+
+    #[test]
+    fn browser_websocket_origins_are_same_origin_unless_allowlisted() {
+        let mut headers = HeaderMap::new();
+        assert!(websocket_origin_allowed(&headers, &[]));
+
+        headers.insert(header::HOST, HeaderValue::from_static("desk.example.com"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://desk.example.com"),
+        );
+        assert!(websocket_origin_allowed(&headers, &[]));
+
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert!(!websocket_origin_allowed(&headers, &[]));
+        assert!(websocket_origin_allowed(
+            &headers,
+            &["https://evil.example".to_string()]
+        ));
+
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:17965"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:17965"),
+        );
+        assert!(websocket_origin_allowed(&headers, &[]));
+
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:18000"),
+        );
+        assert!(!websocket_origin_allowed(&headers, &[]));
+
+        headers.insert(header::HOST, HeaderValue::from_static("desk.example.com"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://desk.example.com:443"),
+        );
+        assert!(websocket_origin_allowed(&headers, &[]));
     }
 
     #[tokio::test]
@@ -1527,6 +2169,204 @@ mod tests {
         assert_eq!(info["service"], "aurora-desk-relay");
         assert_eq!(info["protocol"], PROTOCOL_VERSION);
 
+        server.abort();
+    }
+
+    fn admin_state(max_rooms: usize) -> AppState {
+        AppState::with_admin(
+            max_rooms,
+            AdminAuth::enabled("operator".into(), "correct horse battery staple".into()),
+        )
+    }
+
+    async fn login_admin(
+        client: &reqwest::Client,
+        addr: SocketAddr,
+        username: &str,
+        password: &str,
+    ) -> (StatusCode, Option<String>) {
+        let response = client
+            .post(format!("http://{addr}/api/admin/login"))
+            .json(&serde_json::json!({
+                "username": username,
+                "password": password,
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::to_string);
+        (status, cookie)
+    }
+
+    #[tokio::test]
+    async fn admin_login_protects_live_client_inventory_and_remote_handoff() {
+        let state = admin_state(4);
+        let (host_tx, _host_rx) = mpsc::channel(8);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(8);
+        create_room(
+            &state,
+            "ABC-DEF-GHJ",
+            &host_tx,
+            "203.0.113.20".parse().unwrap(),
+        )
+        .unwrap();
+        join_room(
+            &state,
+            "ABC-DEF-GHJ",
+            &ctrl_tx,
+            "203.0.113.21".parse().unwrap(),
+        )
+        .unwrap();
+        let (waiting_tx, _waiting_rx) = mpsc::channel(8);
+        create_room(
+            &state,
+            "JKL-MNP-QRS",
+            &waiting_tx,
+            "203.0.113.22".parse().unwrap(),
+        )
+        .unwrap();
+        let (addr, server) = spawn_http_server(state).await;
+        let client = reqwest::Client::new();
+
+        let unauthorized = client
+            .get(format!("http://{addr}/api/admin/overview"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let (status, _) = login_admin(&client, addr, "operator", "wrong password value").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, cookie) =
+            login_admin(&client, addr, "operator", "correct horse battery staple").await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = cookie.expect("admin session cookie");
+        assert!(cookie.starts_with("aurora_admin_session="));
+        assert!(!cookie.to_lowercase().contains("password"));
+
+        let overview = client
+            .get(format!("http://{addr}/api/admin/overview"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(overview.status(), StatusCode::OK);
+        assert_eq!(
+            overview
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store, private")
+        );
+        let set_cookie = overview
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let body = overview.text().await.unwrap();
+        assert!(body.contains("ABC-DEF-GHJ"));
+        assert!(!body.to_lowercase().contains("password"));
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["status"]["hosts"], 2);
+        assert_eq!(value["status"]["controllers"], 1);
+        let sessions = value["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let connected = sessions
+            .iter()
+            .find(|session| session["session_code"] == "ABC-DEF-GHJ")
+            .unwrap();
+        assert_eq!(connected["can_control"], false);
+        assert_eq!(connected["host"]["ip"], "203.0.113.20");
+        assert_eq!(connected["controller"]["ip"], "203.0.113.21");
+        let waiting = sessions
+            .iter()
+            .find(|session| session["session_code"] == "JKL-MNP-QRS")
+            .unwrap();
+        assert_eq!(waiting["can_control"], true);
+        assert_eq!(waiting["host"]["ip"], "203.0.113.22");
+        assert!(waiting["controller"].is_null());
+
+        let logout = client
+            .post(format!("http://{addr}/api/admin/logout"))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), StatusCode::OK);
+        assert!(logout
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .contains("Max-Age=0"));
+        let after_logout = client
+            .get(format!("http://{addr}/api/admin/overview"))
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_session_reports_disabled_when_password_is_not_configured() {
+        let (addr, server) = spawn_http_server(AppState::new(4)).await;
+        let session: serde_json::Value = reqwest::get(format!("http://{addr}/api/admin/session"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(session["enabled"], false);
+        assert_eq!(session["authenticated"], false);
+
+        let login = reqwest::Client::new()
+            .post(format!("http://{addr}/api/admin/login"))
+            .json(&serde_json::json!({
+                "username": "admin",
+                "password": "correct horse battery staple",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::SERVICE_UNAVAILABLE);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_cookie_is_marked_secure_only_for_trusted_https_proxy() {
+        let admin = AdminAuth::enabled("operator".into(), "correct horse battery staple".into());
+        let state = AppState::build(4, true, None, admin, Vec::new());
+        let (addr, server) = spawn_http_server(state).await;
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("http://{addr}/api/admin/login"))
+            .header("x-forwarded-proto", "https")
+            .json(&serde_json::json!({
+                "username": "operator",
+                "password": "correct horse battery staple",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .contains("Secure"));
         server.abort();
     }
 

@@ -2,6 +2,62 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMaterial {
+    #[default]
+    StarMist,
+    Mica,
+    Solid,
+}
+
+impl UiMaterial {
+    pub const ALL: [Self; 3] = [Self::StarMist, Self::Mica, Self::Solid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StarMist => "星雾",
+            Self::Mica => "云母",
+            Self::Solid => "纯色",
+        }
+    }
+}
+
+/// Visual language of the client chrome. This is independent from the
+/// window-level material so every skin can be combined with Mica or Solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiSkin {
+    #[default]
+    StarMist,
+    FrostGlass,
+}
+
+impl UiSkin {
+    pub const ALL: [Self; 2] = [Self::StarMist, Self::FrostGlass];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StarMist => "星雾玻璃",
+            Self::FrostGlass => "霜镜科技",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::StarMist => "星雾",
+            Self::FrostGlass => "霜镜",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::StarMist => "深空星雾 · 极光柔光 · 圆润玻璃",
+            Self::FrostGlass => "透明磨砂 · 精密网格 · 冷冽科技",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -21,6 +77,12 @@ pub struct Settings {
     pub file_receive_quota_gb: u32,
     pub start_host_on_launch: bool,
     pub dark_theme: bool,
+    pub run_in_background: bool,
+    pub web_ui_enabled: bool,
+    pub web_ui_port: u16,
+    pub global_hotkey: String,
+    pub ui_material: UiMaterial,
+    pub ui_skin: UiSkin,
 }
 
 impl Default for Settings {
@@ -41,6 +103,12 @@ impl Default for Settings {
             file_receive_quota_gb: 16,
             start_host_on_launch: false,
             dark_theme: true,
+            run_in_background: true,
+            web_ui_enabled: true,
+            web_ui_port: crate::background::DEFAULT_WEB_UI_PORT,
+            global_hotkey: crate::background::DEFAULT_GLOBAL_HOTKEY.into(),
+            ui_material: UiMaterial::StarMist,
+            ui_skin: UiSkin::StarMist,
         }
     }
 }
@@ -95,6 +163,13 @@ impl Settings {
         }
         self.file_share_dir = self.file_share_dir.trim().to_string();
         self.file_receive_quota_gb = self.file_receive_quota_gb.clamp(1, 1024);
+        if self.web_ui_port != 0 {
+            self.web_ui_port = self.web_ui_port.clamp(1024, 65535);
+        }
+        self.global_hotkey = self.global_hotkey.trim().to_string();
+        if self.global_hotkey.is_empty() {
+            self.global_hotkey = crate::background::DEFAULT_GLOBAL_HOTKEY.into();
+        }
     }
 }
 
@@ -145,6 +220,12 @@ mod tests {
         assert!(!settings.display_name.trim().is_empty());
         assert!(!settings.allow_clipboard_text);
         assert_eq!(settings.file_receive_quota_gb, 16);
+        assert!(settings.run_in_background);
+        assert!(settings.web_ui_enabled);
+        assert_eq!(settings.web_ui_port, crate::background::DEFAULT_WEB_UI_PORT);
+        assert!(!settings.global_hotkey.trim().is_empty());
+        assert_eq!(settings.ui_material, UiMaterial::StarMist);
+        assert_eq!(settings.ui_skin, UiSkin::StarMist);
     }
 
     #[test]
@@ -156,6 +237,8 @@ mod tests {
             file_receive_quota_gb: 5000,
             relay_url: " ".into(),
             display_name: " ".into(),
+            web_ui_port: 80,
+            global_hotkey: " ".into(),
             ..Settings::default()
         };
         settings.clamp();
@@ -163,13 +246,55 @@ mod tests {
         assert_eq!(settings.max_width, 480);
         assert_eq!(settings.target_fps, 1);
         assert_eq!(settings.file_receive_quota_gb, 1024);
+        assert_eq!(settings.web_ui_port, 1024);
         assert!(!settings.relay_url.trim().is_empty());
         assert!(!settings.display_name.trim().is_empty());
+        assert_eq!(
+            settings.global_hotkey,
+            crate::background::DEFAULT_GLOBAL_HOTKEY
+        );
     }
 
     #[test]
     fn legacy_clipboard_flag_does_not_enable_text_sync() {
         let settings: Settings = serde_json::from_str(r#"{"allow_clipboard":true}"#).unwrap();
         assert!(!settings.allow_clipboard_text);
+    }
+
+    #[test]
+    fn legacy_settings_default_to_star_mist() {
+        let settings: Settings = serde_json::from_str(r#"{"quality":72}"#).unwrap();
+        assert_eq!(settings.ui_material, UiMaterial::StarMist);
+        assert_eq!(settings.ui_skin, UiSkin::StarMist);
+    }
+
+    #[test]
+    fn material_serialization_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&UiMaterial::StarMist).unwrap(),
+            r#""star_mist""#
+        );
+        assert_eq!(
+            serde_json::to_string(&UiMaterial::Mica).unwrap(),
+            r#""mica""#
+        );
+        assert_eq!(
+            serde_json::to_string(&UiMaterial::Solid).unwrap(),
+            r#""solid""#
+        );
+    }
+
+    #[test]
+    fn skin_serialization_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&UiSkin::StarMist).unwrap(),
+            r#""star_mist""#
+        );
+        assert_eq!(
+            serde_json::to_string(&UiSkin::FrostGlass).unwrap(),
+            r#""frost_glass""#
+        );
+        let settings: Settings = serde_json::from_str(r#"{"ui_skin":"frost_glass"}"#).unwrap();
+        assert_eq!(settings.ui_skin, UiSkin::FrostGlass);
     }
 }

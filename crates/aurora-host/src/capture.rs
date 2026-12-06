@@ -68,6 +68,71 @@ pub fn capture_jpeg(
     encode_jpeg(&rgba, width, height, max_width, quality)
 }
 
+/// Caches platform monitor handles for the lifetime of the capture worker.
+///
+/// `Monitor::all()` is relatively expensive and was previously called for
+/// every frame. Keeping the handles avoids that repeated enumeration; the
+/// cache refreshes only when a display disappears or a requested id is not
+/// present.
+pub struct CaptureCache {
+    monitors: Vec<Monitor>,
+}
+
+impl CaptureCache {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            monitors: Monitor::all().context("无法枚举显示器")?,
+        })
+    }
+
+    pub fn capture_jpeg(
+        &mut self,
+        monitor_id: u32,
+        max_width: u32,
+        quality: u8,
+    ) -> Result<(Vec<u8>, u32, u32)> {
+        let monitor = match self.find(monitor_id) {
+            Some(monitor) => monitor,
+            None => {
+                self.refresh()?;
+                self.find(monitor_id)
+                    .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?
+            }
+        };
+        let rgba = match monitor.capture_image() {
+            Ok(image) => image,
+            Err(first_error) => {
+                // A monitor can be re-plugged while sharing. Refresh once and
+                // retry with the new platform handle before failing the frame.
+                self.refresh()?;
+                let monitor = self
+                    .find(monitor_id)
+                    .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
+                monitor
+                    .capture_image()
+                    .with_context(|| format!("屏幕采集失败: {first_error}"))?
+            }
+        };
+        let (width, height) = (rgba.width(), rgba.height());
+        if width == 0 || height == 0 {
+            return Err(anyhow!("采集到空画面"));
+        }
+        encode_jpeg_owned(rgba, width, height, max_width, quality)
+    }
+
+    fn find(&self, monitor_id: u32) -> Option<Monitor> {
+        self.monitors
+            .iter()
+            .find(|monitor| monitor.id().ok() == Some(monitor_id))
+            .cloned()
+    }
+
+    fn refresh(&mut self) -> Result<()> {
+        self.monitors = Monitor::all().context("无法重新枚举显示器")?;
+        Ok(())
+    }
+}
+
 pub fn capture_rgba(target: &CaptureTarget) -> Result<(RgbaImage, u32, u32)> {
     let monitors = Monitor::all().context("无法重新枚举显示器")?;
     let monitor = monitors
@@ -90,6 +155,16 @@ pub fn encode_jpeg(
     max_width: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, u32, u32)> {
+    encode_jpeg_owned(rgba.clone(), width, height, max_width, quality)
+}
+
+fn encode_jpeg_owned(
+    rgba: RgbaImage,
+    width: u32,
+    height: u32,
+    max_width: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32)> {
     let max_width = max_width.max(320);
     let (target_width, target_height) = if width > max_width {
         let ratio = max_width as f32 / width as f32;
@@ -97,12 +172,14 @@ pub fn encode_jpeg(
     } else {
         (width, height)
     };
-    let rgb = if target_width != width || target_height != height {
-        image::imageops::resize(rgba, target_width, target_height, FilterType::Triangle).into()
+    let resized = if target_width != width || target_height != height {
+        image::imageops::resize(&rgba, target_width, target_height, FilterType::Triangle)
     } else {
-        image::DynamicImage::ImageRgba8(rgba.clone())
+        rgba
     };
-    let rgb = rgb.to_rgb8();
+    // `into_rgb8` consumes the RGBA buffer, avoiding the extra full-frame
+    // clone that `to_rgb8` would otherwise make on every captured frame.
+    let rgb = image::DynamicImage::ImageRgba8(resized).into_rgb8();
     let mut data = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut data, quality.clamp(1, 95));
     encoder

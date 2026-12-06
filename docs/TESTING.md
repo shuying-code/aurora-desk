@@ -9,7 +9,7 @@
 | 检查 | 结果 |
 | --- | --- |
 | `cargo check --workspace --offline` | 通过；0 个项目代码警告，仅本机 LNK4044 链接器选项警告 |
-| `cargo test --workspace --offline` | 通过：proto 22、file 11、relay 16、p2p 19、clipboard 1、host 15、client 15、web-core 3（102/102） |
+| `cargo test -p aurora-relay --offline` | 通过：23/23；新增管理员登录、限流、Cookie、在线成员与 Secure Cookie 测试 |
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo build --workspace --release --offline` | 通过 |
 | 真实 relay + host + controller 回环 | 通过（Windows 本机） |
@@ -21,6 +21,7 @@
 | 错误密码真实握手拒绝 | 通过 |
 | relay 重启后自动重连 | 通过（Windows 本机，第二会话收到新帧） |
 | 服务端 Web 控制台 | 通过（Chromium/Edge + Firefox 161.0.1 真实浏览器，3 秒自动刷新） |
+| 管理员登录 + 在线客户端 + 浏览器接管 | 通过（`2026-12-06`：登录后看到 `K7P-9RX-M4N`，进入 `/app` 收到 `1600×900` 真实帧，随后列表显示 1 host + 1 controller） |
 | 浏览器客户端 `/app` | 通过（Edge + Firefox 161.0.1 均收到真实 JPEG 帧；Edge 验证键鼠真实注入与 35 秒静置） |
 | 多客户端并行 | 通过（两个 host + 桌面/浏览器两个 controller，`rooms=2 hosts=2 controllers=2`） |
 | macOS/Linux 实机测试 | 未执行 |
@@ -52,7 +53,7 @@ cargo build --workspace --release --offline
 ```text
 aurora-proto      21 passed
 aurora-file        8 passed
-aurora-relay      16 passed
+aurora-relay      22 passed
 aurora-p2p        19 passed
 aurora-clipboard   1 passed
 aurora-host       15 passed
@@ -84,6 +85,7 @@ cargo test -p aurora-web-core --offline
 - 控制消息 bincode 往返与 62 KiB 上限；60 KiB 文件分片同时满足控制消息与 Noise 单包上限。
 - relay JSON base64、错误 JSON 无重复 `type` 键。
 - relay 创建/加入房间、重复创建、满房、无效码、按字节限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、可信代理头，以及真实 WebSocket 生命周期与 payload 转发。
+- 管理员登录/登出、错误口令、按 IP 登录限流、30 分钟滑动 Cookie、`HttpOnly + SameSite=Strict`、可信 HTTPS 代理下的 `Secure`、未登录 401、受保护在线成员快照与完整会话码。
 - P2P 探测帧编解码、host/controller 配对、nonce 换代清理旧 peer、房间过期、房间上限、按 IP 限流、畸形 UDP 包拒绝、基础 STUN Binding/XOR-MAPPED-ADDRESS、双 socket 打洞、等待期间缓存打洞包与大 JSON 回复不触发 Windows `WSAEMSGSIZE`。
 - P2P 数据面：打洞后 QUIC + Noise 双向消息往返、错误 `session_id` 无法完成握手、60 KiB `FrameChunk` 跨多个 UDP datagram 传输、QUIC keep-alive/idle timeout、传输统计中的 UDP datagram/字节计数。
 - P2P 回退与去重：`ClientP2p::deactivate` 后 generation 递增且继续接受 relay 帧、5 秒 P2P 数据超时判定、host 4 秒 ACK 超时判定、`FrameGate` 丢弃重复/旧 generation/乱序分片。
@@ -92,7 +94,7 @@ cargo test -p aurora-web-core --offline
 - host 负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、同一帧所有分片共用时间戳。
 - client 设置钳制、relay URL、按键映射、修饰键事件、状态判定、心跳超时判定。
 - clipboard 文本为空/超限拒绝与 12 KiB 边界。
-- relay Web 资源：`/`、`/admin`、`/app`、`/assets/app.css`、`/assets/app.js`、`/assets/aurora_core.wasm` 同源返回；`/api/status` 不含房间码/密码/PSK 字段；12 个并发状态请求互不影响。
+- relay Web 资源：`/`、`/admin`、`/app`、`/assets/app.css`、`/assets/admin.js`、`/assets/app.js`、`/assets/aurora_core.wasm` 同源返回；`/api/status` 不含房间码/密码/PSK 字段；`/api/admin/overview` 未登录返回 401；12 个并发状态请求互不影响。
 - `aurora-web-core`：原生 Noise 握手、Hello/Welcome、多分片 JPEG、重复分片丢弃、鼠标控制互通；固定向量哈希与 WASM 一致；原生 RNG 桥接。
 
 仍未自动覆盖（需要手动真实回环）：
@@ -609,7 +611,7 @@ AURORA_MASK_SECRETS=1
 - [x] relay 与 P2P 双路径按 `(generation, seq, offset)` 去重；旧 generation、重复和乱序分片被丢弃。
 - [x] P2P 失败/超时自动回退 relay；回退后 generation 递增，控制面仍走 relay Noise。
 - [x] 剪贴板文本空值与超过 12 KiB 的值不会同步。
-- [x] relay 有连接级令牌桶、2 MiB WebSocket 上限、768 KiB payload 上限、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、1 host + 1 controller 和房间清理。
+- [x] relay 有连接级令牌桶、256 KiB WebSocket JSON 消息上限、65,535 字节二进制 payload 密文上限、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、1 host + 1 controller 和房间清理。
 - [x] `AURORA_TRUST_PROXY` 默认关闭；仅可信代理后启用，并使用 `X-Real-IP`/`X-Forwarded-For` 最右值。
 
 ### 6.2 未覆盖
@@ -651,7 +653,7 @@ cargo run -p aurora-relay --offline 2>&1 | Tee-Object -FilePath E:\Codex\2026-11
 ### 构建与测试
 
 - [x] `cargo check --workspace --offline` 通过。
-- [x] `cargo test --workspace --offline` 全部通过（22 + 11 + 16 + 19 + 1 + 15 + 15 + 3 = 102）。
+- [x] `cargo test --workspace --offline` 全部通过（22 + 11 + 23 + 19 + 1 + 17 + 30 + 3 = 126）。
 - [x] `cargo fmt --all -- --check` 通过。
 
 ### 核心闭环

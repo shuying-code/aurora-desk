@@ -23,7 +23,7 @@
 
 每个 WebSocket 文本消息承载一条完整的 relay JSON 消息。每个 `payload` 的 base64 解码结果承载一条完整的 Noise transport message，不对 Noise 消息做二次分片。应用层大对象（屏幕帧、文件块、剪贴板图片）在 Noise 明文内部使用自己的分片字段。
 
-当前 `MAX_WS_MESSAGE = 2 MiB`，`MAX_WIRE_PAYLOAD = 65,519` 字节（Noise 单条 65,535 字节上限减去 16 字节 AEAD 开销），relay 对单个 `payload` 的密文上限为 768 KiB。`SecureSession::seal` 已按 `MAX_WIRE_PAYLOAD` 执行明文上限检查。
+当前 `MAX_WS_MESSAGE = 256 KiB`，`MAX_WIRE_PAYLOAD = 65,519` 字节（Noise 单条 65,535 字节上限减去 16 字节 AEAD 开销），relay 对单个二进制 `payload` 的密文上限为 `MAX_WIRE_PAYLOAD + 16 = 65,535` 字节。`SecureSession::seal` 已按 `MAX_WIRE_PAYLOAD` 执行明文上限检查。
 
 ## 2. Relay 外层 JSON
 
@@ -143,15 +143,19 @@ ControlMessage::P2pAck { generation: u32, seq: u64 }
 
 | 路径 | 内容 |
 | --- | --- |
-| `/`、`/admin` | 只读服务端控制台 HTML |
+| `/`、`/admin` | 管理员登录与在线客户端控制台 HTML |
 | `/app` | 浏览器 controller HTML |
-| `/assets/app.css`、`/assets/app.js` | 控制台/客户端样式与 JS |
+| `/assets/app.css`、`/assets/admin.js`、`/assets/app.js` | 控制台/客户端样式与 JS |
 | `/assets/aurora_core.wasm` | `aurora-web-core` 编译产物 |
-| `/api/status` | 只读状态 JSON，控制台每 3 秒轮询 |
+| `/api/status` | 公共聚合状态 JSON，控制台登录前也可读取 |
+| `/api/admin/session`、`/api/admin/login`、`/api/admin/logout` | 管理员登录态与 Cookie |
+| `/api/admin/overview` | 需管理员 Cookie；返回运行状态、在线 host/controller、完整会话码、IP 与连接时长 |
 | `/api/info` | 原根 JSON（`service`/`protocol`/`websocket`） |
 | `/health` | 存活检查，可选返回 P2P 状态 |
 
 `/api/status` 只返回：`service`、`version`、`protocol`、`uptime_secs`、`rooms`、`max_rooms`、`hosts`、`controllers`、`last_activity_secs`、`p2p { enabled, rooms, max_rooms, probes, rejected, rate_limited }`。它不返回会话码、密码、PSK、密钥或房间成员详情。
+
+`/api/admin/overview` 复用上述 `status` 聚合，并额外返回 `sessions[]`：`session_code`、`phase`、`can_control`、`created_secs_ago`、`idle_secs`、`host/controller { ip, connected_secs }`。管理员 Cookie 为 `HttpOnly`、`SameSite=Strict`、30 分钟滑动过期；登录尝试按来源 IP 限流。管理员接口仍不会返回密码、PSK、密钥、设备名或画面。
 
 浏览器客户端复用与桌面 controller 完全相同的 relay 外层 JSON 和 Noise 消息格式：
 
@@ -382,8 +386,8 @@ relay 不能看到：
 relay 当前限制：
 
 - 单房间 2 人；
-- 单条 WebSocket 消息不超过 2 MiB；
-- 单个 `payload` 密文不超过 768 KiB；
+- 单条 WebSocket JSON 消息不超过 256 KiB；
+- 单个二进制 `payload` 密文不超过 65,535 字节；
 - 每连接按字节令牌桶：16 MiB/s，突发 24 MiB；
 - 单房间 60 秒内最多 10 次加入尝试，超过后返回 `rate_limited`；
 - 按来源 IP 60 秒内最多 60 次加入尝试、最多 8 个活跃房间、10 分钟内最多 20 次建房尝试；`AURORA_TRUST_PROXY=1` 时使用可信代理提供的客户端 IP；

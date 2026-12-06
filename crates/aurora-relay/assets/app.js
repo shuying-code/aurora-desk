@@ -4,6 +4,7 @@
   const $ = (id) => document.getElementById(id);
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+  const ADMIN_HANDOFF_KEY = "aurora.admin.handoff";
 
   let wasm = null;
   let wasmMemory = null;
@@ -21,6 +22,9 @@
   let lastFrame = null;
   let currentMonitorId = 0;
   let expectedCode = "";
+  let pendingFrame = null;
+  let framePumpRunning = false;
+  let screenContext = null;
 
   const state = {
     connected: false,
@@ -54,12 +58,51 @@
       .replace(/[^0-9A-Z]/g, "");
   }
 
+  function takeLaunchOptions() {
+    const query = new URLSearchParams(window.location.search);
+    const code = normalizeCode(query.get("code") || "");
+    const autoconnect = query.get("autoconnect") === "1";
+    let password = "";
+    try {
+      const raw = sessionStorage.getItem(ADMIN_HANDOFF_KEY);
+      sessionStorage.removeItem(ADMIN_HANDOFF_KEY);
+      if (raw && autoconnect && code) {
+        const handoff = JSON.parse(raw);
+        const fresh =
+          handoff &&
+          typeof handoff.createdAt === "number" &&
+          Date.now() - handoff.createdAt >= 0 &&
+          Date.now() - handoff.createdAt < 60_000;
+        if (
+          fresh &&
+          normalizeCode(handoff.code) === code &&
+          typeof handoff.password === "string"
+        ) {
+          password = handoff.password;
+        }
+      }
+    } catch (_) {
+      password = "";
+    }
+    if (query.has("code") || query.has("autoconnect")) {
+      query.delete("autoconnect");
+      const next = query.toString();
+      history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${next ? `?${next}` : ""}`,
+      );
+    }
+    return { code, password };
+  }
+
   function showConnect(message) {
     connected = false;
     viewerVisible = false;
     state.connecting = false;
     state.connected = false;
     handshakeStage = "idle";
+    pendingFrame = null;
     $("viewer").hidden = true;
     $("connect-panel").hidden = false;
     $("connect-button").disabled = false;
@@ -71,6 +114,7 @@
     connected = true;
     viewerVisible = true;
     state.connecting = false;
+    pendingFrame = null;
     showStatusOnline();
     $("connect-panel").hidden = true;
     $("viewer").hidden = false;
@@ -205,7 +249,10 @@
   }
 
   function sendPayload(dataBase64) {
-    sendJson({ type: "payload", data: dataBase64 });
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      throw new Error("中继 WebSocket 未连接");
+    }
+    socket.send(b64ToBytes(dataBase64));
   }
 
   function sendControl(command) {
@@ -220,18 +267,72 @@
     return bytes;
   }
 
-  async function drawJpeg(base64, width, height) {
+  async function decodeJpeg(base64) {
     const bytes = b64ToBytes(base64);
     const blob = new Blob([bytes], { type: "image/jpeg" });
     const bitmap = await createImageBitmap(blob);
+    return { bitmap, bytes: bytes.length };
+  }
+
+  function drawBitmap(bitmap, width, height) {
     const canvas = $("screen");
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext("2d", { alpha: false });
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+      screenContext = null;
+    }
+    if (!screenContext) {
+      screenContext = canvas.getContext("2d", { alpha: false });
+    }
+    const context = screenContext;
     context.drawImage(bitmap, 0, 0, width, height);
     bitmap.close();
     $("canvas-empty").hidden = true;
-    return bytes.length;
+  }
+
+  async function pumpFrames() {
+    if (framePumpRunning) return;
+    framePumpRunning = true;
+    try {
+      while (pendingFrame && connected) {
+        const event = pendingFrame;
+        pendingFrame = null;
+        // A newer frame arrived while this one was waiting. Do not spend CPU
+        // decoding a frame that is already stale.
+        if (pendingFrame) continue;
+        let decoded;
+        try {
+          decoded = await decodeJpeg(event.jpeg_base64);
+        } catch (_) {
+          continue;
+        }
+        frameCount = event.frames;
+        state.frames = frameCount;
+        if (pendingFrame || !connected) {
+          decoded.bitmap.close();
+          continue;
+        }
+        drawBitmap(decoded.bitmap, event.width, event.height);
+        lastFrame = {
+          width: event.width,
+          height: event.height,
+          jpegBytes: decoded.bytes,
+          seq: event.seq,
+          monitorId: event.monitor_id,
+          timestamp: Date.now(),
+        };
+        state.lastFrameWidth = event.width;
+        state.lastFrameHeight = event.height;
+        state.lastFrameBytes = decoded.bytes;
+        $("frame-stats").textContent = `${frameCount} 帧`;
+        $("frame-meta").textContent = `${event.width}×${event.height} · ${decoded.bytes.toLocaleString()} B · seq ${event.seq}`;
+      }
+    } finally {
+      framePumpRunning = false;
+      if (pendingFrame && connected) {
+        setTimeout(pumpFrames, 0);
+      }
+    }
   }
 
   async function handleHostPayload(base64) {
@@ -262,22 +363,8 @@
       return;
     }
     if (event.kind === "frame") {
-      const bytes = await drawJpeg(event.jpeg_base64, event.width, event.height);
-      frameCount = event.frames;
-      lastFrame = {
-        width: event.width,
-        height: event.height,
-        jpegBytes: bytes,
-        seq: event.seq,
-        monitorId: event.monitor_id,
-        timestamp: Date.now(),
-      };
-      state.frames = frameCount;
-      state.lastFrameWidth = event.width;
-      state.lastFrameHeight = event.height;
-      state.lastFrameBytes = bytes;
-      $("frame-stats").textContent = `${frameCount} 帧`;
-      $("frame-meta").textContent = `${event.width}×${event.height} · ${bytes.toLocaleString()} B · seq ${event.seq}`;
+      pendingFrame = event;
+      pumpFrames().catch((error) => failSession(error));
       return;
     }
     if (event.kind === "pong") {
@@ -359,6 +446,7 @@
     }
     connected = false;
     state.connected = false;
+    pendingFrame = null;
     clearInterval(pingTimer);
     pingTimer = 0;
     lastPongAt = Date.now();
@@ -368,11 +456,13 @@
   }
 
   async function connect(event) {
-    event.preventDefault();
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
     if (state.connecting) return;
     const relay = $("relay-input").value;
     const code = $("code-input").value.trim();
     const password = $("password-input").value;
+    const unsupported = browserSupportError();
+    if (unsupported) return setHint(unsupported, true);
     if (!code) return setHint("请输入会话码", true);
     if (!password) return setHint("请输入密码", true);
     expectedCode = normalizeCode(code);
@@ -395,7 +485,16 @@
       });
       socket.addEventListener("message", (event) => {
         try {
-          const message = JSON.parse(typeof event.data === "string" ? event.data : decoder.decode(event.data));
+          if (typeof event.data !== "string") {
+            const bytes = new Uint8Array(event.data);
+            let binary = "";
+            for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+              binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+            }
+            handleEncrypted(btoa(binary)).catch((error) => failSession(error));
+            return;
+          }
+          const message = JSON.parse(event.data);
           if (message.type === "joined") {
             handshakeStage = "awaiting_msg2";
             lastPongAt = Date.now();
@@ -524,6 +623,21 @@
     });
   }
 
+  function browserSupportError() {
+    const missing = [];
+    if (typeof WebAssembly !== "object") missing.push("WebAssembly");
+    if (typeof createImageBitmap !== "function") missing.push("createImageBitmap");
+    if (
+      !window.crypto ||
+      typeof window.crypto.getRandomValues !== "function"
+    ) {
+      missing.push("crypto.getRandomValues");
+    }
+    return missing.length
+      ? `当前浏览器缺少 ${missing.join("、")}，请升级到较新的 Chrome、Edge 或 Firefox。`
+      : "";
+  }
+
   function disconnect() {
     if (connected) {
       try {
@@ -542,7 +656,23 @@
     installInputHandlers();
     $("relay-input").value = "";
     setStatus("未连接", null);
-    loadCore().catch((error) => setHint(error.message, true));
+    const unsupported = browserSupportError();
+    if (unsupported) {
+      $("connect-button").disabled = true;
+      setHint(unsupported, true);
+    } else {
+      loadCore().catch((error) => setHint(error.message, true));
+    }
+    const launch = takeLaunchOptions();
+    if (launch.code) {
+      $("code-input").value = formatSessionCode(launch.code);
+      setHint("已载入会话码，请输入被控端密码。");
+    }
+    if (launch.password) {
+      $("password-input").value = launch.password;
+      setHint("管理员凭据已载入，正在建立加密连接…");
+      requestAnimationFrame(connect);
+    }
 
     window.AuroraCore = {
       selfTest: async () => {
@@ -553,6 +683,13 @@
       lastFrame: () => lastFrame,
       relayWebSocketUrl,
     };
+  }
+
+  function formatSessionCode(code) {
+    const normalized = normalizeCode(code);
+    return normalized.length === 9
+      ? `${normalized.slice(0, 3)}-${normalized.slice(3, 6)}-${normalized.slice(6)}`
+      : normalized;
   }
 
   if (document.readyState === "loading") {

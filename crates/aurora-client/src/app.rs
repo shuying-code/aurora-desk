@@ -1,20 +1,31 @@
 use std::time::{Duration, Instant};
 
 use aurora_host::{HostConfig, HostSession, HostStatus};
-use aurora_proto::{generate_password, generate_session_code, MouseButton, MouseEventKind};
+use aurora_proto::{
+    generate_password, generate_session_code, KeyEvent, MouseButton, MouseEventKind, QualityUpdate,
+};
+use bytes::Bytes;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText,
     Sense, Stroke, Vec2,
 };
 use zeroize::Zeroize;
 
+use crate::background::{
+    self, BackgroundConfig, BackgroundRuntime, ControllerSnapshot, FramePacket, MonitorSnapshot,
+    NoticeSnapshot, ShareSnapshot, UiCommand, UiSnapshot,
+};
 use crate::input::{key_event_from_key, modifier_events, shortcut_modifier_active};
 use crate::session::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
     FileDirection, TransportStats,
 };
-use crate::settings::Settings;
+use crate::settings::{Settings, UiMaterial, UiSkin};
 use crate::theme;
+use crate::ui::{
+    background::{FrostGlassBackground, StarMistBackground},
+    glass, icons, widgets,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -54,6 +65,13 @@ struct FileTransferView {
     path: Option<std::path::PathBuf>,
 }
 
+struct NoticeView {
+    id: u64,
+    at: Instant,
+    text: String,
+    color: Color32,
+}
+
 impl Default for RemoteView {
     fn default() -> Self {
         Self {
@@ -89,6 +107,7 @@ pub struct AuroraApp {
     password_input: String,
     show_password: bool,
     connect_error: Option<String>,
+    show_share_password: bool,
     session: Option<ControllerSession>,
     status: ControllerStatus,
     transport: Option<TransportStats>,
@@ -100,7 +119,8 @@ pub struct AuroraApp {
     host_session: Option<HostSession>,
     host_status: Option<HostStatus>,
     mask_secrets: bool,
-    notices: Vec<(Instant, String, Color32)>,
+    notices: Vec<NoticeView>,
+    notice_seq: u64,
     last_modifiers: egui::Modifiers,
     last_pointer_sent: Option<Instant>,
     pending_pointer: Option<(u32, f64, f64)>,
@@ -108,12 +128,32 @@ pub struct AuroraApp {
     file_upload_path: String,
     file_offers: Vec<FileOfferView>,
     file_transfers: Vec<FileTransferView>,
+    star_mist_background: StarMistBackground,
+    frost_background: FrostGlassBackground,
+    window_hwnd: Option<isize>,
+    applied_material: UiMaterial,
+    applied_skin: UiSkin,
+    background_runtime: BackgroundRuntime,
+    background_config: BackgroundConfig,
+    window_hidden: bool,
+    window_hidden_since: Option<Instant>,
+    quit_requested: bool,
+    quit_confirm_open: bool,
+    last_snapshot_at: Instant,
 }
 
 impl AuroraApp {
     pub fn new(cc: &eframe::CreationContext<'_>, runtime: tokio::runtime::Handle) -> Self {
-        theme::apply(&cc.egui_ctx);
         let settings = Settings::load();
+        theme::apply(&cc.egui_ctx, settings.ui_skin);
+        let window_hwnd = theme::apply_window_material(cc, settings.ui_material, settings.ui_skin);
+        let applied_material = settings.ui_material;
+        let applied_skin = settings.ui_skin;
+        let background_config = BackgroundConfig::from_settings(&settings);
+        let repaint_ctx = cc.egui_ctx.clone();
+        let background = BackgroundRuntime::start(background_config.clone(), move || {
+            repaint_ctx.request_repaint();
+        });
         Self {
             runtime,
             page: initial_page(),
@@ -123,6 +163,7 @@ impl AuroraApp {
             password_input: String::new(),
             show_password: false,
             connect_error: None,
+            show_share_password: false,
             session: None,
             status: ControllerStatus::Stopped("尚未连接".into()),
             transport: None,
@@ -135,6 +176,7 @@ impl AuroraApp {
             host_status: None,
             mask_secrets: std::env::var_os("AURORA_MASK_SECRETS").is_some(),
             notices: Vec::new(),
+            notice_seq: 0,
             last_modifiers: egui::Modifiers::default(),
             last_pointer_sent: None,
             pending_pointer: None,
@@ -142,6 +184,18 @@ impl AuroraApp {
             file_upload_path: String::new(),
             file_offers: Vec::new(),
             file_transfers: Vec::new(),
+            star_mist_background: StarMistBackground::default(),
+            frost_background: FrostGlassBackground::default(),
+            window_hwnd,
+            applied_material,
+            applied_skin,
+            background_runtime: background,
+            background_config,
+            window_hidden: false,
+            window_hidden_since: None,
+            quit_requested: false,
+            quit_confirm_open: false,
+            last_snapshot_at: Instant::now() - Duration::from_secs(1),
         }
     }
 
@@ -218,13 +272,19 @@ impl AuroraApp {
     }
 
     fn connect(&mut self) {
+        let code = self.code_input.clone();
+        let password = self.password_input.clone();
+        self.connect_with(&code, &password);
+    }
+
+    fn connect_with(&mut self, code_input: &str, password_input: &str) {
         self.connect_error = None;
-        let code = aurora_proto::normalize_code(&self.code_input);
+        let code = aurora_proto::normalize_code(code_input);
         if code.is_err() {
             self.connect_error = Some("会话码应为 XXX-XXX-XXX 格式".into());
             return;
         }
-        if let Err(err) = aurora_proto::validate_password(&self.password_input) {
+        if let Err(err) = aurora_proto::validate_password(password_input) {
             self.connect_error = Some(match err {
                 aurora_proto::ProtoError::InvalidPassword => {
                     "密码至少 12 位，且需包含多种字符".into()
@@ -238,7 +298,7 @@ impl AuroraApp {
         let config = ControllerConfig {
             relay_url: self.settings.relay_url.clone(),
             code: code.expect("validated"),
-            password: self.password_input.clone(),
+            password: password_input.to_string(),
             client_name: self.settings.display_name.clone(),
             quality: self.settings.quality,
             max_width: self.settings.max_width,
@@ -269,7 +329,7 @@ impl AuroraApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
-        let mut frames = Vec::new();
+        let mut latest_frame = None;
         let mut notices = Vec::new();
         let mut clipboard_notice = None;
         let mut events = Vec::new();
@@ -292,13 +352,21 @@ impl AuroraApp {
                     }
                     self.status = status;
                 }
-                ControllerEvent::Frame(frame) => frames.push(frame),
+                ControllerEvent::Frame(frame) => {
+                    if latest_frame
+                        .as_ref()
+                        .map(|current: &crate::session::RemoteFrame| frame.seq > current.seq)
+                        .unwrap_or(true)
+                    {
+                        latest_frame = Some(frame);
+                    }
+                }
                 ControllerEvent::Latency(ms) => self.remote.latency_ms = Some(ms),
                 ControllerEvent::Notice(level, text) => {
                     let color = match level {
-                        aurora_proto::NoticeLevel::Info => theme::ACCENT,
-                        aurora_proto::NoticeLevel::Warning => theme::WARN,
-                        aurora_proto::NoticeLevel::Error => theme::DANGER,
+                        aurora_proto::NoticeLevel::Info => theme::accent(),
+                        aurora_proto::NoticeLevel::Warning => theme::warning(),
+                        aurora_proto::NoticeLevel::Error => theme::danger(),
                     };
                     notices.push((text, color));
                 }
@@ -364,7 +432,7 @@ impl AuroraApp {
                         .retain(|offer| offer.transfer_id != transfer_id);
                     self.push_notice(
                         format!("文件传输完成: {name} → {}", path.display()),
-                        theme::TEAL,
+                        theme::success(),
                     );
                 }
                 ControllerEvent::FileFailed {
@@ -384,7 +452,7 @@ impl AuroraApp {
                     );
                     self.file_offers
                         .retain(|offer| offer.transfer_id != transfer_id);
-                    self.push_notice(format!("文件传输失败: {name} · {error}"), theme::DANGER);
+                    self.push_notice(format!("文件传输失败: {name} · {error}"), theme::danger());
                 }
             }
         }
@@ -392,12 +460,13 @@ impl AuroraApp {
             self.push_notice(text, color);
         }
         if let Some(text) = clipboard_notice {
-            self.push_notice(text, theme::MUTED);
+            self.push_notice(text, theme::text_mid());
         }
-        for frame in frames {
+        if let Some(mut frame) = latest_frame {
             if !crate::session::accepts_frame(self.remote.last_seq, frame.seq) {
-                continue;
+                return;
             }
+            let jpeg = Bytes::from(std::mem::take(&mut frame.jpeg));
             self.remote.last_seq = frame.seq;
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
@@ -421,11 +490,23 @@ impl AuroraApp {
             self.remote.bandwidth_kbps =
                 self.remote.jpeg_bytes as f32 * 8.0 * self.remote.fps_estimate / 1000.0;
             self.remote.last_frame_at = Some(frame.received_at);
+            self.background_runtime.publish_frame(FramePacket {
+                seq: frame.seq,
+                width: frame.width,
+                height: frame.height,
+                jpeg,
+            });
         }
     }
 
     fn push_notice(&mut self, text: String, color: Color32) {
-        self.notices.push((Instant::now(), text, color));
+        self.notice_seq = self.notice_seq.wrapping_add(1);
+        self.notices.push(NoticeView {
+            id: self.notice_seq,
+            at: Instant::now(),
+            text,
+            color,
+        });
         if self.notices.len() > 6 {
             self.notices.remove(0);
         }
@@ -477,7 +558,7 @@ impl AuroraApp {
             .or_else(|| self.remote.remote_monitors.first().copied())
     }
 
-    fn handle_input(&mut self, ctx: &egui::Context, image_rect: Rect) {
+    fn handle_input(&mut self, ctx: &egui::Context, image_rect: Rect, blocked: &[Rect]) {
         if !self.status.is_live() {
             return;
         }
@@ -504,12 +585,17 @@ impl AuroraApp {
                     input.smooth_scroll_delta,
                 )
             });
-        let hovered = pointer.filter(|pos| image_rect.contains(*pos)).map(|pos| {
-            (
-                ((pos.x - image_rect.left()) / image_rect.width()).clamp(0.0, 1.0) as f64,
-                ((pos.y - image_rect.top()) / image_rect.height()).clamp(0.0, 1.0) as f64,
-            )
-        });
+        let pointer_in_image = pointer.filter(|pos| image_rect.contains(*pos));
+        let hovered = pointer
+            .filter(|pos| {
+                image_rect.contains(*pos) && !blocked.iter().any(|rect| rect.contains(*pos))
+            })
+            .map(|pos| {
+                (
+                    ((pos.x - image_rect.left()) / image_rect.width()).clamp(0.0, 1.0) as f64,
+                    ((pos.y - image_rect.top()) / image_rect.height()).clamp(0.0, 1.0) as f64,
+                )
+            });
         if let Some((x, y)) = hovered {
             self.queue_pointer(monitor.id, x, y);
         }
@@ -547,7 +633,7 @@ impl AuroraApp {
             }
         }
 
-        if hovered.is_some() && !ctx.wants_keyboard_input() {
+        if pointer_in_image.is_some() && !ctx.wants_keyboard_input() {
             let mut key_events = Vec::new();
             ctx.input(|input| {
                 for event in &input.events {
@@ -660,77 +746,518 @@ impl AuroraApp {
         }));
     }
 
+    fn sync_background_runtime(&mut self) {
+        let config = BackgroundConfig::from_settings(&self.settings);
+        if config != self.background_config {
+            self.background_runtime.apply(config.clone());
+            self.background_config = config;
+        }
+    }
+
+    fn save_settings_now(&mut self) {
+        self.settings.clamp();
+        self.settings.save();
+        self.settings_dirty_since = None;
+        self.sync_background_runtime();
+    }
+
+    fn native_window_visible(&self) -> bool {
+        if self.window_hidden {
+            false
+        } else if self.window_hwnd.is_some() {
+            background::is_native_window_visible(self.window_hwnd)
+                && !background::is_native_window_minimized(self.window_hwnd)
+        } else {
+            true
+        }
+    }
+
+    fn sync_window_state(&mut self) {
+        let Some(hidden_since) = self.window_hidden_since else {
+            return;
+        };
+        if hidden_since.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        if self.window_hwnd.is_some()
+            && background::is_native_window_visible(self.window_hwnd)
+            && !background::is_native_window_minimized(self.window_hwnd)
+        {
+            background::set_native_taskbar_visibility(self.window_hwnd, true);
+            self.window_hidden = false;
+            self.window_hidden_since = None;
+        }
+    }
+
+    fn show_native_window(&mut self, ctx: &egui::Context) {
+        background::set_native_taskbar_visibility(self.window_hwnd, true);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.window_hidden = false;
+        self.window_hidden_since = None;
+        log::debug!("native window show requested");
+    }
+
+    fn hide_native_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        background::set_native_taskbar_visibility(self.window_hwnd, false);
+        self.window_hidden = true;
+        self.window_hidden_since = Some(Instant::now());
+        log::debug!("native window hide requested");
+    }
+
+    fn toggle_native_window(&mut self, ctx: &egui::Context) {
+        let actual_visible = if self.window_hwnd.is_some() {
+            background::is_native_window_visible(self.window_hwnd)
+                && !background::is_native_window_minimized(self.window_hwnd)
+        } else {
+            !self.window_hidden
+        };
+        if actual_visible {
+            self.hide_native_window(ctx);
+        } else {
+            self.show_native_window(ctx);
+        }
+    }
+
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if self.quit_requested || !ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        // A window close is never allowed to silently terminate a session.
+        // With background mode enabled it hides; otherwise the user gets an
+        // explicit quit confirmation. Browser tab closes are unrelated to the
+        // native process and are handled entirely by the browser.
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if self.settings.run_in_background {
+            self.hide_native_window(ctx);
+        } else {
+            self.quit_confirm_open = true;
+        }
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.quit_requested {
+            return;
+        }
+        log::info!("Aurora Desk explicit quit requested");
+        self.quit_requested = true;
+        self.quit_confirm_open = false;
+        self.settings.clamp();
+        self.settings.save();
+        self.disconnect();
+        self.stop_host();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn open_browser_ui(&mut self) {
+        let status = self.background_runtime.status();
+        if let Some(url) = status.web_ui_url {
+            if let Err(err) = background::open_url(&url) {
+                self.push_notice(format!("无法打开浏览器 UI：{err}"), theme::danger());
+            }
+            return;
+        }
+        let reason = status
+            .web_ui_error
+            .unwrap_or_else(|| "浏览器 UI 已关闭，请先在后台设置中启用。".into());
+        self.push_notice(reason, theme::warning());
+    }
+
+    fn apply_browser_settings(&mut self, value: serde_json::Value) {
+        match serde_json::from_value::<Settings>(value) {
+            Ok(mut settings) => {
+                settings.clamp();
+                self.settings = settings;
+                self.settings_dirty_since = None;
+                self.settings.save();
+                self.sync_background_runtime();
+                self.sync_quality();
+                self.push_notice("浏览器 UI 设置已保存并生效".into(), theme::success());
+            }
+            Err(err) => {
+                self.push_notice(format!("浏览器 UI 设置无效：{err}"), theme::danger());
+            }
+        }
+    }
+
+    fn drain_background_commands(&mut self, ctx: &egui::Context) {
+        let commands = self.background_runtime.take_commands();
+        if commands.is_empty() {
+            return;
+        }
+        for command in commands {
+            log::debug!("background command: {}", ui_command_name(&command));
+            self.handle_ui_command(ctx, command);
+            if self.quit_requested {
+                break;
+            }
+        }
+        if !self.quit_requested {
+            self.publish_ui_snapshot(true);
+        }
+    }
+
+    fn handle_ui_command(&mut self, ctx: &egui::Context, command: UiCommand) {
+        match command {
+            UiCommand::ShowWindow => self.show_native_window(ctx),
+            UiCommand::HideWindow => self.hide_native_window(ctx),
+            UiCommand::ToggleWindow => self.toggle_native_window(ctx),
+            UiCommand::Quit => self.request_quit(ctx),
+            UiCommand::SaveSettings { settings } => self.apply_browser_settings(settings),
+            UiCommand::ShareStart => {
+                if !self.share_running {
+                    self.start_host();
+                }
+            }
+            UiCommand::ShareStop => {
+                if self.share_running {
+                    self.stop_host();
+                }
+            }
+            UiCommand::ShareRegenerate => {
+                if self.share_running {
+                    self.stop_host();
+                }
+                self.share_code = generate_session_code();
+                replace_secret(&mut self.share_password, generate_password());
+                self.share_message = "已生成新会话码，请重新启动共享。".into();
+            }
+            UiCommand::Connect { code, password } => {
+                let code = code.trim().to_string();
+                self.code_input = code.clone();
+                replace_secret(&mut self.password_input, password.clone());
+                self.connect_with(&code, &password);
+            }
+            UiCommand::Disconnect => self.disconnect(),
+            UiCommand::SelectMonitor { id } => self.select_monitor(id),
+            UiCommand::RequestKeyframe => self.command(ControllerCommand::RequestKeyframe),
+            UiCommand::PointerMove { x, y } => {
+                if let Some(monitor) = self.current_monitor() {
+                    self.command(ControllerCommand::PointerMove {
+                        monitor_id: monitor.id,
+                        x: x.clamp(0.0, 1.0),
+                        y: y.clamp(0.0, 1.0),
+                    });
+                }
+            }
+            UiCommand::MouseButton { button, action } => {
+                if let (Some(button), Some(action)) =
+                    (parse_mouse_button(&button), parse_mouse_action(&action))
+                {
+                    self.command(ControllerCommand::MouseButton { button, action });
+                }
+            }
+            UiCommand::Wheel {
+                horizontal,
+                vertical,
+            } => {
+                self.command(ControllerCommand::Wheel {
+                    horizontal: horizontal.clamp(-20, 20),
+                    vertical: vertical.clamp(-20, 20),
+                });
+            }
+            UiCommand::Key { action, code } => {
+                if code.is_empty() || code.len() > 32 {
+                    return;
+                }
+                let event = match action.as_str() {
+                    "down" => KeyEvent::Down { key: code },
+                    "up" => KeyEvent::Up { key: code },
+                    _ => return,
+                };
+                self.send_key(event);
+            }
+            UiCommand::TextInput { text } => {
+                if !text.is_empty() && text.len() <= 64 * 1024 {
+                    self.send_key(KeyEvent::Text { text });
+                }
+            }
+        }
+    }
+
+    fn select_monitor(&mut self, monitor_id: u32) {
+        if !self
+            .remote
+            .remote_monitors
+            .iter()
+            .any(|monitor| monitor.id == monitor_id)
+        {
+            return;
+        }
+        self.remote.command_monitor = monitor_id;
+        self.command(ControllerCommand::SetQuality(QualityUpdate {
+            quality: self.settings.quality,
+            max_width: self.settings.max_width,
+            target_fps: self.settings.target_fps,
+            monitor_id: Some(monitor_id),
+        }));
+    }
+
+    fn build_ui_snapshot(&self) -> UiSnapshot {
+        let (host, os, status_error) = match &self.status {
+            ControllerStatus::Connected { host, os, .. } => (host.clone(), os.clone(), None),
+            ControllerStatus::AuthFailed(reason) => {
+                (String::new(), String::new(), Some(reason.clone()))
+            }
+            ControllerStatus::Stopped(reason) if reason != "尚未连接" => {
+                (String::new(), String::new(), Some(reason.clone()))
+            }
+            _ => (String::new(), String::new(), None),
+        };
+        let (share_status, share_peer) = match &self.host_status {
+            Some(HostStatus::Starting) => ("starting", String::new()),
+            Some(HostStatus::WaitingPeer { .. }) => ("waiting_peer", String::new()),
+            Some(HostStatus::Connected { peer }) => ("connected", peer.clone()),
+            Some(HostStatus::Error(_)) => ("error", String::new()),
+            Some(HostStatus::Stopped) => ("stopped", String::new()),
+            None if self.share_running => ("starting", String::new()),
+            None => ("stopped", String::new()),
+        };
+        let monitors = self
+            .remote
+            .remote_monitors
+            .iter()
+            .map(|monitor| MonitorSnapshot {
+                id: monitor.id,
+                width: monitor.width,
+                height: monitor.height,
+            })
+            .collect();
+        let selected_monitor = if self.remote.command_monitor != 0 {
+            self.remote.command_monitor
+        } else {
+            self.remote
+                .remote_monitors
+                .first()
+                .map(|monitor| monitor.id)
+                .unwrap_or(0)
+        };
+        let transport = self.transport.as_ref();
+        let controller = ControllerSnapshot {
+            status: self.status.label(),
+            live: self.status.is_live(),
+            host,
+            os,
+            fps: self.remote.fps_estimate,
+            bandwidth_kbps: self.remote.bandwidth_kbps,
+            jpeg_bytes: self.remote.jpeg_bytes,
+            latency_ms: self.remote.latency_ms,
+            monitors,
+            selected_monitor,
+            frame_seq: self.remote.last_seq,
+            frame_width: self.remote.size[0] as u32,
+            frame_height: self.remote.size[1] as u32,
+            p2p_active: transport.map(|stats| stats.p2p_active).unwrap_or(false),
+            fallback_reason: transport.and_then(|stats| stats.fallback_reason.clone()),
+            error: self.connect_error.clone().or(status_error),
+        };
+        let share = ShareSnapshot {
+            running: self.share_running,
+            code: self.share_code.clone(),
+            password: if self.mask_secrets {
+                "••••••••••••".into()
+            } else {
+                self.share_password.clone()
+            },
+            message: self.share_message.clone(),
+            status: share_status.into(),
+            peer: share_peer,
+        };
+        let notices = self
+            .notices
+            .iter()
+            .map(|notice| NoticeSnapshot {
+                id: notice.id,
+                age_ms: notice.at.elapsed().as_millis() as u64,
+                level: if notice.color == theme::danger() {
+                    "error".into()
+                } else if notice.color == theme::warning() {
+                    "warning".into()
+                } else if notice.color == theme::success() {
+                    "success".into()
+                } else {
+                    "info".into()
+                },
+                text: notice.text.clone(),
+            })
+            .collect();
+        UiSnapshot {
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol: aurora_proto::PROTOCOL_VERSION,
+            settings: serde_json::to_value(&self.settings).unwrap_or(serde_json::Value::Null),
+            share,
+            controller,
+            notices,
+            ui: Default::default(),
+        }
+    }
+
+    fn publish_ui_snapshot(&mut self, force: bool) {
+        if !force && self.last_snapshot_at.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        let snapshot = self.build_ui_snapshot();
+        let visible = self.native_window_visible();
+        self.background_runtime.publish(snapshot, visible);
+        self.last_snapshot_at = Instant::now();
+    }
+
+    fn quit_dialog(&mut self, ctx: &egui::Context) {
+        if !self.quit_confirm_open {
+            return;
+        }
+        let mut open = true;
+        let mut quit = false;
+        let mut cancel = false;
+        egui::Window::new("彻底退出 Aurora Desk")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new(
+                        "远程会话、屏幕共享和本地浏览器 UI 都会停止。仅点击「彻底退出」才会结束后台进程。",
+                    )
+                    .size(13.0)
+                    .color(theme::text_mid()),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if widgets::secondary_button(ui, "取消", 92.0, 34.0).clicked() {
+                        cancel = true;
+                    }
+                    if widgets::danger_button(ui, "彻底退出", 108.0, 34.0).clicked() {
+                        quit = true;
+                    }
+                });
+            });
+        if quit {
+            self.request_quit(ctx);
+        } else if cancel || !open {
+            self.quit_confirm_open = false;
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let bar_rect = ui.max_rect();
+        let compact = ui.available_width() < 900.0;
         ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(11), theme::ACCENT);
-            ui.painter().circle_filled(
-                rect.center(),
-                8.0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+            ui.add_space(2.0);
+            let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+            theme::paint_gradient_rounded_rect(
+                ui.painter(),
+                logo_rect,
+                11.0,
+                Color32::from_rgba_unmultiplied(
+                    theme::accent().r(),
+                    theme::accent().g(),
+                    theme::accent().b(),
+                    42,
+                ),
+                Color32::from_rgba_unmultiplied(
+                    theme::accent_violet().r(),
+                    theme::accent_violet().g(),
+                    theme::accent_violet().b(),
+                    32,
+                ),
             );
-            ui.painter()
-                .circle_filled(rect.center() + Vec2::new(6.0, -5.0), 3.0, theme::ACCENT);
+            ui.painter().rect_stroke(
+                logo_rect,
+                11.0,
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        theme::accent_ice().r(),
+                        theme::accent_ice().g(),
+                        theme::accent_ice().b(),
+                        38,
+                    ),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            icons::paint_logo(ui, logo_rect);
+
             ui.add_space(2.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new("Aurora Desk").size(19.0).strong());
+                ui.add_space(1.0);
+                ui.label(RichText::new("Aurora Desk").size(16.5).strong());
                 ui.label(
-                    RichText::new("端到端加密的远程桌面")
-                        .size(11.0)
-                        .color(theme::MUTED),
+                    RichText::new("端到端加密 · 远程桌面")
+                        .size(10.0)
+                        .color(theme::text_low()),
                 );
             });
-            ui.add_space(26.0);
-            for (page, label) in [
-                (Page::Connect, "连接远程"),
-                (Page::Share, "允许被控"),
-                (Page::Settings, "设置"),
-            ] {
-                let selected = self.page == page;
-                let text = RichText::new(label).size(14.0).color(if selected {
-                    theme::TEXT
-                } else {
-                    theme::MUTED
-                });
-                let response = ui.add(
-                    egui::Button::new(text)
-                        .frame(selected)
-                        .min_size(Vec2::new(82.0, 34.0)),
-                );
-                if response.clicked() {
-                    self.page = page;
+            ui.add_space(22.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (page, icon, label) in [
+                    (Page::Connect, icons::Icon::Link, "连接远程"),
+                    (Page::Share, icons::Icon::Broadcast, "允许被控"),
+                    (Page::Settings, icons::Icon::Sliders, "设置"),
+                ] {
+                    if widgets::nav_tab(ui, icon, label, self.page == page).clicked() {
+                        self.page = page;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            if !compact {
+                if widgets::skin_selector(ui, &mut self.settings.ui_skin, true) {
+                    self.schedule_save();
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (dot, label) = match &self.status {
-                    ControllerStatus::Connected { .. } => (theme::TEAL, "安全连接"),
+                    ControllerStatus::Connected { .. } => (theme::success(), "安全连接"),
                     ControllerStatus::Connecting
                     | ControllerStatus::WaitingPeer
-                    | ControllerStatus::Authenticating => (theme::WARN, "正在连接"),
-                    ControllerStatus::Reconnecting { .. } => (theme::WARN, "正在重连"),
-                    ControllerStatus::AuthFailed(_) => (theme::DANGER, "认证失败"),
-                    ControllerStatus::Stopped(_) => (theme::MUTED, "未连接"),
+                    | ControllerStatus::Authenticating => (theme::warning(), "正在连接"),
+                    ControllerStatus::Reconnecting { .. } => (theme::warning(), "正在重连"),
+                    ControllerStatus::AuthFailed(_) => (theme::danger(), "认证失败"),
+                    ControllerStatus::Stopped(_) => (theme::text_low(), "未连接"),
                 };
-                Frame::new()
-                    .fill(theme::CARD)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .corner_radius(20)
-                    .inner_margin(Margin::symmetric(12, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                            ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
-                            ui.label(RichText::new(label).size(12.0).color(theme::MUTED));
-                        });
-                    });
+                widgets::pill(
+                    ui,
+                    label,
+                    if dot == theme::text_low() {
+                        theme::text_mid()
+                    } else {
+                        dot
+                    },
+                    true,
+                );
+                if !compact {
+                    security_badge(ui);
+                }
             });
         });
+        ui.painter().line_segment(
+            [
+                egui::pos2(bar_rect.left(), bar_rect.bottom() - 0.5),
+                egui::pos2(bar_rect.right(), bar_rect.bottom() - 0.5),
+            ],
+            Stroke::new(
+                1.0_f32,
+                if self.settings.ui_skin == UiSkin::FrostGlass {
+                    Color32::from_rgba_unmultiplied(
+                        theme::accent().r(),
+                        theme::accent().g(),
+                        theme::accent().b(),
+                        54,
+                    )
+                } else {
+                    Color32::from_rgba_unmultiplied(210, 236, 255, 20)
+                },
+            ),
+        );
     }
 
-    fn connect_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    #[allow(dead_code)]
+    fn connect_page_legacy(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.status.is_live() {
             self.remote_session_page(ui, ctx);
             return;
@@ -743,26 +1270,26 @@ impl AuroraApp {
                 ui.label(
                     RichText::new("输入对方屏幕上的会话码与密码，建立加密直连。")
                         .size(13.0)
-                        .color(theme::MUTED),
+                        .color(theme::text_mid()),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new("Noise XX · ChaCha20-Poly1305")
                         .size(11.0)
-                        .color(theme::TEAL),
+                        .color(theme::success()),
                 );
             });
         });
         ui.add_space(22.0);
         ui.columns(2, |columns| {
             Frame::new()
-                .fill(theme::PANEL)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .fill(theme::panel())
+                .stroke(Stroke::new(1.0_f32, theme::border()))
                 .corner_radius(16)
                 .inner_margin(24)
                 .show(&mut columns[0], |ui| {
-                    ui.label(RichText::new("会话码").size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("会话码").size(12.0).color(theme::text_mid()));
                     ui.add_space(6.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.code_input)
@@ -772,7 +1299,7 @@ impl AuroraApp {
                     );
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("密码").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("密码").size(12.0).color(theme::text_mid()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let label = if self.show_password { "隐藏" } else { "显示" };
                             if ui.small_button(label).clicked() {
@@ -792,7 +1319,7 @@ impl AuroraApp {
                     let button = egui::Button::new(
                         RichText::new("连接").size(15.0).strong().color(Color32::WHITE),
                     )
-                    .fill(theme::ACCENT)
+                    .fill(theme::accent())
                     .corner_radius(10)
                     .min_size(Vec2::new(column_width(ui), 44.0));
                     if ui.add(button).clicked() {
@@ -800,23 +1327,23 @@ impl AuroraApp {
                     }
                     if let Some(error) = &self.connect_error {
                         ui.add_space(8.0);
-                        ui.colored_label(theme::DANGER, error);
+                        ui.colored_label(theme::danger(), error);
                     }
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new("密码只用于本地派生密钥，绝不会发送到中继。")
                             .size(11.0)
-                            .color(theme::MUTED),
+                            .color(theme::text_mid()),
                     );
                 });
             let right = &mut columns[1];
             Frame::new()
-                .fill(theme::PANEL)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .fill(theme::panel())
+                .stroke(Stroke::new(1.0_f32, theme::border()))
                 .corner_radius(16)
                 .inner_margin(22)
                 .show(right, |ui| {
-                    ui.label(RichText::new("连接状态").size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("连接状态").size(12.0).color(theme::text_mid()));
                     ui.add_space(10.0);
                     let (color, detail) = self.status_panel();
                     ui.horizontal(|ui| {
@@ -825,7 +1352,7 @@ impl AuroraApp {
                         ui.label(RichText::new(self.status.label()).size(15.0).strong());
                     });
                     ui.add_space(8.0);
-                    ui.label(RichText::new(detail).size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new(detail).size(12.0).color(theme::text_mid()));
                     ui.add_space(18.0);
                     for (label, value) in [
                         ("中继", self.settings.relay_url.clone()),
@@ -833,7 +1360,7 @@ impl AuroraApp {
                         ("帧率", format!("目标 {} fps", self.settings.target_fps)),
                     ] {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(label).size(11.0).color(theme::MUTED));
+                            ui.label(RichText::new(label).size(11.0).color(theme::text_mid()));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(value).size(11.0));
                             });
@@ -846,7 +1373,7 @@ impl AuroraApp {
                     ui.label(
                         RichText::new("连接建立后，鼠标与键盘将直接控制远端。按 Ctrl+Alt+Shift+Q 可快速断开。")
                             .size(11.0)
-                            .color(theme::MUTED),
+                            .color(theme::text_mid()),
                     );
                 });
             let _ = columns;
@@ -857,43 +1384,1594 @@ impl AuroraApp {
 
     fn status_panel(&self) -> (Color32, String) {
         match &self.status {
-            ControllerStatus::Connecting => (theme::WARN, "正在通过 WebSocket 连接中继".into()),
-            ControllerStatus::WaitingPeer => (theme::WARN, "被控端尚未加入房间".into()),
+            ControllerStatus::Connecting => {
+                (theme::warning(), "正在通过 WebSocket 连接中继".into())
+            }
+            ControllerStatus::WaitingPeer => (theme::warning(), "被控端尚未加入房间".into()),
             ControllerStatus::Authenticating => {
-                (theme::WARN, "正在进行 Noise 握手与密码校验".into())
+                (theme::warning(), "正在进行 Noise 握手与密码校验".into())
             }
-            ControllerStatus::Connected { .. } => (theme::TEAL, "端到端加密已建立".into()),
+            ControllerStatus::Connected { .. } => (theme::success(), "端到端加密已建立".into()),
             ControllerStatus::Reconnecting { attempt, .. } => {
-                (theme::WARN, format!("第 {attempt} 次自动重连"))
+                (theme::warning(), format!("第 {attempt} 次自动重连"))
             }
-            ControllerStatus::AuthFailed(reason) => (theme::DANGER, reason.clone()),
-            ControllerStatus::Stopped(reason) => (theme::MUTED, reason.clone()),
+            ControllerStatus::AuthFailed(reason) => (theme::danger(), reason.clone()),
+            ControllerStatus::Stopped(reason) => (
+                theme::text_mid(),
+                if reason == "尚未连接" {
+                    "输入会话码与密码，建立加密直连。".into()
+                } else {
+                    reason.clone()
+                },
+            ),
         }
     }
 
     fn notice_list(&mut self, ui: &mut egui::Ui) {
         self.notices
-            .retain(|(at, _, _)| at.elapsed() < Duration::from_secs(12));
-        for (_, text, color) in &self.notices {
+            .retain(|notice| notice.at.elapsed() < Duration::from_secs(12));
+        for notice in &self.notices {
             Frame::new()
-                .fill(theme::CARD)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .fill(theme::card())
+                .stroke(Stroke::new(1.0_f32, theme::border()))
                 .corner_radius(8)
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(text).size(12.0).color(*color));
+                    ui.label(RichText::new(&notice.text).size(12.0).color(notice.color));
                 });
             ui.add_space(5.0);
         }
     }
 
+    fn connect_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.status.is_live() {
+            self.remote_session_page(ui, ctx);
+            return;
+        }
+        ui.add_space(2.0);
+        widgets::section_label(ui, "SECURE ACCESS · 安全接入");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("连接远程设备")
+                        .size(30.0)
+                        .strong()
+                        .color(theme::text_hi()),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("输入对方屏幕上的会话码与密码，建立端到端加密直连。")
+                        .size(13.0)
+                        .color(theme::text_low()),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                security_badge(ui);
+            });
+        });
+        ui.add_space(18.0);
+
+        let total = ui.available_width();
+        let gap = 18.0;
+        let left_w = ((total - gap) * 0.575).max(360.0);
+        let right_w = (total - gap - left_w).max(300.0);
+        let busy = matches!(
+            self.status,
+            ControllerStatus::Connecting
+                | ControllerStatus::WaitingPeer
+                | ControllerStatus::Authenticating
+                | ControllerStatus::Reconnecting { .. }
+        );
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(left_w);
+                    glass::panel(ui, false, |ui| {
+                        ui.set_min_height(338.0);
+                        ui.horizontal(|ui| {
+                            widgets::step_badge(ui, "01");
+                            ui.add_space(2.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("会话接入").size(15.0).strong());
+                                ui.label(
+                                    RichText::new("会话码由被控端生成，密码不经过中继")
+                                        .size(10.5)
+                                        .color(theme::text_low()),
+                                );
+                            });
+                        });
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("会话码").size(11.5).color(theme::text_mid()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("SESSION CODE · Ctrl+V")
+                                        .size(8.5)
+                                        .color(theme::text_disabled()),
+                                );
+                            });
+                        });
+                        ui.add_space(5.0);
+                        let input_width = ui.available_width();
+                        widgets::text_input(
+                            ui,
+                            &mut self.code_input,
+                            "ABC-DEF-GHJ",
+                            input_width,
+                            FontId::monospace(21.0),
+                            false,
+                        );
+                        ui.add_space(13.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if self.show_password {
+                                                "隐藏"
+                                            } else {
+                                                "显示"
+                                            })
+                                            .size(9.5)
+                                            .color(theme::text_low()),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.show_password = !self.show_password;
+                                }
+                                icons::icon(ui, icons::Icon::Eye, 13.0, theme::text_low());
+                            });
+                        });
+                        ui.add_space(5.0);
+                        widgets::text_input(
+                            ui,
+                            &mut self.password_input,
+                            "至少 12 位，由对方提供",
+                            input_width,
+                            FontId::monospace(17.0),
+                            !self.show_password,
+                        );
+                        ui.add_space(18.0);
+                        let can_connect = !busy;
+                        let label = if busy {
+                            "正在建立安全连接…"
+                        } else {
+                            "建立安全连接"
+                        };
+                        let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if widgets::primary_button(ui, label, 0.0, 46.0, can_connect).clicked()
+                            || (enter_pressed && can_connect)
+                        {
+                            self.connect();
+                        }
+                        if let Some(error) = &self.connect_error {
+                            ui.add_space(7.0);
+                            ui.label(RichText::new(error).size(11.0).color(theme::danger()));
+                        }
+                        ui.add_space(11.0);
+                        ui.horizontal(|ui| {
+                            icons::icon(ui, icons::Icon::Lock, 12.0, theme::success());
+                            ui.label(
+                                RichText::new("密码仅用于本地密钥派生，不会发送到中继。")
+                                    .size(10.0)
+                                    .color(theme::text_low()),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            for (index, text) in
+                                ["端到端加密", "P2P 优先", "多显示器"].iter().enumerate()
+                            {
+                                if index > 0 {
+                                    ui.label(
+                                        RichText::new("·").size(9.0).color(theme::text_disabled()),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(*text).size(9.0).color(theme::text_disabled()),
+                                );
+                            }
+                        });
+                    });
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(right_w);
+                    glass::panel(ui, true, |ui| {
+                        ui.set_min_height(338.0);
+                        let (state_color, detail) = self.status_panel();
+                        let scanning = matches!(
+                            self.status,
+                            ControllerStatus::Stopped(_)
+                                | ControllerStatus::Connecting
+                                | ControllerStatus::WaitingPeer
+                                | ControllerStatus::Authenticating
+                                | ControllerStatus::Reconnecting { .. }
+                        );
+                        let (headline, pill_text) = status_headline(&self.status);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("连接状态")
+                                    .size(11.5)
+                                    .color(theme::text_mid()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                widgets::pill(ui, pill_text, state_color, true);
+                            });
+                        });
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            widgets::radar(ui, 122.0, state_color, scanning);
+                        });
+                        ui.add_space(4.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(headline)
+                                    .size(15.0)
+                                    .strong()
+                                    .color(theme::text_hi()),
+                            );
+                            ui.label(RichText::new(detail).size(10.5).color(theme::text_low()));
+                        });
+                        ui.add_space(14.0);
+                        widgets::divider(ui);
+                        ui.add_space(10.0);
+                        widgets::metric_row(
+                            ui,
+                            "传输路径",
+                            &compact_endpoint(&self.settings.relay_url),
+                            Some(theme::accent_violet()),
+                        );
+                        ui.add_space(4.0);
+                        widgets::metric_row(
+                            ui,
+                            "画面规格",
+                            &format!(
+                                "{}% · ≤ {}p",
+                                self.settings.quality, self.settings.max_width
+                            ),
+                            None,
+                        );
+                        ui.add_space(4.0);
+                        widgets::metric_row(ui, "设备名称", &self.settings.display_name, None);
+                        ui.add_space(12.0);
+                        egui::Frame::new()
+                            .fill(theme::glass_fill(false))
+                            .corner_radius(9)
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::icon(ui, icons::Icon::Keyboard, 12.0, theme::text_low());
+                                    ui.label(
+                                        RichText::new(
+                                            "连接后键鼠直接接管远端 · Ctrl+Alt+Shift+Q 快速断开",
+                                        )
+                                        .size(9.5)
+                                        .color(theme::text_low()),
+                                    );
+                                });
+                            });
+                    });
+                },
+            );
+        });
+        ui.add_space(14.0);
+        let chip_gap = 12.0;
+        let chip_width = ((ui.available_width() - chip_gap * 2.0) / 3.0).max(160.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = chip_gap;
+            widgets::capability_chip(
+                ui,
+                icons::Icon::Lock,
+                "端到端私密通道",
+                "Noise XX · ChaCha20-Poly1305",
+                chip_width,
+            );
+            widgets::capability_chip(
+                ui,
+                icons::Icon::Network,
+                "直连优先",
+                "P2P 可用时自动绕过中继",
+                chip_width,
+            );
+            widgets::capability_chip(
+                ui,
+                icons::Icon::Spark,
+                match self.settings.ui_skin {
+                    UiSkin::StarMist => "星雾玻璃界面",
+                    UiSkin::FrostGlass => "霜镜科技界面",
+                },
+                match self.settings.ui_skin {
+                    UiSkin::StarMist => "可切换云母与纯色回退",
+                    UiSkin::FrostGlass => "透明磨砂 · 精密网格 · 可切回星雾",
+                },
+                chip_width,
+            );
+        });
+        if !self.notices.is_empty() {
+            ui.add_space(10.0);
+            self.notice_list(ui);
+        }
+    }
+
+    fn share_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        widgets::section_label(ui, "HOST SESSION · 本机共享");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("共享本机屏幕")
+                        .size(30.0)
+                        .strong()
+                        .color(theme::text_hi()),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("只在本次共享期间授权屏幕访问，随时可以停止。")
+                        .size(13.0)
+                        .color(theme::text_low()),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (color, text) = if self.share_running {
+                    (theme::success(), "正在共享")
+                } else {
+                    (theme::text_mid(), "本机待机")
+                };
+                widgets::pill(ui, text, color, true);
+            });
+        });
+        ui.add_space(18.0);
+
+        let total = ui.available_width();
+        let gap = 18.0;
+        let left_w = ((total - gap) * 0.56).max(360.0);
+        let right_w = (total - gap - left_w).max(300.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(left_w);
+                    glass::panel(ui, false, |ui| {
+                        ui.set_min_height(392.0);
+                        ui.horizontal(|ui| {
+                            widgets::step_badge(ui, "01");
+                            ui.add_space(2.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("本次会话").size(15.0).strong());
+                                ui.label(
+                                    RichText::new("会话码和密码只对本次共享有效")
+                                        .size(10.5)
+                                        .color(theme::text_low()),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (color, text) = if self.share_running {
+                                    (theme::success(), "运行中")
+                                } else {
+                                    (theme::text_mid(), "尚未启动")
+                                };
+                                widgets::pill(ui, text, color, true);
+                            });
+                        });
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("会话码").size(11.5).color(theme::text_mid()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("SHARE THIS CODE")
+                                        .size(8.5)
+                                        .color(theme::text_disabled()),
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let groups = code_groups(&self.share_code);
+                        let code_gap = 10.0;
+                        let block_w =
+                            ((ui.available_width() - code_gap * 2.0) / 3.0).max(80.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = code_gap;
+                            for (index, group) in groups.iter().enumerate() {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(block_w, 58.0),
+                                    Sense::click(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    12.0,
+                                        theme::input_fill(),
+                                );
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    12.0,
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if self.share_running {
+                                            Color32::from_rgba_unmultiplied(
+                                                theme::success().r(),
+                                                theme::success().g(),
+                                                theme::success().b(),
+                                                55,
+                                            )
+                                        } else {
+                                            theme::glass_stroke()
+                                        },
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    group,
+                                    FontId::monospace(21.0),
+                                    theme::accent_ice(),
+                                );
+                                if index + 1 < groups.len() {
+                                    // gap is handled by item spacing
+                                }
+                            }
+                        });
+                        ui.add_space(13.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
+                                    .on_hover_text("复制密码")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(self.share_password.clone());
+                                    self.push_notice("密码已复制".into(), theme::success());
+                                }
+                                if widgets::icon_button(ui, icons::Icon::Eye, 28.0)
+                                    .on_hover_text("显示 / 隐藏密码")
+                                    .clicked()
+                                {
+                                    self.show_share_password = !self.show_share_password;
+                                }
+                                let masked =
+                                    self.mask_secrets || !self.show_share_password;
+                                let display = if masked {
+                                    "••••••••••••".to_string()
+                                } else {
+                                    self.share_password.clone()
+                                };
+                                ui.label(
+                                    RichText::new(display)
+                                        .font(FontId::monospace(17.0))
+                                        .color(theme::text_hi()),
+                                );
+                            });
+                        });
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            let available = ui.available_width();
+                            let primary_width = available * 0.62;
+                            if self.share_running {
+                                if widgets::danger_button(
+                                    ui,
+                                    "停止共享",
+                                    primary_width,
+                                    42.0,
+                                )
+                                .clicked()
+                                {
+                                    self.stop_host();
+                                }
+                            } else if widgets::primary_button(
+                                ui,
+                                "启动被控",
+                                primary_width,
+                                42.0,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.start_host();
+                            }
+                            ui.add_space(2.0);
+                            if widgets::secondary_button(
+                                ui,
+                                "重新生成",
+                                ui.available_width(),
+                                42.0,
+                            )
+                            .clicked()
+                            {
+                                if self.share_running {
+                                    self.stop_host();
+                                }
+                                self.share_code = generate_session_code();
+                                replace_secret(
+                                    &mut self.share_password,
+                                    generate_password(),
+                                );
+                                self.share_message =
+                                    "已生成新会话码，请重新启动共享。".into();
+                            }
+                        });
+                        ui.add_space(14.0);
+                        paint_path_visual(ui, self.share_running);
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "重新生成会立即停止当前共享，并要求对方重新连接。",
+                            )
+                            .size(9.5)
+                            .color(theme::text_disabled()),
+                        );
+                    });
+                },
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(right_w);
+                    glass::panel(ui, true, |ui| {
+                        ui.set_min_height(392.0);
+                        ui.horizontal(|ui| {
+                            icons::icon(
+                                ui,
+                                icons::Icon::Sliders,
+                                14.0,
+                                theme::accent(),
+                            );
+                            ui.label(RichText::new("共享选项").size(15.0).strong());
+                        });
+                        ui.add_space(14.0);
+                        if widgets::option_row(
+                            ui,
+                            "允许远程键鼠",
+                            "对方可操作鼠标与键盘",
+                            &mut self.settings.allow_input,
+                        ) {
+                            self.schedule_save();
+                        }
+                        ui.add_space(8.0);
+                        if widgets::option_row(
+                            ui,
+                            "剪贴板文本同步",
+                            "仅 UTF-8 文本，单次上限 12 KiB（默认关闭）",
+                            &mut self.settings.allow_clipboard_text,
+                        ) {
+                            self.schedule_save();
+                        }
+                        ui.add_space(8.0);
+                        if widgets::option_row(
+                            ui,
+                            "允许文件互传",
+                            "仅在本次会话内生效（默认关闭）",
+                            &mut self.settings.allow_file_transfer,
+                        ) {
+                            self.schedule_save();
+                        }
+                        ui.add_space(12.0);
+                        widgets::divider(ui);
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("平台提示")
+                                .size(9.5)
+                                .color(theme::text_disabled()),
+                        );
+                        for line in platform_notes() {
+                            ui.label(
+                                RichText::new(format!("· {line}"))
+                                    .size(9.5)
+                                    .color(theme::text_low()),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        let state_color = match self.host_status {
+                            Some(HostStatus::Connected { .. }) => theme::success(),
+                            Some(HostStatus::Error(_)) => theme::danger(),
+                            _ => theme::warning(),
+                        };
+                        ui.label(
+                            RichText::new(&self.share_message)
+                                .size(10.0)
+                                .color(state_color),
+                        );
+                        ui.add_space(10.0);
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(
+                                theme::warning().r(),
+                                theme::warning().g(),
+                                theme::warning().b(),
+                                14,
+                            ))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    theme::warning().r(),
+                                    theme::warning().g(),
+                                    theme::warning().b(),
+                                    34,
+                                ),
+                            ))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(11, 9))
+                            .show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    icons::icon(
+                                        ui,
+                                        icons::Icon::Info,
+                                        13.0,
+                                        theme::warning(),
+                                    );
+                                    ui.label(
+                                        RichText::new(
+                                            "屏幕共享仅在点击「启动被控」后开始。任务栏与系统通知可能被对方看到，请先整理桌面。",
+                                        )
+                                        .size(9.5)
+                                        .color(theme::warning()),
+                                    );
+                                });
+                            });
+                    });
+                },
+            );
+        });
+        ui.add_space(14.0);
+        egui::Frame::new()
+            .fill(theme::glass_fill(false))
+            .stroke(Stroke::new(1.0_f32, theme::glass_stroke_soft()))
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(14, 9))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icons::icon(ui, icons::Icon::Shield, 14.0, theme::accent());
+                    ui.label(
+                        RichText::new(
+                            "零信任默认值：键鼠共享默认开启，剪贴板与文件互传默认关闭；所有改动在下次启动共享时生效。",
+                        )
+                        .size(10.0)
+                        .color(theme::text_low()),
+                    );
+                });
+            });
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("设置")
+                    .size(30.0)
+                    .strong()
+                    .color(theme::text_hi()),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("这些设置只保存在本机，不会上传。")
+                    .size(13.0)
+                    .color(theme::text_low()),
+            );
+        });
+        ui.add_space(14.0);
+        let content_height = (ui.available_height() - 52.0).max(240.0);
+        egui::ScrollArea::vertical()
+            .max_height(content_height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let total = ui.available_width();
+                let gap = 16.0;
+                let left_w = ((total - gap) * 0.52).max(360.0);
+                let right_w = (total - gap - left_w).max(300.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(left_w);
+                            settings_group(ui, "网络与中继", icons::Icon::Globe, |ui| {
+                                if settings_text_row(
+                                    ui,
+                                    "中继地址",
+                                    "WebSocket 中继服务",
+                                    &mut self.settings.relay_url,
+                                    "ws://127.0.0.1:8765",
+                                    232.0,
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_text_row(
+                                    ui,
+                                    "P2P 服务",
+                                    "留空则仅使用中继",
+                                    &mut self.settings.p2p_server,
+                                    "1.2.3.4:8766",
+                                    232.0,
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_text_row(
+                                    ui,
+                                    "设备名称",
+                                    "显示给对方的名称",
+                                    &mut self.settings.display_name,
+                                    "DESKTOP-AURORA",
+                                    232.0,
+                                ) {
+                                    self.schedule_save();
+                                }
+                            });
+                            ui.add_space(10.0);
+                            settings_group(ui, "显示与性能", icons::Icon::Monitor, |ui| {
+                                if settings_row(ui, "画质", "JPEG 压缩质量", |ui| {
+                                    ui.spacing_mut().slider_width = 138.0;
+                                    ui.add(
+                                        egui::Slider::new(&mut self.settings.quality, 20..=92)
+                                            .suffix("%"),
+                                    )
+                                    .changed()
+                                }) {
+                                    self.schedule_save();
+                                    self.sync_quality();
+                                }
+                                if settings_row(ui, "最大宽度", "发送端缩放上限", |ui| {
+                                    ui.spacing_mut().slider_width = 138.0;
+                                    ui.add(
+                                        egui::Slider::new(&mut self.settings.max_width, 480..=3840)
+                                            .suffix(" px"),
+                                    )
+                                    .changed()
+                                }) {
+                                    self.schedule_save();
+                                    self.sync_quality();
+                                }
+                                if settings_row(
+                                    ui,
+                                    "目标帧率",
+                                    "远端画面的刷新上限",
+                                    |ui| {
+                                        ui.spacing_mut().slider_width = 138.0;
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.settings.target_fps,
+                                                1..=30,
+                                            )
+                                            .suffix(" fps"),
+                                        )
+                                        .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                    self.sync_quality();
+                                }
+                            });
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(right_w);
+                            settings_group(ui, "文件与剪贴板", icons::Icon::Folder, |ui| {
+                                if settings_row(
+                                    ui,
+                                    "文件传输",
+                                    "允许与被控端互传文件",
+                                    |ui| {
+                                        widgets::toggle(ui, &mut self.settings.allow_file_transfer)
+                                            .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_text_row(
+                                    ui,
+                                    "接收目录",
+                                    "接收文件的保存位置",
+                                    &mut self.settings.file_download_dir,
+                                    "下载目录",
+                                    232.0,
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_text_row(
+                                    ui,
+                                    "共享目录",
+                                    "可被对方下载的目录，留空则关闭",
+                                    &mut self.settings.file_share_dir,
+                                    "可选",
+                                    232.0,
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_row(
+                                    ui,
+                                    "接收配额",
+                                    "接收目录总量上限",
+                                    |ui| {
+                                        ui.spacing_mut().slider_width = 138.0;
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.settings.file_receive_quota_gb,
+                                                1..=1024,
+                                            )
+                                            .suffix(" GB"),
+                                        )
+                                        .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_row(
+                                    ui,
+                                    "剪贴板文本同步",
+                                    "默认关闭，重连后生效",
+                                    |ui| {
+                                        widgets::toggle(ui, &mut self.settings.allow_clipboard_text)
+                                            .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                }
+                            });
+                            ui.add_space(10.0);
+                            settings_group(ui, "界面与系统", icons::Icon::Spark, |ui| {
+                                if settings_row(
+                                    ui,
+                                    "界面风格",
+                                    "星雾玻璃 / 霜镜科技",
+                                    |ui| {
+                                        widgets::skin_selector(
+                                            ui,
+                                            &mut self.settings.ui_skin,
+                                            false,
+                                        )
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_row(
+                                    ui,
+                                    "窗口材质",
+                                    "星雾 / 云母 / 纯色",
+                                    |ui| {
+                                        widgets::material_selector(
+                                            ui,
+                                            &mut self.settings.ui_material,
+                                        )
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_row(
+                                    ui,
+                                    "断线重连",
+                                    "连接中断后自动重试",
+                                    |ui| {
+                                        widgets::toggle(ui, &mut self.settings.auto_reconnect)
+                                            .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                }
+                            });
+                            ui.add_space(10.0);
+                            settings_group(ui, "后台与窗口", icons::Icon::Globe, |ui| {
+                                if settings_row(
+                                    ui,
+                                    "后台运行",
+                                    "关闭窗口时隐藏到后台；关闭此选项则关闭窗口时先确认",
+                                    |ui| {
+                                        widgets::toggle(ui, &mut self.settings.run_in_background)
+                                            .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                    self.sync_background_runtime();
+                                }
+                                if settings_row(
+                                    ui,
+                                    "浏览器 UI",
+                                    "仅监听 127.0.0.1，可不用客户端窗口直接使用",
+                                    |ui| {
+                                        widgets::toggle(ui, &mut self.settings.web_ui_enabled)
+                                            .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                    self.sync_background_runtime();
+                                }
+                                if settings_row(
+                                    ui,
+                                    "浏览器端口",
+                                    "修改后自动重启本地浏览器服务",
+                                    |ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.settings.web_ui_port)
+                                                .range(1024..=65535)
+                                                .speed(1.0),
+                                        )
+                                        .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_text_row(
+                                    ui,
+                                    "召唤快捷键",
+                                    "全局显示或隐藏客户端窗口",
+                                    &mut self.settings.global_hotkey,
+                                    "Ctrl+Alt+Shift+A",
+                                    138.0,
+                                ) {
+                                    self.schedule_save();
+                                }
+                                let runtime = self.background_runtime.status();
+                                ui.add_space(5.0);
+                                let web_state = if let Some(url) = &runtime.web_ui_url {
+                                    format!("浏览器 UI 可用：{url}")
+                                } else if let Some(error) = &runtime.web_ui_error {
+                                    format!("浏览器 UI 未启动：{error}")
+                                } else {
+                                    "浏览器 UI 已关闭".into()
+                                };
+                                ui.label(
+                                    RichText::new(web_state)
+                                        .size(9.0)
+                                        .color(theme::text_low()),
+                                );
+                                if let Some(error) = &runtime.hotkey_error {
+                                    ui.label(
+                                        RichText::new(format!("快捷键：{error}"))
+                                            .size(9.0)
+                                            .color(theme::warning()),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "快捷键已生效：{}",
+                                            runtime.global_hotkey
+                                        ))
+                                        .size(9.0)
+                                        .color(theme::text_low()),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                let button_width =
+                                    ((ui.available_width() - 8.0) / 2.0).max(96.0);
+                                ui.horizontal(|ui| {
+                                    if widgets::secondary_button(
+                                        ui,
+                                        "打开浏览器 UI",
+                                        button_width,
+                                        32.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.open_browser_ui();
+                                    }
+                                    if widgets::secondary_button(
+                                        ui,
+                                        "隐藏到后台",
+                                        button_width,
+                                        32.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.hide_native_window(ui.ctx());
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                if widgets::danger_button(
+                                    ui,
+                                    "彻底退出 Aurora Desk",
+                                    0.0,
+                                    32.0,
+                                )
+                                .clicked()
+                                {
+                                    self.quit_confirm_open = true;
+                                }
+                                ui.label(
+                                    RichText::new(
+                                        "关闭标签页或隐藏窗口都不会结束进程；只有这里的彻底退出或浏览器 UI 的彻底退出会结束进程。",
+                                    )
+                                    .size(8.5)
+                                    .color(theme::text_disabled()),
+                                );
+                            });
+                        },
+                    );
+                });
+            });
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(theme::top_bar_fill())
+            .stroke(Stroke::new(1.0_f32, theme::glass_stroke_soft()))
+            .corner_radius(11)
+            .inner_margin(Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (dot, text) = if self.settings_dirty_since.is_some() {
+                        (theme::warning(), "正在自动保存…")
+                    } else {
+                        (theme::success(), "所有更改已自动保存")
+                    };
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(rect.center(), 3.0, dot);
+                    ui.label(RichText::new(text).size(10.0).color(theme::text_low()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::secondary_button(ui, "保存设置", 96.0, 30.0).clicked() {
+                            self.save_settings_now();
+                            self.push_notice("设置已保存".into(), theme::success());
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "设置仅保存在本机 · v{} · 协议 v{}",
+                                env!("CARGO_PKG_VERSION"),
+                                aurora_proto::PROTOCOL_VERSION
+                            ))
+                            .size(9.0)
+                            .color(theme::text_disabled()),
+                        );
+                    });
+                });
+            });
+    }
+
     fn remote_session_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(2.0);
+        let (host, os) = match &self.status {
+            ControllerStatus::Connected { host, os, .. } => (host.clone(), os.clone()),
+            _ => ("远端设备".to_string(), String::new()),
+        };
+        let p2p_active = self
+            .transport
+            .as_ref()
+            .map(|transport| transport.p2p_active)
+            .unwrap_or(false);
+        egui::Frame::new()
+            .fill(theme::top_bar_fill())
+            .stroke(Stroke::new(1.0_f32, theme::glass_stroke_soft()))
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(14, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(30.0);
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot.center(), 4.0, theme::success());
+                    ui.label(
+                        RichText::new("远端会话")
+                            .size(12.5)
+                            .strong()
+                            .color(theme::text_hi()),
+                    );
+                    ui.label(
+                        RichText::new(format!("{host} · {os}"))
+                            .size(10.5)
+                            .color(theme::text_low()),
+                    );
+                    widgets::pill(
+                        ui,
+                        if p2p_active {
+                            "P2P · 端到端加密"
+                        } else {
+                            "中继 · 端到端加密"
+                        },
+                        if p2p_active {
+                            theme::success()
+                        } else {
+                            theme::accent_violet()
+                        },
+                        true,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::danger_button(ui, "断开", 74.0, 30.0).clicked() {
+                            self.disconnect();
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{}×{} · {:.0} fps · {}",
+                                self.remote.size[0],
+                                self.remote.size[1],
+                                self.remote.fps_estimate,
+                                self.remote
+                                    .latency_ms
+                                    .map(|ms| format!("{ms} ms"))
+                                    .unwrap_or_else(|| "-- ms".into())
+                            ))
+                            .font(FontId::monospace(10.0))
+                            .color(theme::text_mid()),
+                        );
+                        if !self.remote.remote_monitors.is_empty() {
+                            let current = self
+                                .current_monitor()
+                                .map(|monitor| format!("显示器 {}", monitor.id))
+                                .unwrap_or_else(|| "显示器".into());
+                            egui::ComboBox::from_id_salt("top-monitor-picker")
+                                .selected_text(RichText::new(current).size(10.0))
+                                .width(94.0)
+                                .show_ui(ui, |ui| {
+                                    let monitors = self.remote.remote_monitors.clone();
+                                    for monitor in monitors {
+                                        let label = format!(
+                                            "显示器 {} · {}×{}",
+                                            monitor.id, monitor.width, monitor.height
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                self.remote.command_monitor == monitor.id,
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.remote.command_monitor = monitor.id;
+                                            let update = aurora_proto::QualityUpdate {
+                                                quality: self.settings.quality,
+                                                max_width: self.settings.max_width,
+                                                target_fps: self.settings.target_fps,
+                                                monitor_id: Some(monitor.id),
+                                            };
+                                            self.command(ControllerCommand::SetQuality(update));
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                });
+            });
+        ui.add_space(8.0);
+        let available = ui.available_size();
+        let canvas_size = Vec2::new(available.x, (available.y - 6.0).max(200.0));
+        let (canvas, response) = ui.allocate_exact_size(canvas_size, Sense::click_and_drag());
+        ui.painter()
+            .rect_filled(canvas, 14.0, theme::tokens().space_base);
+        ui.painter().rect_stroke(
+            canvas,
+            14.0,
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(
+                    theme::accent().r(),
+                    theme::accent().g(),
+                    theme::accent().b(),
+                    26,
+                ),
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let image_rect = if let Some(texture) = &self.remote.texture {
+            let size = texture.size_vec2();
+            let scale = (canvas.width() / size.x)
+                .min(canvas.height() / size.y)
+                .min(1.0);
+            let display = size * scale;
+            let rect = Rect::from_center_size(canvas.center(), display);
+            ui.put(rect, egui::Image::new(texture).fit_to_exact_size(display));
+            rect
+        } else {
+            let center = canvas.center();
+            ui.painter()
+                .circle_stroke(center, 32.0, Stroke::new(1.5_f32, theme::accent_dark()));
+            ui.painter().text(
+                center,
+                Align2::CENTER_CENTER,
+                "等待远端画面…",
+                FontId::proportional(14.0),
+                theme::text_low(),
+            );
+            canvas
+        };
+
+        let hud_left = Rect::from_min_size(
+            canvas.left_top() + Vec2::new(14.0, 14.0),
+            Vec2::new(238.0, 52.0),
+        );
+        let hud_right = Rect::from_min_size(
+            egui::pos2(canvas.right() - 14.0 - 268.0, canvas.top() + 14.0),
+            Vec2::new(268.0, 52.0),
+        );
+        paint_hud_panel(ui, hud_left);
+        paint_hud_panel(ui, hud_right);
+        icons::paint(
+            ui.painter(),
+            Rect::from_min_size(
+                hud_left.left_top() + Vec2::new(12.0, 16.0),
+                Vec2::splat(15.0),
+            ),
+            icons::Icon::Keyboard,
+            theme::accent(),
+            1.4,
+        );
+        ui.painter().text(
+            hud_left.left_top() + Vec2::new(34.0, 11.0),
+            Align2::LEFT_TOP,
+            "键鼠已接管",
+            FontId::proportional(11.0),
+            theme::text_hi(),
+        );
+        ui.painter().text(
+            hud_left.left_top() + Vec2::new(34.0, 28.0),
+            Align2::LEFT_TOP,
+            "Ctrl+Alt+Shift+Q 快速断开",
+            FontId::proportional(9.0),
+            theme::text_low(),
+        );
+        icons::paint(
+            ui.painter(),
+            Rect::from_min_size(
+                hud_right.left_top() + Vec2::new(12.0, 16.0),
+                Vec2::splat(15.0),
+            ),
+            icons::Icon::Network,
+            if p2p_active {
+                theme::success()
+            } else {
+                theme::accent_violet()
+            },
+            1.4,
+        );
+        ui.painter().text(
+            hud_right.left_top() + Vec2::new(34.0, 11.0),
+            Align2::LEFT_TOP,
+            if p2p_active {
+                "P2P 直连"
+            } else {
+                "加密中继"
+            },
+            FontId::proportional(11.0),
+            if p2p_active {
+                theme::success()
+            } else {
+                theme::accent_violet()
+            },
+        );
+        ui.painter().text(
+            hud_right.left_top() + Vec2::new(34.0, 28.0),
+            Align2::LEFT_TOP,
+            format!(
+                "{} ms · {:.1} Mbps · JPEG {} KiB",
+                self.remote
+                    .latency_ms
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "--".into()),
+                self.remote.bandwidth_kbps / 1000.0,
+                self.remote.jpeg_bytes / 1024
+            ),
+            FontId::monospace(9.0),
+            theme::text_low(),
+        );
+
+        let dock_width = (canvas.width() - 60.0).min(760.0);
+        let dock = Rect::from_center_size(
+            egui::pos2(canvas.center().x, canvas.bottom() - 34.0),
+            Vec2::new(dock_width, 44.0),
+        );
+        paint_hud_panel(ui, dock);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(dock.shrink2(Vec2::new(10.0, 6.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 1.0;
+                if !self.remote.remote_monitors.is_empty() {
+                    let current = self
+                        .current_monitor()
+                        .map(|monitor| format!("显示器 {}", monitor.id))
+                        .unwrap_or_else(|| "显示器".into());
+                    egui::ComboBox::from_id_salt("dock-monitor-picker")
+                        .selected_text(RichText::new(current).size(10.0))
+                        .width(88.0)
+                        .show_ui(ui, |ui| {
+                            let monitors = self.remote.remote_monitors.clone();
+                            for monitor in monitors {
+                                let label = format!(
+                                    "显示器 {} · {}×{}",
+                                    monitor.id, monitor.width, monitor.height
+                                );
+                                if ui
+                                    .selectable_label(
+                                        self.remote.command_monitor == monitor.id,
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    self.remote.command_monitor = monitor.id;
+                                    let update = aurora_proto::QualityUpdate {
+                                        quality: self.settings.quality,
+                                        max_width: self.settings.max_width,
+                                        target_fps: self.settings.target_fps,
+                                        monitor_id: Some(monitor.id),
+                                    };
+                                    self.command(ControllerCommand::SetQuality(update));
+                                }
+                            }
+                        });
+                }
+                if widgets::icon_text_button(ui, icons::Icon::Keyboard, "键鼠", 30.0).clicked() {
+                    self.push_notice("键鼠已由当前窗口接管".into(), theme::success());
+                }
+                if widgets::icon_text_button(ui, icons::Icon::Clipboard, "剪贴板", 30.0).clicked()
+                {
+                    self.push_notice(
+                        if self.settings.allow_clipboard_text {
+                            "剪贴板文本同步已开启".into()
+                        } else {
+                            "剪贴板同步已在设置中关闭".into()
+                        },
+                        if self.settings.allow_clipboard_text {
+                            theme::success()
+                        } else {
+                            theme::warning()
+                        },
+                    );
+                }
+                if widgets::icon_text_button(ui, icons::Icon::File, "文件", 30.0).clicked() {
+                    self.file_window_open = true;
+                }
+                if widgets::icon_text_button(ui, icons::Icon::Refresh, "关键帧", 30.0).clicked()
+                {
+                    self.command(ControllerCommand::RequestKeyframe);
+                }
+                if widgets::icon_text_button(ui, icons::Icon::Sliders, "设置", 30.0).clicked() {
+                    self.page = Page::Settings;
+                }
+            },
+        );
+        if response.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        self.handle_input(ctx, image_rect, &[hud_left, hud_right, dock]);
+    }
+
+    fn file_window(&mut self, ctx: &egui::Context) {
+        if !self.status.is_live() {
+            self.file_window_open = false;
+            return;
+        }
+        let mut open = self.file_window_open;
+        let frame = Frame::new()
+            .fill(theme::modal_fill())
+            .stroke(Stroke::new(1.0_f32, theme::glass_stroke()))
+            .corner_radius(theme::radius_modal())
+            .inner_margin(Margin::same(18))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 30],
+                blur: 100,
+                spread: 0,
+                color: Color32::from_black_alpha(168),
+            });
+        egui::Window::new("文件传输")
+            .open(&mut open)
+            .default_width(600.0)
+            .min_width(520.0)
+            .resizable(true)
+            .frame(frame)
+            .show(ctx, |ui| {
+                if !self.settings.allow_file_transfer {
+                    ui.label(
+                        RichText::new("文件传输已在「设置」中关闭；启用后重连生效。")
+                            .size(11.0)
+                            .color(theme::warning()),
+                    );
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    icons::icon(ui, icons::Icon::Lock, 13.0, theme::success());
+                    ui.label(
+                        RichText::new(
+                            "文件内容经当前 Noise 会话加密，单文件上限 4 GiB；被控端需启用接收或共享目录。",
+                        )
+                        .size(10.0)
+                        .color(theme::text_low()),
+                    );
+                });
+                ui.add_space(12.0);
+                ui.label(RichText::new("发送本机文件").size(13.0).strong());
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(theme::input_fill())
+                    .stroke(Stroke::new(1.0_f32, theme::glass_stroke_soft()))
+                    .corner_radius(12)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 94.0).max(240.0);
+                            widgets::text_input(
+                                ui,
+                                &mut self.file_upload_path,
+                                "本机文件完整路径",
+                                width,
+                                FontId::proportional(11.5),
+                                false,
+                            );
+                            if widgets::primary_button(
+                                ui,
+                                "发送",
+                                84.0,
+                                36.0,
+                                !self.file_upload_path.trim().is_empty(),
+                            )
+                            .clicked()
+                            {
+                                self.command(ControllerCommand::FileUpload(
+                                    std::path::PathBuf::from(self.file_upload_path.trim()),
+                                ));
+                            }
+                        });
+                    });
+                ui.add_space(14.0);
+                ui.label(RichText::new("来自被控端的文件").size(13.0).strong());
+                ui.add_space(4.0);
+                if self.file_offers.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "暂无文件提议。被控端以 --share-dir 启动后，文件会出现在这里。",
+                        )
+                        .size(10.0)
+                        .color(theme::text_low()),
+                    );
+                } else {
+                    let offers = self.file_offers.clone();
+                    for offer in offers {
+                        egui::Frame::new()
+                            .fill(theme::glass_fill(false))
+                            .corner_radius(9)
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    icons::icon(
+                                        ui,
+                                        icons::Icon::File,
+                                        13.0,
+                                        theme::text_low(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            offer.name,
+                                            human_size(offer.size)
+                                        ))
+                                        .size(11.0),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if widgets::secondary_button(
+                                                ui, "拒绝", 54.0, 26.0,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.command(
+                                                    ControllerCommand::FileCancel {
+                                                        transfer_id: offer.transfer_id,
+                                                    },
+                                                );
+                                                self.file_offers.retain(|item| {
+                                                    item.transfer_id != offer.transfer_id
+                                                });
+                                            }
+                                            if widgets::primary_button(
+                                                ui, "接收", 64.0, 26.0, true,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.command(
+                                                    ControllerCommand::FileAccept {
+                                                        transfer_id: offer.transfer_id,
+                                                    },
+                                                );
+                                                self.file_offers.retain(|item| {
+                                                    item.transfer_id != offer.transfer_id
+                                                });
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                }
+                ui.add_space(12.0);
+                ui.label(RichText::new("传输记录").size(13.0).strong());
+                if self.file_transfers.is_empty() {
+                    ui.label(
+                        RichText::new("暂无传输")
+                            .size(10.0)
+                            .color(theme::text_low()),
+                    );
+                }
+                for transfer in &self.file_transfers {
+                    let arrow = match transfer.direction {
+                        FileDirection::Upload => "↑ 发送",
+                        FileDirection::Download => "↓ 接收",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} {}", arrow, transfer.name))
+                                .size(11.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let color = if transfer.status == "已完成" {
+                                theme::success()
+                            } else if transfer.status.starts_with("失败") {
+                                theme::danger()
+                            } else {
+                                theme::text_mid()
+                            };
+                            ui.label(
+                                RichText::new(&transfer.status).size(10.0).color(color),
+                            );
+                        });
+                    });
+                    if transfer.total > 0 {
+                        let fraction =
+                            (transfer.transferred as f32 / transfer.total as f32)
+                                .clamp(0.0, 1.0);
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 14.0),
+                            Sense::hover(),
+                        );
+                        let bar = Rect::from_min_size(
+                            egui::pos2(rect.left(), rect.center().y - 2.0),
+                            Vec2::new(rect.width(), 4.0),
+                        );
+                        ui.painter().rect_filled(
+                            bar,
+                            99.0,
+                            theme::glass_fill(true),
+                        );
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                bar.left_top(),
+                                Vec2::new(bar.width() * fraction, 4.0),
+                            ),
+                            99.0,
+                            theme::accent(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {}",
+                                human_size(transfer.transferred),
+                                human_size(transfer.total)
+                            ))
+                            .font(FontId::monospace(9.0))
+                            .color(theme::text_low()),
+                        );
+                    }
+                }
+                ui.add_space(10.0);
+                widgets::divider(ui);
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("当前传输使用与画面相同的端到端加密通道。")
+                        .size(9.0)
+                        .color(theme::text_disabled()),
+                );
+            });
+        self.file_window_open = open;
+    }
+
+    #[allow(dead_code)]
+    fn remote_session_page_legacy(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.status.label()).size(15.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let disconnect =
-                    egui::Button::new(RichText::new("断开").size(13.0).color(theme::DANGER))
+                    egui::Button::new(RichText::new("断开").size(13.0).color(theme::danger()))
                         .fill(Color32::from_rgb(42, 24, 30))
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(86, 44, 52)))
                         .corner_radius(8);
@@ -945,7 +3023,7 @@ impl AuroraApp {
                             .unwrap_or_else(|| "-- ms".into())
                     ))
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::text_mid()),
                 );
             });
         });
@@ -969,20 +3047,20 @@ impl AuroraApp {
         } else {
             let center = canvas.center();
             ui.painter()
-                .circle_stroke(center, 30.0, Stroke::new(2.0_f32, theme::ACCENT_DARK));
+                .circle_stroke(center, 30.0, Stroke::new(2.0_f32, theme::accent_dark()));
             ui.painter().text(
                 center,
                 Align2::CENTER_CENTER,
                 "等待画面…",
                 FontId::proportional(15.0),
-                theme::MUTED,
+                theme::text_mid(),
             );
             canvas
         };
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        self.handle_input(ctx, image_rect);
+        self.handle_input(ctx, image_rect, &[]);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
@@ -992,13 +3070,13 @@ impl AuroraApp {
                     self.remote.bandwidth_kbps / 1000.0
                 ))
                 .size(11.0)
-                .color(theme::MUTED),
+                .color(theme::text_mid()),
             );
             ui.separator();
             ui.label(
                 RichText::new("鼠标/键盘已接管")
                     .size(11.0)
-                    .color(theme::TEAL),
+                    .color(theme::success()),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("请求关键帧").clicked() {
@@ -1011,7 +3089,8 @@ impl AuroraApp {
         });
     }
 
-    fn file_window(&mut self, ctx: &egui::Context) {
+    #[allow(dead_code)]
+    fn file_window_legacy(&mut self, ctx: &egui::Context) {
         if !self.status.is_live() {
             self.file_window_open = false;
             return;
@@ -1026,7 +3105,7 @@ impl AuroraApp {
                     ui.label(
                         RichText::new("文件传输已在「设置」中关闭；启用后重连生效。")
                             .size(12.0)
-                            .color(theme::WARN),
+                            .color(theme::warning()),
                     );
                     return;
                 }
@@ -1035,7 +3114,7 @@ impl AuroraApp {
                         "文件内容经当前 Noise 会话加密，单文件上限 4 GiB；被控端需启用文件接收或共享目录。",
                     )
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::text_mid()),
                 );
                 ui.add_space(8.0);
                 ui.label(RichText::new("发送本机文件").size(13.0).strong());
@@ -1064,7 +3143,7 @@ impl AuroraApp {
                             "暂无文件提议。被控端以 --share-dir 启动后，文件会出现在这里。",
                         )
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::text_mid()),
                     );
                 } else {
                     let offers = self.file_offers.clone();
@@ -1094,7 +3173,7 @@ impl AuroraApp {
                 ui.separator();
                 ui.label(RichText::new("传输记录").size(13.0).strong());
                 if self.file_transfers.is_empty() {
-                    ui.label(RichText::new("暂无传输").size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("暂无传输").size(11.0).color(theme::text_mid()));
                 }
                 for transfer in &self.file_transfers {
                     let arrow = match transfer.direction {
@@ -1105,11 +3184,11 @@ impl AuroraApp {
                         ui.label(RichText::new(format!("{} {}", arrow, transfer.name)).size(12.0));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let color = if transfer.status == "已完成" {
-                                theme::TEAL
+                                theme::success()
                             } else if transfer.status.starts_with("失败") {
-                                theme::DANGER
+                                theme::danger()
                             } else {
-                                theme::MUTED
+                                theme::text_mid()
                             };
                             ui.label(RichText::new(&transfer.status).size(11.0).color(color));
                         });
@@ -1132,33 +3211,34 @@ impl AuroraApp {
         self.file_window_open = open;
     }
 
-    fn share_page(&mut self, ui: &mut egui::Ui) {
+    #[allow(dead_code)]
+    fn share_page_legacy(&mut self, ui: &mut egui::Ui) {
         ui.add_space(12.0);
         ui.label(RichText::new("允许远程控制").size(28.0).strong());
         ui.add_space(4.0);
         ui.label(
             RichText::new("启动后可让另一台设备通过会话码和密码查看并控制本机屏幕。")
                 .size(13.0)
-                .color(theme::MUTED),
+                .color(theme::text_mid()),
         );
         ui.add_space(20.0);
         ui.columns(2, |columns| {
             Frame::new()
-                .fill(theme::PANEL)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .fill(theme::panel())
+                .stroke(Stroke::new(1.0_f32, theme::border()))
                 .corner_radius(16)
                 .inner_margin(24)
                 .show(&mut columns[0], |ui| {
-                    ui.label(RichText::new("本次会话").size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("本次会话").size(12.0).color(theme::text_mid()));
                     ui.add_space(10.0);
-                    ui.label(RichText::new("会话码").size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("会话码").size(11.0).color(theme::text_mid()));
                     ui.label(
                         RichText::new(&self.share_code)
                             .font(FontId::monospace(30.0))
-                            .color(theme::TEXT),
+                            .color(theme::text_hi()),
                     );
                     ui.add_space(14.0);
-                    ui.label(RichText::new("密码").size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("密码").size(11.0).color(theme::text_mid()));
                     let password_display = if self.mask_secrets {
                         "••••••••••••".to_string()
                     } else {
@@ -1167,7 +3247,7 @@ impl AuroraApp {
                     ui.label(
                         RichText::new(password_display)
                             .font(FontId::monospace(22.0))
-                            .color(theme::TEAL),
+                            .color(theme::success()),
                     );
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
@@ -1177,7 +3257,7 @@ impl AuroraApp {
                                 self.share_code, self.share_password, self.settings.relay_url
                             );
                             ui.ctx().copy_text(text);
-                            self.push_notice("配对信息已复制".into(), theme::TEAL);
+                            self.push_notice("配对信息已复制".into(), theme::success());
                         }
                         if ui.button("重新生成").clicked() {
                             if self.share_running {
@@ -1190,12 +3270,12 @@ impl AuroraApp {
                     });
                 });
             Frame::new()
-                .fill(theme::PANEL)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .fill(theme::panel())
+                .stroke(Stroke::new(1.0_f32, theme::border()))
                 .corner_radius(16)
                 .inner_margin(24)
                 .show(&mut columns[1], |ui| {
-                    ui.label(RichText::new("共享选项").size(12.0).color(theme::MUTED));
+                    ui.label(RichText::new("共享选项").size(12.0).color(theme::text_mid()));
                     ui.add_space(10.0);
                     if ui
                         .checkbox(&mut self.settings.allow_input, "允许远程键鼠")
@@ -1220,22 +3300,22 @@ impl AuroraApp {
                             "剪贴板文本同步默认关闭；开启后重连生效，双向读写本机剪贴板。",
                         )
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::text_mid()),
                     );
                     ui.add_space(12.0);
-                    ui.label(RichText::new("平台提示").size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new("平台提示").size(11.0).color(theme::text_mid()));
                     for line in platform_notes() {
                         ui.label(
                             RichText::new(format!("· {line}"))
                                 .size(11.0)
-                                .color(theme::MUTED),
+                                .color(theme::text_mid()),
                         );
                     }
                     ui.add_space(14.0);
                     let state_color = match self.host_status {
-                        Some(HostStatus::Connected { .. }) => theme::TEAL,
-                        Some(HostStatus::Error(_)) => theme::DANGER,
-                        _ => theme::WARN,
+                        Some(HostStatus::Connected { .. }) => theme::success(),
+                        Some(HostStatus::Error(_)) => theme::danger(),
+                        _ => theme::warning(),
                     };
                     ui.label(
                         RichText::new(&self.share_message)
@@ -1252,9 +3332,9 @@ impl AuroraApp {
         };
         let button = egui::Button::new(RichText::new(text).size(14.0).strong())
             .fill(if self.share_running {
-                theme::CARD_HOVER
+                theme::card_hover()
             } else {
-                theme::ACCENT_DARK
+                theme::accent_dark()
             })
             .corner_radius(10)
             .min_size(Vec2::new(220.0, 42.0));
@@ -1267,19 +3347,20 @@ impl AuroraApp {
         }
     }
 
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
+    #[allow(dead_code)]
+    fn settings_page_legacy(&mut self, ui: &mut egui::Ui) {
         ui.add_space(12.0);
         ui.label(RichText::new("设置").size(28.0).strong());
         ui.add_space(4.0);
         ui.label(
             RichText::new("这些设置只保存在本机，不会上传。")
                 .size(13.0)
-                .color(theme::MUTED),
+                .color(theme::text_mid()),
         );
         ui.add_space(20.0);
         Frame::new()
-            .fill(theme::PANEL)
-            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .fill(theme::panel())
+            .stroke(Stroke::new(1.0_f32, theme::border()))
             .corner_radius(16)
             .inner_margin(24)
             .show(ui, |ui| {
@@ -1421,7 +3502,7 @@ impl AuroraApp {
             if ui.button("保存设置").clicked() {
                 self.settings.clamp();
                 self.settings.save();
-                self.push_notice("设置已保存".into(), theme::TEAL);
+                self.push_notice("设置已保存".into(), theme::success());
             }
             ui.label(
                 RichText::new(format!(
@@ -1430,32 +3511,57 @@ impl AuroraApp {
                     aurora_proto::PROTOCOL_VERSION
                 ))
                 .size(11.0)
-                .color(theme::MUTED),
+                .color(theme::text_mid()),
             );
         });
     }
 }
 
 impl eframe::App for AuroraApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.settings.ui_skin == UiSkin::FrostGlass {
+            // Let the Win11 Acrylic backdrop show through the frost texture.
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_window_state();
+        self.handle_close_request(ctx);
+        self.drain_background_commands(ctx);
+        if self.quit_requested {
+            return;
+        }
+        let mut appearance_changed = false;
+        if self.settings.ui_skin != self.applied_skin {
+            self.applied_skin = self.settings.ui_skin;
+            theme::set_active_skin_and_refresh(ctx, self.applied_skin);
+            self.schedule_save();
+            appearance_changed = true;
+        }
+        if self.settings.ui_material != self.applied_material {
+            self.applied_material = self.settings.ui_material;
+            self.schedule_save();
+            appearance_changed = true;
+        }
+        if appearance_changed {
+            if let Some(hwnd) = self.window_hwnd {
+                theme::set_window_material(hwnd, self.applied_material, self.applied_skin);
+            }
+        }
+        match self.settings.ui_skin {
+            UiSkin::StarMist => self
+                .star_mist_background
+                .paint(ctx, self.settings.ui_material),
+            UiSkin::FrostGlass => self.frost_background.paint(ctx, self.settings.ui_material),
+        }
         self.drain_events(ctx);
         self.poll_host();
-        if self.status.is_live() {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if matches!(
-            self.status,
-            ControllerStatus::Connecting
-                | ControllerStatus::WaitingPeer
-                | ControllerStatus::Authenticating
-                | ControllerStatus::Reconnecting { .. }
-        ) {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
         if let Some(dirty) = self.settings_dirty_since {
             if dirty.elapsed() > Duration::from_millis(700) {
-                self.settings.clamp();
-                self.settings.save();
-                self.settings_dirty_since = None;
+                self.save_settings_now();
             }
         }
         if ctx.input(|input| {
@@ -1468,24 +3574,70 @@ impl eframe::App for AuroraApp {
         }
 
         egui::TopBottomPanel::top("top-bar")
+            .exact_height(64.0)
             .frame(
                 Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(22, 12)),
+                    .fill(theme::top_bar_fill())
+                    .inner_margin(Margin::symmetric(22, 10)),
             )
             .show(ctx, |ui| self.top_bar(ui));
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(26, 8)),
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin {
+                        left: 30,
+                        right: 30,
+                        top: 10,
+                        bottom: 10,
+                    }),
             )
-            .show(ctx, |ui| match self.page {
-                Page::Connect => self.connect_page(ui, ctx),
-                Page::Share => self.share_page(ui),
-                Page::Settings => self.settings_page(ui),
+            .show(ctx, |ui| {
+                let remote_live = self.page == Page::Connect && self.status.is_live();
+                let scrollable =
+                    !remote_live && self.page != Page::Settings && ui.available_height() < 620.0;
+                if scrollable {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match self.page {
+                            Page::Connect => self.connect_page(ui, ctx),
+                            Page::Share => self.share_page(ui),
+                            Page::Settings => self.settings_page(ui),
+                        });
+                } else {
+                    match self.page {
+                        Page::Connect => self.connect_page(ui, ctx),
+                        Page::Share => self.share_page(ui),
+                        Page::Settings => self.settings_page(ui),
+                    }
+                }
             });
         self.file_window(ctx);
+        self.quit_dialog(ctx);
+        self.publish_ui_snapshot(false);
+
+        let hidden = !self.native_window_visible();
+        let refresh_ms = if self.status.is_live() {
+            if hidden {
+                80
+            } else {
+                let target_fps = u64::from(self.settings.target_fps.clamp(1, 30));
+                (1_000 / target_fps).clamp(33, 50)
+            }
+        } else if matches!(
+            self.status,
+            ControllerStatus::Connecting
+                | ControllerStatus::WaitingPeer
+                | ControllerStatus::Authenticating
+                | ControllerStatus::Reconnecting { .. }
+        ) {
+            120
+        } else if hidden || self.background_config.web_ui_enabled {
+            350
+        } else {
+            1000
+        };
+        ctx.request_repaint_after(Duration::from_millis(refresh_ms));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1507,6 +3659,45 @@ fn replace_secret(target: &mut String, next: String) {
     *target = next;
 }
 
+fn parse_mouse_button(name: &str) -> Option<MouseButton> {
+    match name.to_ascii_lowercase().as_str() {
+        "left" => Some(MouseButton::Left),
+        "right" => Some(MouseButton::Right),
+        "middle" => Some(MouseButton::Middle),
+        _ => None,
+    }
+}
+
+fn parse_mouse_action(name: &str) -> Option<MouseEventKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "down" => Some(MouseEventKind::Down),
+        "up" => Some(MouseEventKind::Up),
+        _ => None,
+    }
+}
+
+fn ui_command_name(command: &UiCommand) -> &'static str {
+    match command {
+        UiCommand::ShowWindow => "show_window",
+        UiCommand::HideWindow => "hide_window",
+        UiCommand::ToggleWindow => "toggle_window",
+        UiCommand::Quit => "quit",
+        UiCommand::SaveSettings { .. } => "save_settings",
+        UiCommand::ShareStart => "share_start",
+        UiCommand::ShareStop => "share_stop",
+        UiCommand::ShareRegenerate => "share_regenerate",
+        UiCommand::Connect { .. } => "connect",
+        UiCommand::Disconnect => "disconnect",
+        UiCommand::SelectMonitor { .. } => "select_monitor",
+        UiCommand::RequestKeyframe => "request_keyframe",
+        UiCommand::PointerMove { .. } => "pointer_move",
+        UiCommand::MouseButton { .. } => "mouse_button",
+        UiCommand::Wheel { .. } => "wheel",
+        UiCommand::Key { .. } => "key",
+        UiCommand::TextInput { .. } => "text_input",
+    }
+}
+
 fn initial_page() -> Page {
     match std::env::var("AURORA_START_PAGE").as_deref() {
         Ok("share") => Page::Share,
@@ -1515,6 +3706,7 @@ fn initial_page() -> Page {
     }
 }
 
+#[allow(dead_code)]
 fn column_width(ui: &egui::Ui) -> f32 {
     (ui.available_width() - 4.0).max(80.0)
 }
@@ -1551,5 +3743,216 @@ fn platform_notes() -> Vec<&'static str> {
             "X11 可采集与注入；Wayland 需 portal 且注入受限",
             "请确认桌面会话类型后再启用",
         ]
+    }
+}
+
+fn status_headline(status: &ControllerStatus) -> (&'static str, &'static str) {
+    match status {
+        ControllerStatus::Stopped(_) => ("尚未连接", "未连接"),
+        ControllerStatus::Connecting => ("正在连接中继", "连接中"),
+        ControllerStatus::WaitingPeer => ("等待对端加入", "等待"),
+        ControllerStatus::Authenticating => ("正在验证密钥", "握手中"),
+        ControllerStatus::Connected { .. } => ("安全连接已建立", "已连接"),
+        ControllerStatus::Reconnecting { .. } => ("正在重新连接", "重连中"),
+        ControllerStatus::AuthFailed(_) => ("认证失败", "失败"),
+    }
+}
+
+fn security_badge(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(148.0, 32.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 99.0, theme::glass_fill(false));
+    ui.painter().rect_stroke(
+        rect,
+        99.0,
+        Stroke::new(1.0_f32, theme::glass_stroke_soft()),
+        egui::StrokeKind::Inside,
+    );
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(
+            egui::pos2(rect.left() + 18.0, rect.center().y),
+            Vec2::splat(13.0),
+        ),
+        icons::Icon::Shield,
+        theme::success(),
+        1.4,
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 31.0, rect.top() + 7.0),
+        Align2::LEFT_TOP,
+        "NOISE XX",
+        FontId::proportional(8.5),
+        theme::success(),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 31.0, rect.top() + 18.0),
+        Align2::LEFT_TOP,
+        "ChaCha20-Poly1305",
+        FontId::proportional(8.0),
+        theme::text_low(),
+    );
+}
+
+fn compact_endpoint(value: &str) -> String {
+    let short = value
+        .trim()
+        .trim_start_matches("ws://")
+        .trim_start_matches("wss://")
+        .trim_end_matches('/');
+    if short.chars().count() > 26 {
+        let head: String = short.chars().take(24).collect();
+        format!("{head}…")
+    } else {
+        short.to_string()
+    }
+}
+
+fn code_groups(code: &str) -> Vec<String> {
+    let parts: Vec<&str> = code.split('-').filter(|part| !part.is_empty()).collect();
+    if parts.len() == 3 {
+        return parts.into_iter().map(str::to_string).collect();
+    }
+    let clean: String = code
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    let chunk = clean.len().div_ceil(3).max(1);
+    let mut groups = Vec::new();
+    for piece in clean.as_bytes().chunks(chunk) {
+        groups.push(String::from_utf8_lossy(piece).to_string());
+    }
+    while groups.len() < 3 {
+        groups.push("—".into());
+    }
+    groups.truncate(3);
+    groups
+}
+
+fn paint_path_visual(ui: &mut egui::Ui, active: bool) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::hover());
+    let y = rect.top() + 15.0;
+    let left = rect.left() + 34.0;
+    let mid = rect.center().x;
+    let right = rect.right() - 34.0;
+    let line = if active {
+        Color32::from_rgba_unmultiplied(
+            theme::success().r(),
+            theme::success().g(),
+            theme::success().b(),
+            105,
+        )
+    } else {
+        theme::glass_stroke()
+    };
+    ui.painter().line_segment(
+        [egui::pos2(left, y), egui::pos2(right, y)],
+        Stroke::new(1.0_f32, line),
+    );
+    for (x, label) in [(left, "中继"), (mid, "Noise 加密"), (right, "本机屏幕")] {
+        ui.painter().circle_filled(egui::pos2(x, y), 3.5, line);
+        ui.painter()
+            .circle_stroke(egui::pos2(x, y), 6.0, Stroke::new(1.0_f32, line));
+        ui.painter().text(
+            egui::pos2(x, y + 22.0),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(8.5),
+            if active {
+                theme::text_mid()
+            } else {
+                theme::text_disabled()
+            },
+        );
+    }
+}
+
+fn paint_hud_panel(ui: &egui::Ui, rect: Rect) {
+    ui.painter()
+        .rect_filled(rect, 12.0, theme::tokens().top_bar_fill);
+    ui.painter().rect_stroke(
+        rect,
+        12.0,
+        Stroke::new(1.0_f32, theme::glass_stroke()),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn settings_group(
+    ui: &mut egui::Ui,
+    title: &str,
+    icon: icons::Icon,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    glass::panel(ui, false, |ui| {
+        ui.horizontal(|ui| {
+            icons::icon(ui, icon, 14.0, theme::accent());
+            ui.label(RichText::new(title).size(14.0).strong());
+        });
+        ui.add_space(6.0);
+        widgets::divider(ui);
+        ui.add_space(6.0);
+        add_contents(ui);
+    });
+}
+
+fn settings_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    hint: &str,
+    control: impl FnOnce(&mut egui::Ui) -> bool,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(30.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(label).size(11.5).color(theme::text_hi()));
+            if !hint.is_empty() {
+                ui.label(RichText::new(hint).size(9.0).color(theme::text_disabled()));
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            changed = control(ui);
+        });
+    });
+    ui.add_space(2.0);
+    changed
+}
+
+fn settings_text_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    hint: &str,
+    value: &mut String,
+    placeholder: &str,
+    width: f32,
+) -> bool {
+    settings_row(ui, label, hint, |ui| {
+        widgets::text_input(
+            ui,
+            value,
+            placeholder,
+            width,
+            FontId::proportional(11.0),
+            false,
+        )
+        .changed()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_pointer_names_are_strictly_validated() {
+        assert_eq!(parse_mouse_button("left"), Some(MouseButton::Left));
+        assert_eq!(parse_mouse_button("Right"), Some(MouseButton::Right));
+        assert_eq!(parse_mouse_button("middle"), Some(MouseButton::Middle));
+        assert_eq!(parse_mouse_button("side"), None);
+        assert_eq!(parse_mouse_action("down"), Some(MouseEventKind::Down));
+        assert_eq!(parse_mouse_action("UP"), Some(MouseEventKind::Up));
+        assert_eq!(parse_mouse_action("move"), None);
     }
 }

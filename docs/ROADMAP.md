@@ -39,13 +39,13 @@
 - [x] 密文 payload 转发。
 - [x] 房间 12 小时寿命、无 controller 时 10 分钟空闲清理。
 - [x] 每连接按字节令牌桶（16 MiB/s，突发 24 MiB）。
-- [x] 2 MiB WebSocket 消息上限、768 KiB payload 上限。
-- [x] 16 个测试，包含真实 WebSocket 房间生命周期、双向转发、`/health` P2P 状态、同源 HTML/CSS/JS/WASM 资源、`/api/status` 无秘密字段与 12 路并发状态请求。
+- [x] 256 KiB WebSocket JSON 消息上限、65,535 字节二进制 payload 密文上限。
+- [x] 23 个测试，包含真实 WebSocket 房间生命周期、双向转发、`/health` P2P 状态、同源 HTML/CSS/JS/WASM 资源、`/api/status` 无秘密字段、管理员登录/限流/受保护成员快照与 12 路并发状态请求。
 - [x] 按房间统计的加入尝试限流（60 秒 10 次）；relay 看不到 Noise 握手结果，尚不是密码失败专用计数。
 - [x] 按来源 IP 的加入尝试限流（60 秒 60 次）、活跃房间上限（8）与建房尝试配额（10 分钟 20 次）。
 - [x] 可选 `AURORA_TRUST_PROXY`：仅在可信反向代理后启用，按 `X-Real-IP`/`X-Forwarded-For` 最右值识别客户端。
 - [ ] relay 自身 TLS 终止；当前必须依赖反向代理。
-- [x] 同源只读 Web 控制台：`/`、`/admin`、`/api/status`，3 秒轮询、无 CDN、无秘密、窄屏可用。
+- [x] 同源管理员 Web 控制台：`/admin` 登录、在线 host/controller 与完整会话码、选择会话后输入被控端密码进入 `/app`、3 秒轮询、无 CDN、窄屏可用。
 - [x] Chromium/Edge 与 Firefox 真实浏览器控制台验收；两个独立浏览器实例可同时打开。
 
 ### P2P / NAT 打洞

@@ -27,6 +27,7 @@
 - 用户主动把密码与会话码一起公开发布。
 - 物理访问、键盘记录器、屏幕翻拍。
 - 供应链攻击与编译器/依赖仓库被攻破。
+- 依赖供应链复核（`2026-12-06`）：`snow 0.10.x`（RUSTSEC-2026-0626）与 `curve25519-dalek 4.1.3`（RUSTSEC-2026-0620）已通过锁文件升级修复；OSV 批量复核后仍遗留三个「已停止维护」的传递依赖公告，均无已知可利用漏洞、也无修复版本：`bincode 1.3.3`（RUSTSEC-2025-0141，协议序列化，迁移 2.x 会破坏线兼容）、`paste 1.0.15`（RUSTSEC-2024-0436，过程宏构建期）、`ttf-parser 0.25.1`（RUSTSEC-2026-0192，egui 字体解析）。当前接受为残余风险，随依赖升级持续跟踪。
 - 拒绝服务攻击的完整缓解；当前只有基础房间上限、连接级令牌桶和消息大小限制。
 - P2P rendezvous 无法证明“持有会话码的人就是合法 host/controller”；同码攻击者可以污染 endpoint，最终仍必须由 Noise PSK 握手拒绝。
 - 打洞包和 UDP 源地址可被伪造；不能把 `punch_ok` 当作身份认证。
@@ -106,7 +107,10 @@ P2P 方向的安全实现与要求：
 - 浏览器必须校验 `Welcome.version == 3` 和 `Welcome.session_code` 与用户输入的归一化会话码一致；不得接受版本或会话码不匹配的主机。
 - `/app` 与 WASM 由 relay 同源提供，因此被攻陷的 relay 可以修改 JS/WASM 或返回恶意页面。Noise 能保证 relay 无法解密数据，但不能阻止 relay 投毒前端代码；这是 Web 部署的信任边界，不能把浏览器客户端描述为“即使 relay 被攻陷也完全安全”。
 - JS/WASM 的密码、PSK 与密钥内存清零能力弱于 Rust `Zeroizing`：密码输入框在握手后清空，但浏览器引擎/GC 可能保留副本。不得宣称浏览器端具备与桌面端相同的内存清零保证。
-- 服务端控制台是只读页面，只展示聚合状态；不读取、不展示密码、PSK、密钥或完整会话码。所有动态文本通过 `textContent` 写入，避免把服务器数据当 HTML 解释。
+- 管理员控制台默认不启用；只有设置至少 12 位的 `AURORA_ADMIN_PASSWORD` 后才接受登录。登录成功后发放 30 分钟滑动的随机 HttpOnly / SameSite=Strict Cookie，登录尝试按来源 IP 限制为 5 分钟 8 次。
+- 未登录只能读取公共聚合 `/api/status`。受保护 `/api/admin/overview` 会显示完整会话码、host/controller 角色、来源 IP 与连接时长，供管理员选择会话；仍不读取或展示密码、PSK、密钥、设备名、画面或输入。
+- 管理员页面与 `/app` 的所有动态文本使用 `textContent` 写入，不使用 `innerHTML`。管理员密码只用于登录控制台，与 host 配对密码独立；relay 仍不获得 host 密码或 Noise 明文。
+- 从管理员页面启动浏览器远控时，host 配对密码只通过同标签页 `sessionStorage` 一次性交接给 `/app`，60 秒内有效、读取后删除，不进入 URL、referrer 或 relay JSON。
 - 浏览器一期只走 relay 数据面，不存在“打洞成功后浏览器降级明文”的路径；浏览器 P2P 未实现。
 - Safari 未实机验收；只对实测的 Chromium（Chrome/Edge）与 Firefox 作兼容性说明。
 
@@ -142,12 +146,14 @@ relay 与 host 的关键日志使用 `redact_code` 脱敏会话码。host 的按
 已实现的基础限制：
 
 - 每连接按字节令牌桶：16 MiB/s，突发 24 MiB；
-- 单条 WebSocket 消息 2 MiB、单个 payload 768 KiB；
+- 单条 WebSocket JSON 消息 256 KiB、单个二进制 payload 密文 65,535 字节；
 - 最多 512 个房间（可配置）；
 - 单房间 1 host + 1 controller；
 - 单房间 60 秒内最多 10 次加入尝试，超过后返回 `rate_limited`；每次加入尝试都会计数，relay 看不到 Noise 握手结果，因此不是“密码失败专用”计数；
 - 按来源 IP 60 秒内最多 60 次加入尝试、最多 8 个活跃房间、10 分钟内最多 20 次建房尝试；
+- 管理员登录按来源 IP 5 分钟最多 8 次尝试；成功登录清空该 IP 的失败窗口，连续管理员请求刷新 30 分钟滑动会话；
 - 仅在显式设置 `AURORA_TRUST_PROXY=1` 且 relay 只接受可信代理访问时，才使用 `X-Real-IP` 或 `X-Forwarded-For` 最右值作为来源 IP；默认使用 TCP 对端地址，避免直接暴露时伪造头绕过限流；
+- 仅在可信代理场景下使用 `X-Forwarded-Proto: https` 标记管理员 Cookie `Secure`；直接 HTTP 部署不得作为公网方案；
 - 房间 12 小时寿命、无 controller 时 10 分钟空闲清理。
 
 **仍未实现**：能区分“密码错误”的按来源 IP 失败计数、指数退避和临时封禁。relay 只看到密文 payload，无法判断 Noise 握手失败；当前只能限制连接、房间和加入尝试速率，不能替代完整的公网防滥用方案。因此不能把当前版本直接暴露到公网。

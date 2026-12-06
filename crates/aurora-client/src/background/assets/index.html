@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <meta name="aurora-token" content="__AURORA_TOKEN__">
+  <title>Aurora Desk · 浏览器控制台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true">
+    <span class="aurora aurora-a"></span>
+    <span class="aurora aurora-b"></span>
+    <span class="aurora aurora-c"></span>
+    <span class="star-field"></span>
+  </div>
+
+  <div class="app-shell">
+    <header class="topbar glass">
+      <a class="brand" href="#" aria-label="Aurora Desk">
+        <span class="brand-mark">A</span>
+        <span class="brand-copy">
+          <strong>Aurora Desk</strong>
+          <small>浏览器控制台 · 端到端加密</small>
+        </span>
+      </a>
+
+      <div class="top-center">
+        <span class="status-pill idle" id="connection-pill">
+          <i></i><span id="connection-text">未连接</span>
+        </span>
+        <span class="status-pill subtle" id="background-pill">
+          <i></i><span id="background-text">后台待命</span>
+        </span>
+      </div>
+
+      <div class="top-actions">
+        <button class="btn ghost" id="show-client" type="button" title="把桌面客户端窗口带到前台">
+          <span class="btn-icon">◈</span>召唤客户端
+        </button>
+        <button class="btn ghost" id="hide-client" type="button" title="隐藏桌面客户端窗口，进程继续在后台运行">
+          <span class="btn-icon">◌</span>隐藏客户端
+        </button>
+        <button class="btn danger" id="quit-client" type="button">
+          <span class="btn-icon">⏻</span>彻底退出
+        </button>
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="主导航">
+      <button class="tab active" data-page="connect" type="button">
+        <span class="tab-dot"></span>连接远程
+      </button>
+      <button class="tab" data-page="share" type="button">
+        <span class="tab-dot"></span>允许被控
+      </button>
+      <button class="tab" data-page="settings" type="button">
+        <span class="tab-dot"></span>设置
+      </button>
+      <span class="tabs-fill"></span>
+      <span class="tabs-note" id="hotkey-note">Ctrl+Alt+Shift+A 召唤 / 隐藏客户端</span>
+    </nav>
+
+    <main>
+      <section class="page active" id="page-connect">
+        <div class="hero-grid">
+          <section class="hero glass">
+            <p class="eyebrow">REMOTE SESSION</p>
+            <h1>连接另一台 Aurora 设备</h1>
+            <p class="lede">输入对方「允许被控」页上的会话码与密码。Noise 握手、密码派生和画面解密都在本机完成，中继只会看到密文。</p>
+
+            <div class="session-state">
+              <span class="state-dot" id="controller-dot"></span>
+              <div class="state-copy">
+                <strong id="controller-status">尚未连接</strong>
+                <small id="controller-detail">支持鼠标、滚轮、键盘与多显示器切换</small>
+              </div>
+              <span class="chip" id="transport-chip">待命</span>
+            </div>
+
+            <form class="connect-form" id="connect-form" autocomplete="off">
+              <label class="field">
+                <span>会话码</span>
+                <input id="code-input" name="code" placeholder="ABC-DEF-GHI" maxlength="16" spellcheck="false" required>
+              </label>
+              <label class="field">
+                <span>密码</span>
+                <input id="password-input" name="password" type="password" placeholder="至少 12 位，包含多种字符" maxlength="128" required>
+              </label>
+              <button class="btn primary wide" type="submit" id="connect-button">
+                建立加密连接 <span class="arrow">→</span>
+              </button>
+              <p class="form-hint" id="connect-hint">同一台被控端同时只允许一个主控端。</p>
+            </form>
+          </section>
+
+          <aside class="side-stack">
+            <section class="glass info-card">
+              <div class="card-head">
+                <span class="card-icon">✦</span>
+                <div><strong>本机后台</strong><small>浏览器与客户端共享同一个进程</small></div>
+              </div>
+              <dl class="facts">
+                <div><dt>后台运行</dt><dd id="fact-background">开启</dd></div>
+                <div><dt>浏览器 UI</dt><dd id="fact-web">监听中</dd></div>
+                <div><dt>全局快捷键</dt><dd id="fact-hotkey">Ctrl+Alt+Shift+A</dd></div>
+              </dl>
+              <p class="fineprint" id="hotkey-warning" hidden></p>
+            </section>
+            <section class="glass info-card">
+              <div class="card-head">
+                <span class="card-icon violet">⛨</span>
+                <div><strong>安全边界</strong><small>本页面仅监听 127.0.0.1</small></div>
+              </div>
+              <ul class="bullet-list">
+                <li>访问令牌随客户端启动随机生成，URL 不公开。</li>
+                <li>密码只在内存中用于派生 PSK，不写入磁盘，也不发给中继。</li>
+                <li>关闭窗口或标签页都不会结束后台进程；只有「彻底退出」会。</li>
+              </ul>
+            </section>
+          </aside>
+        </div>
+
+        <section class="viewer glass" id="viewer" hidden>
+          <div class="viewer-bar">
+            <div class="viewer-title">
+              <span class="live-dot"></span>
+              <div>
+                <strong id="remote-host">远程桌面</strong>
+                <small id="remote-meta">等待首帧…</small>
+              </div>
+            </div>
+            <div class="viewer-actions">
+              <label class="inline-select" id="monitor-wrap" hidden>
+                <span>显示器</span>
+                <select id="monitor-select"></select>
+              </label>
+              <button class="btn ghost compact" id="keyframe-button" type="button">关键帧</button>
+              <button class="btn danger compact" id="disconnect-button" type="button">断开</button>
+            </div>
+          </div>
+          <div class="canvas-wrap" id="canvas-wrap">
+            <canvas id="screen" width="1280" height="720" tabindex="0"></canvas>
+            <div class="canvas-empty" id="canvas-empty">
+              <span class="scan-ring"></span>
+              <strong>等待远端画面…</strong>
+              <small>连接建立后，画面会在这里以原始 JPEG 帧播放</small>
+            </div>
+            <div class="hud hud-left">
+              <span>键鼠接管</span>
+              <small id="hud-input">点击画面后可直接操作远端</small>
+            </div>
+            <div class="hud hud-right">
+              <span id="hud-transport">加密中继</span>
+              <small id="hud-stats">-- ms · -- Mbps</small>
+            </div>
+          </div>
+          <div class="viewer-foot">
+            <span id="frame-meta">0 × 0 · 0 fps</span>
+            <span id="frame-bytes">JPEG -- KiB</span>
+            <span class="viewer-tip">Ctrl+Alt+Shift+Q 在本机客户端快速断开</span>
+          </div>
+        </section>
+      </section>
+
+      <section class="page" id="page-share">
+        <div class="page-head">
+          <div>
+            <p class="eyebrow">HOST SESSION · 本机共享</p>
+            <h1>允许对方控制这台电脑</h1>
+            <p class="lede">分享屏幕、键鼠与可选文件通道。停止共享或彻底退出后，所有远程控制立即失效。</p>
+          </div>
+          <span class="status-pill idle" id="share-pill"><i></i><span id="share-pill-text">尚未启动</span></span>
+        </div>
+
+        <div class="share-grid">
+          <section class="glass share-card">
+            <div class="share-top">
+              <div>
+                <span class="label">本次会话码</span>
+                <div class="code-groups" id="share-code">
+                  <span>---</span><span>---</span><span>---</span>
+                </div>
+              </div>
+              <button class="icon-btn" id="copy-code" type="button" title="复制会话码">⧉</button>
+            </div>
+            <div class="share-password">
+              <span class="label">密码</span>
+              <code id="share-password">••••••••••••</code>
+              <button class="icon-btn" id="copy-password" type="button" title="复制密码">⧉</button>
+            </div>
+            <div class="share-actions">
+              <button class="btn primary" id="share-start" type="button">启动被控</button>
+              <button class="btn danger" id="share-stop" type="button" hidden>停止共享</button>
+              <button class="btn ghost" id="share-regenerate" type="button">重新生成</button>
+            </div>
+            <p class="hint">重新生成会停止当前共享，并要求对方使用新会话码重新连接。</p>
+          </section>
+
+          <aside class="side-stack">
+            <section class="glass info-card">
+              <div class="card-head">
+                <span class="card-icon teal">●</span>
+                <div><strong>共享状态</strong><small id="share-status-text">本机待机</small></div>
+              </div>
+              <p class="message" id="share-message">启动后，把会话码和密码发给对方。</p>
+              <p class="fineprint">屏幕采集由本机进行；不会上传桌面预览或通知内容。</p>
+            </section>
+            <section class="glass info-card">
+              <div class="card-head">
+                <span class="card-icon warning">!</span>
+                <div><strong>分享前检查</strong><small>这些内容可能被对方看到</small></div>
+              </div>
+              <ul class="bullet-list">
+                <li>任务栏、未读消息与系统通知。</li>
+                <li>浏览器标签页与剪贴板内容。</li>
+                <li>屏幕上的密钥、密码或私人文件。</li>
+              </ul>
+            </section>
+          </aside>
+        </div>
+      </section>
+
+      <section class="page" id="page-settings">
+        <div class="page-head">
+          <div>
+            <p class="eyebrow">PREFERENCES</p>
+            <h1>设置</h1>
+            <p class="lede">设置只保存在本机。后台运行、浏览器 UI 与全局快捷键保存后立即生效。</p>
+          </div>
+          <span class="save-state" id="save-state">所有更改已保存</span>
+        </div>
+        <form id="settings-form">
+          <div class="settings-grid" id="settings-sections"></div>
+          <div class="settings-foot glass">
+            <p class="fineprint">浏览器 UI 只监听 <code>127.0.0.1</code>，访问令牌随进程随机生成。修改端口后请从客户端重新打开浏览器界面。</p>
+            <div class="settings-actions">
+              <button class="btn ghost" id="settings-reload" type="button">重新读取</button>
+              <button class="btn primary" id="settings-save" type="submit">保存设置</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Aurora Desk · 本机浏览器控制台</span>
+      <span id="footer-meta">--</span>
+    </footer>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <dialog class="quit-dialog" id="quit-dialog">
+    <div class="quit-icon">⏻</div>
+    <h2>彻底退出 Aurora Desk？</h2>
+    <p>这会停止屏幕共享、远程会话、浏览器 UI 与全局快捷键，并结束后台进程。</p>
+    <div class="dialog-actions">
+      <button class="btn ghost" id="quit-cancel" type="button">取消</button>
+      <button class="btn danger" id="quit-confirm" type="button">彻底退出</button>
+    </div>
+  </dialog>
+
+  <div class="shutdown-overlay" id="shutdown-overlay" hidden>
+    <div class="shutdown-card glass">
+      <span class="brand-mark large">A</span>
+      <h2>后台进程已退出</h2>
+      <p>屏幕共享、远程会话和浏览器 UI 都已停止。可以安全关闭此页面。</p>
+    </div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

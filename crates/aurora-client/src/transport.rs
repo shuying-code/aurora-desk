@@ -1,5 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_proto::{RelayClientMessage, RelayServerMessage, DEFAULT_PORT, MAX_WS_MESSAGE};
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -50,6 +51,7 @@ pub async fn connect_relay(input: &str) -> Result<Ws> {
     let (ws, _) = connect_async_with_config(request, Some(config), true)
         .await
         .with_context(|| format!("无法连接中继 {url}"))?;
+    let _ = ws.get_ref().get_ref().set_nodelay(true);
     Ok(ws)
 }
 
@@ -62,8 +64,12 @@ pub async fn recv_relay(ws: &mut Ws) -> Result<RelayServerMessage> {
                 return Ok(parsed);
             }
             Message::Binary(data) => {
-                let parsed = serde_json::from_slice(&data).context("中继消息格式错误")?;
-                return Ok(parsed);
+                if data.len() > MAX_WS_MESSAGE {
+                    bail!("中继消息过大");
+                }
+                return Ok(RelayServerMessage::Payload {
+                    data: data.to_vec(),
+                });
             }
             Message::Ping(data) => {
                 ws.send(Message::Pong(data)).await?;
@@ -90,7 +96,11 @@ pub async fn send_relay(ws: &mut Ws, message: &RelayClientMessage) -> Result<()>
 }
 
 pub async fn send_payload(ws: &mut Ws, data: Vec<u8>) -> Result<()> {
-    send_relay(ws, &RelayClientMessage::Payload { data }).await
+    if data.len() > MAX_WS_MESSAGE {
+        bail!("中继消息过大");
+    }
+    ws.send(Message::Binary(Bytes::from(data))).await?;
+    Ok(())
 }
 
 pub struct RelayWire {

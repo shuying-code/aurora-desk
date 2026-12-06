@@ -67,6 +67,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_read_timeout 3600s;
@@ -82,6 +83,8 @@ server {
 ```powershell
 $env:AURORA_BIND = '127.0.0.1:8765'
 $env:AURORA_MAX_ROOMS = '512'
+$env:AURORA_ADMIN_USERNAME = 'admin'
+$env:AURORA_ADMIN_PASSWORD = '<至少 12 位的管理员密码>'
 # 可选：同进程启动 UDP rendezvous；不需要 P2P 时整行删除
 $env:AURORA_P2P_BIND = '0.0.0.0:8766'
 $env:AURORA_P2P_MAX_ROOMS = '1024'
@@ -91,6 +94,8 @@ $env:AURORA_TRUST_PROXY = '1'
 $env:RUST_LOG = 'aurora_relay=info,warn'
 cargo run -p aurora-relay --release --offline
 ```
+
+`AURORA_ADMIN_PASSWORD` 未设置时 `/admin` 只显示“管理员登录未配置”，受保护接口全部拒绝。管理员密码用于登录控制台，不是 host 配对密码；两者必须不同。反向代理启用 `AURORA_TRUST_PROXY=1` 时，relay 使用 `X-Real-IP`/`X-Forwarded-For` 做限流，并用 `X-Forwarded-Proto: https` 给管理员 Cookie 加 `Secure`。不要在没有可信代理保护时启用该开关。
 
 确认只监听回环：
 
@@ -146,15 +151,19 @@ aurora-host --relay wss://desk.example.com --password-file <密码文件> `
 
 | 路径 | 说明 |
 | --- | --- |
-| `https://desk.example.com/`、`/admin` | 只读服务端控制台，3 秒轮询 `/api/status` |
+| `https://desk.example.com/`、`/admin` | 管理员登录；登录后显示在线 host/controller、完整会话码、来源 IP 与连接时长，并可直接发起浏览器远控 |
 | `https://desk.example.com/app` | 浏览器 controller |
-| `https://desk.example.com/api/status` | 只读状态 JSON |
-| `https://desk.example.com/assets/app.css`、`app.js`、`aurora_core.wasm` | 内嵌静态资源 |
+| `https://desk.example.com/api/status` | 公共聚合状态 JSON，不含会话码或成员详情 |
+| `https://desk.example.com/api/admin/session`、`/api/admin/login`、`/api/admin/logout`、`/api/admin/overview` | 管理员会话与受保护在线成员接口 |
+| `https://desk.example.com/assets/app.css`、`admin.js`、`app.js`、`aurora_core.wasm` | 内嵌静态资源 |
 
 反向代理必须把 `/`、`/admin`、`/app`、`/assets/*`、`/api/*`、`/health` 和 `/ws` 都转发到同一个 `aurora-relay`。不要另设静态文件服务器，否则浏览器无法保证 WASM 与 relay 同源，且 WebSocket 相对地址会失效。
 
 浏览器客户端的安全边界：
 
+- 管理员登录使用 30 分钟滑动的 HttpOnly / SameSite=Strict Cookie；连续轮询会刷新 Cookie 与 idle 时间。登录尝试按来源 IP 限制为 5 分钟 8 次。默认用户名 `admin` 可用 `AURORA_ADMIN_USERNAME` 修改。
+- 管理员必须先登录才能看到完整会话码和成员 IP；公开 `/api/status` 仍只返回聚合计数。管理员可见信息不包括密码、PSK、密钥、设备名、画面或输入。
+- 从管理员页面发起远控时，host 配对密码通过同标签页的 `sessionStorage` 一次性交接给 `/app`，60 秒内有效且读取后立即删除；不会进入 URL、referrer 或 relay JSON。
 - 密码只在浏览器内进入 WASM 的 Argon2id，不进 relay JSON；relay 只看到 Noise 密文。
 - 页面和 WASM 由 relay 同源提供，被攻陷的 relay 可以返回恶意 JS/WASM；Noise 保护传输内容，但不能阻止前端代码投毒。生产部署应限制 relay 主机访问、使用 HTTPS、保护发布产物。
 - 浏览器当前只支持 relay 数据面，不支持 P2P、剪贴板、文件传输和显示器选择；同一 host 仍只允许 1 个 controller。桌面客户端与浏览器客户端可连接不同 host 并行使用。
@@ -200,5 +209,7 @@ GUI 在「设置」页填写 relay 地址、可选 P2P 服务地址（`IP:PORT`�
 - [ ] 错误密码被拒绝，日志不包含密码、PSK 或剪贴板内容。
 - [x] 断线后 host/client 能按退避策略重连成功（Windows 本机 relay 重启实测；公网/弱网待验收）。
 - [x] 同源 `/admin` 在 Chromium 与 Firefox 中渲染、3 秒刷新、无秘密泄漏（Windows 本机实测）。
+- [x] 管理员登录后能看到在线 host、完整会话码与成员角色；未登录请求 `/api/admin/overview` 返回 401。
+- [x] 管理员在 `/admin` 输入被控端密码后可由 `/app` 收到真实帧，`/api/admin/overview` 显示 1 host + 1 controller。
 - [x] 同源 `/app` 在 Chromium 与 Firefox 中完成 WASM Noise 握手并收到真实 JPEG 帧（Windows 本机实测）。
 - [ ] 公网 HTTPS/WSS 下浏览器控制台与 `/app` 的真实反向代理验收。

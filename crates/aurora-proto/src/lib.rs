@@ -15,13 +15,21 @@ pub const PROTOCOL_VERSION: u16 = 3;
 /// 60 KiB payloads, so the envelope needs a little more room than ordinary
 /// pointer/key messages while still fitting inside [`MAX_WIRE_PAYLOAD`].
 pub const MAX_CONTROL_MESSAGE: usize = 62 * 1024;
-pub const MAX_WS_MESSAGE: usize = 2 * 1024 * 1024;
+/// A relay JSON payload is base64 for at most one 65,535-byte Noise message
+/// (~88 KiB). Keeping the WebSocket envelope at 256 KiB leaves ample room
+/// while preventing unauthenticated peers from making the relay buffer 2 MiB
+/// frames before validation.
+pub const MAX_WS_MESSAGE: usize = 256 * 1024;
 /// Maximum Noise transport plaintext size: the 65,535-byte wire message
 /// limit minus the 16-byte AEAD tag.
 pub const MAX_WIRE_PAYLOAD: usize = 65_535 - 16;
 pub const MAX_FRAME_CHUNK: usize = 60 * 1024;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_INFLIGHT_FRAMES: usize = 4;
+/// Upper bound for all partially reassembled frames of one session. A peer
+/// must not be able to reserve tens of megabytes by announcing several large
+/// frames that never complete.
+pub const MAX_INFLIGHT_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FILE_CHUNK: usize = 60 * 1024;
 pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// Sentinel in `FileOffer.sha256` meaning the digest follows in a
@@ -584,6 +592,12 @@ impl SecureSession {
     }
 
     pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, ProtoError> {
+        // Noise transport messages are capped at 65,535 bytes on the wire,
+        // including the 16-byte AEAD tag. Reject oversized relay payloads
+        // before allocating a plaintext buffer for them.
+        if ciphertext.len() < 16 || ciphertext.len() > MAX_WIRE_PAYLOAD + 16 {
+            return Err(ProtoError::TooLarge);
+        }
         let mut out = vec![0_u8; ciphertext.len().saturating_sub(16)];
         let len = self
             .transport
@@ -833,7 +847,12 @@ impl FrameAssembler {
             return Err(ProtoError::Protocol("chunk outside frame bounds".into()));
         }
         if !self.frames.iter().any(|(id, _)| *id == seq) {
-            if self.frames.len() >= MAX_INFLIGHT_FRAMES {
+            let mut pending_bytes: usize =
+                self.frames.iter().map(|(_, frame)| frame.total_len).sum();
+            while !self.frames.is_empty()
+                && (self.frames.len() >= MAX_INFLIGHT_FRAMES
+                    || pending_bytes.saturating_add(total_len) > MAX_INFLIGHT_FRAME_BYTES)
+            {
                 let oldest = self
                     .frames
                     .iter()
@@ -841,7 +860,8 @@ impl FrameAssembler {
                     .min_by_key(|(_, (_, frame))| frame.started_ms)
                     .map(|(index, _)| index)
                     .unwrap_or(0);
-                self.frames.remove(oldest);
+                let (_, expired) = self.frames.remove(oldest);
+                pending_bytes = pending_bytes.saturating_sub(expired.total_len);
             }
             self.frames.push((
                 seq,
@@ -854,7 +874,9 @@ impl FrameAssembler {
                     keyframe,
                     total_len,
                     next_offset: 0,
-                    data: Vec::with_capacity(total_len.min(MAX_FRAME_BYTES)),
+                    // Grow with the chunks that actually arrive. Announcing
+                    // an 8 MiB frame must not reserve 8 MiB immediately.
+                    data: Vec::with_capacity(data.len()),
                     started_ms: now_ms,
                 },
             ));

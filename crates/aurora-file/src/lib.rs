@@ -8,6 +8,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use aurora_proto::{
@@ -20,6 +21,11 @@ use thiserror::Error;
 /// Keep at least this much free space after accepting a file. This protects
 /// the system volume from being filled by an otherwise valid transfer.
 pub const MIN_FREE_SPACE_RESERVE: u64 = 512 * 1024 * 1024;
+/// File chunks travel through the same WebSocket relay as screen frames.
+/// 2 x 60 KiB every 20 ms is about 6 MiB/s, below the relay's 16 MiB/s
+/// per-connection budget so a large upload does not disconnect the session.
+pub const TRANSFER_TICK_INTERVAL: Duration = Duration::from_millis(20);
+pub const TRANSFER_CHUNKS_PER_TICK: usize = 2;
 
 #[derive(Debug, Error)]
 pub enum FileError {

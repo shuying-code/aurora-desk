@@ -10,6 +10,7 @@ use tracing::{debug, warn};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(700);
 const EVENT_QUEUE: usize = 4;
+const COMMAND_QUEUE: usize = 4;
 
 enum Command {
     SetText(String),
@@ -21,7 +22,7 @@ enum Command {
 /// clipboard ownership and Linux selection ownership are not tied to a
 /// tokio worker that may be rescheduled at any await point.
 pub struct ClipboardBridge {
-    commands: Option<mpsc::Sender<Command>>,
+    commands: Option<mpsc::SyncSender<Command>>,
     events: Option<tokio_mpsc::Receiver<String>>,
 }
 
@@ -33,7 +34,7 @@ impl ClipboardBridge {
                 events: None,
             };
         }
-        let (command_tx, command_rx) = mpsc::channel();
+        let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_QUEUE);
         let (event_tx, event_rx) = tokio_mpsc::channel(EVENT_QUEUE);
         match thread::Builder::new()
             .name("aurora-clipboard".into())
@@ -69,7 +70,10 @@ impl ClipboardBridge {
             return;
         }
         if let Some(commands) = &self.commands {
-            let _ = commands.send(Command::SetText(text));
+            // A remote peer can update the clipboard faster than the OS can
+            // apply it. Drop the newest update instead of growing an
+            // unbounded queue; the next poll will offer a fresher value.
+            let _ = commands.try_send(Command::SetText(text));
         }
     }
 

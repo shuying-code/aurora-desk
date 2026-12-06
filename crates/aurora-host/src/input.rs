@@ -2,6 +2,12 @@ use anyhow::{bail, Result};
 use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
+/// Windows delivers wheel input in 120-unit notches. Trackpads and high
+/// resolution wheels can legitimately send larger deltas, so allow a generous
+/// range while rejecting values that would otherwise turn one event into
+/// thousands of injected scroll steps.
+const MAX_WHEEL_DELTA: i32 = 2_400;
+
 pub struct InputInjector {
     enigo: Enigo,
     enabled: bool,
@@ -51,6 +57,9 @@ impl InputInjector {
         if !self.enabled {
             return Ok(());
         }
+        if !wheel_delta_allowed(horizontal, vertical) {
+            bail!("滚轮增量超出范围");
+        }
         if vertical != 0 {
             self.enigo
                 .scroll(vertical, Axis::Vertical)
@@ -91,6 +100,11 @@ impl InputInjector {
         }
         Ok(())
     }
+}
+
+fn wheel_delta_allowed(horizontal: i32, vertical: i32) -> bool {
+    horizontal.unsigned_abs() <= MAX_WHEEL_DELTA as u32
+        && vertical.unsigned_abs() <= MAX_WHEEL_DELTA as u32
 }
 
 fn parse_key(code: &str) -> Result<Key> {
@@ -137,16 +151,22 @@ fn parse_key(code: &str) -> Result<Key> {
         "CapsLock" => Key::CapsLock,
         _ => {
             if let Some(letter) = code.strip_prefix("Key") {
-                let ch = letter
-                    .chars()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("无效字母键"))?;
+                let mut chars = letter.chars();
+                let Some(ch) = chars.next() else {
+                    bail!("无效字母键");
+                };
+                if !ch.is_ascii_alphabetic() || chars.next().is_some() {
+                    bail!("无效字母键");
+                }
                 Key::Unicode(ch.to_ascii_lowercase())
             } else if let Some(digit) = code.strip_prefix("Digit") {
-                let ch = digit
-                    .chars()
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("无效数字键"))?;
+                let mut chars = digit.chars();
+                let Some(ch) = chars.next() else {
+                    bail!("无效数字键");
+                };
+                if !ch.is_ascii_digit() || chars.next().is_some() {
+                    bail!("无效数字键");
+                }
                 Key::Unicode(ch)
             } else if code.starts_with('F') {
                 let n: u8 = code[1..]
@@ -192,7 +212,20 @@ mod tests {
         assert!(matches!(parse_key("Digit7").unwrap(), Key::Unicode('7')));
         assert!(matches!(parse_key("F12").unwrap(), Key::F12));
         assert!(matches!(parse_key("Enter").unwrap(), Key::Return));
+        assert!(parse_key("KeyAA").is_err());
+        assert!(parse_key("Key1").is_err());
+        assert!(parse_key("Digit77").is_err());
+        assert!(parse_key("DigitA").is_err());
         assert!(parse_key("Copy").is_err());
         assert!(parse_key("").is_err());
+    }
+
+    #[test]
+    fn oversized_wheel_deltas_are_rejected() {
+        assert!(wheel_delta_allowed(120, -240));
+        assert!(wheel_delta_allowed(MAX_WHEEL_DELTA, -MAX_WHEEL_DELTA));
+        assert!(!wheel_delta_allowed(MAX_WHEEL_DELTA + 1, 0));
+        assert!(!wheel_delta_allowed(0, MAX_WHEEL_DELTA + 1));
+        assert!(!wheel_delta_allowed(i32::MIN, 0));
     }
 }

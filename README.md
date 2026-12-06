@@ -7,12 +7,14 @@ Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应�
 ## 现在能做到什么
 
 - 单应用三页：`连接远程`、`允许被控`、`设置`；`允许被控`页已接 `HostSession`，可直接启动真实采集与共享。
+- 「星雾玻璃」界面已落地：深空星雾背景、半透明玻璃卡片、线性图标、雷达状态与远端会话 HUD；设置页可切换 `星雾 / 云母 / 纯色` 三档材质，Windows 11 的「云母」档通过 DWM Mica 生效。
 - 被控端使用 `xcap` 采集真实显示器，缩放后编码为 JPEG，经 `FrameChunk` 分片发送。
 - 中继使用 WebSocket `/ws`，只转发 Noise 密文；有房间配对、1 host + 1 controller 限制、房间寿命/空闲清理、消息大小上限和连接级令牌桶限流。
 - UDP rendezvous 服务：按会话码交换双方公网 UDP endpoint，支持 UDP 打洞探测、房间 120 秒过期、按来源 IP 探测限流和房间数上限；同一 UDP 端口兼容标准 STUN Binding（XOR-MAPPED-ADDRESS），只交换地址，不接触屏幕内容或密钥。
 - P2P 屏幕数据面：打洞成功后把同一 UDP socket 交给 Quinn，屏幕帧经 QUIC 可靠有序流传输；每条应用消息仍在 QUIC 之上经 Noise transport 加密并绑定 `session_id`。P2P 失败或 5 秒无数据自动回退 relay，`FrameGate` 按 generation/seq/offset 去重。
-- 服务端 Web 控制台：relay 同源提供 `/`、`/admin` 只读面板和 `/api/status` 只读状态接口，每 3 秒自动刷新；展示服务版本、运行时长、房间/在线 host/controller、P2P rooms/probes/rejected/rate_limited 与最近活动，不显示密码、PSK、密钥或完整会话码。
+- 管理员 Web 控制台：relay 同源提供 `/admin` 登录入口和受保护的 `/api/admin/*` 接口；登录后可查看在线 host/controller、完整会话码、来源 IP 与连接时长，选择等待中的 host 后输入被控端密码，直接在当前浏览器标签页通过 `/app` 建立端到端加密远控。管理员会话使用 30 分钟滑动的 HttpOnly Cookie；未登录接口只返回 401。
 - 浏览器客户端：relay 同源提供 `/app`，浏览器内通过 WASM 复用 `aurora-proto` 的 `Noise_XXpsk3`、Argon2id 与 bincode，作为 controller 显示真实 JPEG 画面并回传鼠标/键盘；密码只进入浏览器 WASM，绝不发送给 relay。浏览器一期只走 relay 数据面，桌面客户端才支持 P2P。
+- 桌面客户端内置本机浏览器工作台（默认 `http://127.0.0.1:17865/`）：不打开原生窗口也可在浏览器里连接、共享和操作；`Ctrl+Alt+Shift+A` 可召唤或隐藏客户端；关闭原生窗口只会隐藏到后台，真正结束进程只能通过客户端或浏览器中的「彻底退出」。浏览器只监听 `127.0.0.1`，页面自动携带本次进程的一次性令牌。
 - 主控端完成 Noise initiator 握手、GUI 显示真实远端画面，并把鼠标、滚轮、键盘事件回传给被控端。
 - `enigo` 在 Windows 上完成真实鼠标移动和 Shift 按下/抬起验证；不是只记录事件的测试后端。
 - 会话码只负责寻址；密码独立生成，自动密码 16 位、最低 12 位，拒绝纯数字和低多样性密码。
@@ -26,11 +28,11 @@ Aurora Desk 现在有可运行的“向日葵式核心服务端”，但不是�
 
 | 服务 | 入口 | 作用 | 状态 |
 | --- | --- | --- | --- |
-| `aurora-relay` | `ws://.../ws`、`/health`、`/`、`/admin`、`/app`、`/api/status`、`/assets/*` | 房间配对、1 host + 1 controller、Noise 密文转发、限流与清理；同源只读控制台与浏览器客户端 | 已实现并实测 |
+| `aurora-relay` | `ws://.../ws`、`/health`、`/`、`/admin`、`/app`、`/api/status`、`/api/admin/*`、`/assets/*` | 房间配对、1 host + 1 controller、Noise 密文转发、限流与清理；管理员登录、在线客户端列表、浏览器远控入口与公共状态接口 | 已实现并实测 |
 | `aurora-p2p-server` | UDP `0.0.0.0:8766` | 交换双方公网 UDP endpoint、基础 STUN Binding、辅助 NAT 打洞；打洞后可承载 QUIC + Noise 屏幕数据面 | 已实现；同机 1600×900 P2P 数据面实测，跨公网 NAT 待验收 |
 | relay 内嵌 P2P | `AURORA_P2P_BIND` | 一个进程同时提供 WebSocket relay 与 UDP rendezvous | 已实现，`/health` 返回 `p2p` 状态 |
 
-不包含：账号体系、设备目录/在线状态、连接审批后台、TURN 中继、多租户云管理、安装包分发。Web 控制台是只读运行面板，不是账号/设备管理后台。详细边界见 [ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [ROADMAP.md](docs/ROADMAP.md)。
+不包含：多用户账号与权限体系、持久化设备目录、连接审批后台、TURN 中继、多租户云管理、安装包分发。当前只有一个由环境变量配置的管理员账号，在线成员来自 relay 房间实时快照，不是持久设备管理后台。详细边界见 [ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [ROADMAP.md](docs/ROADMAP.md)。
 
 ## 服务端控制台与浏览器客户端
 
@@ -38,13 +40,21 @@ relay 进程内置同源 Web 资源，不依赖外部 CDN 或外部服务，离�
 
 | 路径 | 用途 |
 | --- | --- |
-| `http://<relay>/` 或 `http://<relay>/admin` | 只读服务端控制台，3 秒轮询 `/api/status` |
-| `http://<relay>/app` | 浏览器 controller：输入 relay、会话码、密码连接远程桌面 |
-| `http://<relay>/api/status` | 只读 JSON 状态接口，供控制台轮询 |
+| `http://<relay>/` 或 `http://<relay>/admin` | 管理员登录与在线客户端控制台；登录后 3 秒轮询受保护快照，也可输入会话码/密码打开浏览器远控 |
+| `http://<relay>/app` | 浏览器 controller：可独立输入 relay、会话码、密码，也可接收管理员页面的一次性凭据交接 |
+| `http://<relay>/api/admin/session` | 查询管理员登录是否启用与当前 Cookie 会话状态 |
+| `http://<relay>/api/admin/overview` | 需管理员认证；返回在线会话/成员元数据与运行状态 |
+| `http://<relay>/api/status` | 公共聚合 JSON 状态接口，不含会话码或成员详情 |
 | `http://<relay>/health` | 存活与可选 P2P 状态 |
 | `http://<relay>/api/info` | 原根 JSON（服务名/协议版本） |
 
-控制台只展示服务名、版本、协议版本、运行时长、房间数/上限、活跃 host/controller、P2P rooms/probes/rejected/rate_limited 与最近活动时间。它不读取、不展示密码、PSK、密钥或完整会话码；所有动态文本使用 `textContent`，不使用 `innerHTML`。多个浏览器实例可同时打开，各自独立轮询。
+管理员登录后可看到服务名、版本、协议版本、运行时长、房间数/上限、活跃 host/controller、P2P 统计与最近活动，以及每个房间的 host/controller 角色、完整会话码、来源 IP 和连接时长。relay 仍无法看到密码、PSK、密钥、设备名、画面或输入。所有动态文本使用 `textContent`，不使用 `innerHTML`；登录尝试按来源 IP 限制为 5 分钟 8 次，会话 Cookie 为 `HttpOnly + SameSite=Strict`，HTTPS 反向代理下自动加 `Secure`。
+
+管理员控制台使用两个独立秘密：
+
+- `AURORA_ADMIN_USERNAME`：管理员账号，默认 `admin`。
+- `AURORA_ADMIN_PASSWORD`：管理员密码，至少 12、最多 128 个字符；未设置时管理员登录禁用。
+- 被控端密码由 host 生成/指定，与管理员密码不是同一个值。管理员选择会话后仍必须输入被控端密码，relay 不会保存或转发明文密码。
 
 浏览器客户端在自身页面内完成 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 握手与传输加解密，密码经 Argon2id 派生 PSK 后只留在浏览器内存；relay 仍只转发 Noise 密文，无法解密画面或输入。WASM 核心可离线重建：
 
@@ -67,13 +77,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 | --- | --- |
 | `aurora-proto` 协议与密码学 | 22 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、P2P session id、FrameGate 代际去重、帧重组与元数据一致性、路径净化、文件分片线宽、`FileDigest` 往返等 |
 | `aurora-file` 文件传输状态机 | 11 个测试，覆盖路径穿越/保留名拒绝、临时文件原子改名、长度与 SHA-256 校验、延迟摘要校验、目录配额/剩余空间拒绝、乱序/超限分片拒绝、哈希失败清理、发送分片边界与共享目录过滤 |
-| relay 房间、转发与 Web 服务 | 16 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、默认回环绑定与非回环告警、可选 P2P 健康状态、同源 HTML/CSS/JS/WASM 资源、`/api/status` 不泄漏秘密、12 个并发状态请求 |
+| relay 房间、转发与 Web 服务 | 23 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、默认回环绑定与非回环告警、可选 P2P 健康状态、同源 HTML/CSS/JS/WASM 资源、`/api/status` 不泄漏秘密、管理员登录/登出与限流、受保护在线客户端快照、Secure Cookie、12 个并发状态请求 |
 | `aurora-p2p` rendezvous、STUN、打洞与 QUIC 数据面 | 19 个测试，覆盖探测帧编解码、房间配对、nonce 换代、房间过期、房间上限、按 IP 限流（含畸形包消耗令牌）、畸形/超长 UDP 包拒绝、STUN Binding（IPv4/IPv6）、UDP punch 双向收包与 Windows UDP 错误处理、打洞后 QUIC + Noise 往返、错误 session id 拒绝、60 KiB 多 datagram 分片 |
 | `aurora-clipboard` 文本剪贴板桥接 | 1 个测试，覆盖空文本、超限文本与 12 KiB 边界 |
-| host 采集/编码/输入映射/CLI | 15 个测试，包含负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、整帧分片时间戳一致、按键日志脱敏、密码掩码、密码来源互斥、P2P ACK 超时 |
-| client 设置/输入/传输 | 15 个测试，覆盖设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、心跳超时判定、P2P 失败/超时回退、双路径去重、剪贴板旧配置迁移、relay URL、Welcome 版本/会话码校验 |
+| host 采集/编码/输入映射/CLI | 17 个测试，包含负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、整帧分片时间戳一致、按键日志脱敏、密码掩码、密码来源互斥、P2P ACK 超时 |
+| client 设置/输入/传输/本地浏览器工作台 | 30 个测试，覆盖设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、心跳超时判定、P2P 失败/超时回退、双路径去重、剪贴板旧配置迁移、relay URL、Welcome 版本/会话码校验、本地浏览器令牌注入、后台命令序列化与鼠标命令校验 |
 | `aurora-web-core` 浏览器 WASM 加密核心 | 3 个测试，覆盖 Rust/WASM 固定向量、Noise 握手与 Hello/Welcome/多分片 JPEG/鼠标控制互通、原生 RNG 桥接 |
-| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（102/102）、`cargo fmt --all -- --check` 均通过 |
+| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（126/126）、`cargo fmt --all -- --check` 均通过 |
 
 ### 已在 Windows 本机真实回环验证
 
@@ -88,10 +98,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 - P2P 数据面本机实测：独立 `aurora-p2p-server` + relay + host + smoke 三进程，输出 `1600×900` 帧、JPEG `174303` 字节（至少 3 个 60 KiB 分片），`frame via_p2p=true`，client UDP 计数 `sent=94 / received=909`，host `p2p_udp_datagrams_sent=784 / received=84`。
 - 服务端控制台真实浏览器实测：Chromium/Edge 与 Firefox 161.0.1 均打开 `/admin`，确认服务名 `aurora-desk-relay`、协议版本正确、uptime 自动刷新、P2P 面板存在、无房间码泄漏、无 console error；两个独立 Edge 实例同时打开时均可显示 `2 / 2` host/controller。Firefox 161.0.1 的 `/app` 客户端也完成 WASM 自检并收到 `1600×900`、JPEG `169377` 字节真实帧。
 - 浏览器客户端真实三端实测：relay + host + Edge `/app`，收到 `1600×900`、JPEG `169403` 字节真实帧；鼠标移动改变系统光标，左键 down/up 与 Shift down/up 被 `GetAsyncKeyState` 确认真实注入；页面打开后静置 35 秒仍保持连接且帧数持续增长，无 console error。
-- 多客户端并行实测：两个 host + 两个 controller（桌面 `aurora-smoke` + 浏览器 `/app`）同时在线，`/api/status` 返回 `rooms=2, hosts=2, controllers=2`；桌面会话保存 `1280×720` PNG，浏览器会话收到 `1600×900`、JPEG `169477` 字节帧；两个独立 admin 浏览器实例同时看到 `2 / 2`。
+- 管理员远控实测（`2026-12-06`）：relay 设置管理员账号后，浏览器登录 `/admin` 看到 `K7P-9RX-M4N` 与 host 在线；点击「接管此会话」自动填入会话码，输入 host 配对密码后当前标签页打开 `/app`，WASM 完成 Noise 握手并显示 `1600×900`、JPEG `156395` 字节真实帧；`/api/admin/overview` 随后为 `hosts=1, controllers=1, can_control=false`，证明第二控制端已被拒绝。
 - 文件传输双向实测：relay + host（`--receive-dir` + `--share-dir`）+ `aurora-smoke --upload ... --download ...`，800033 字节上传与 500035 字节下载均完成；两端 SHA-256 与源文件一致，接收目录无 `.aurora-part-*` 临时文件残留。
 - 文件传输单遍摘要实测（`2026-12-05`）：协议 v3 的 `FileOffer.sha256` 显示 `pending`，上传 800033 字节、下载 500035 字节完成后由 `FileDigest` 校验 SHA-256，均与磁盘文件一致；接收目录临时文件残留为 0，整轮 smoke 耗时约 2.9 秒。
 - 浏览器 `/app` 协议 v3 自检（`2026-12-05`）：Headless Edge 加载同源 WASM，`AuroraCore.selfTest()` 返回 `ok=true`、固定向量哈希 `f63f7294...e1dc92`；relay `/api/status` 返回 `protocol=3`。
+- 本地浏览器工作台（`2026-12-06`）：临时端口直接打开 `http://127.0.0.1:17965/` 能自动注入当前令牌并读取快照；隐藏/召唤命令使 `window_visible` 在 `false/true` 间切换；实际发送 `Ctrl+Alt+Shift+A` 可召唤与隐藏；隐藏后保留最小化刷新循环并从任务栏/Alt-Tab 移除，浏览器命令仍可立即唤回；发送窗口关闭请求后进程存活并隐藏到后台；浏览器「彻底退出」后进程退出且监听端口关闭。全程未生成截图。
 
 ### 已实现但仅代码/单测，未跨平台实机
 
@@ -123,7 +134,7 @@ cargo check --workspace --offline
   -> 通过；仅本机 LNK4044 链接器选项警告，0 个项目代码警告
 
 cargo test --workspace --offline
-  -> 全部通过：proto 22、file 11、relay 16、p2p 19、clipboard 1、host 15、client 15、web-core 3（102/102）
+  -> 全部通过：proto 22、file 11、relay 23、p2p 19、clipboard 1、host 17、client 30、web-core 3（126/126）
 
 cargo fmt --all -- --check
   -> 通过
@@ -190,7 +201,7 @@ relay 负责房间配对和密文转发，不参与 Noise 握手。controller �
 ### 前置条件
 
 - Windows 10/11 桌面会话；当前实机为 Windows 11 `10.0.26200`。
-- Rust 清单最低版本为 `1.85`；本次验证使用 `rustc 1.97.1`。
+- Rust 清单最低版本为 `1.89`；本次验证使用 `rustc 1.97.1`。
 - 本机回环使用 `ws://127.0.0.1:8765` 或其它回环端口；跨主机/公网必须使用 `wss://` 并配置 TLS 反向代理。
 - 项目目录不要保留 `target`。F 盘空间紧张时，把构建目录放到其它盘：
 
@@ -233,16 +244,20 @@ cargo run -p aurora-p2p --bin aurora-p2p-probe --release --offline -- `
 
 ### 本机 relay + host + smoke 回环
 
-终端 1，启动 relay。relay 读取 `AURORA_BIND`、`AURORA_MAX_ROOMS`、`AURORA_TRUST_PROXY`，没有 `--bind` 参数：
+终端 1，启动 relay。relay 读取 `AURORA_BIND`、`AURORA_MAX_ROOMS`、`AURORA_TRUST_PROXY`、`AURORA_ADMIN_USERNAME`、`AURORA_ADMIN_PASSWORD`，没有 `--bind` 参数：
 
 ```powershell
 $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 $env:AURORA_BIND = '127.0.0.1:18765'
 $env:AURORA_MAX_ROOMS = '32'
+$env:AURORA_ADMIN_USERNAME = 'admin'
+$env:AURORA_ADMIN_PASSWORD = '<至少 12 位的管理员密码；不要与 host 配对密码相同>'
 # 仅当 relay 只接受可信反向代理访问时再设置；用于按真实客户端 IP 限流
 # $env:AURORA_TRUST_PROXY = '1'
 cargo run -p aurora-relay --offline
 ```
+
+随后打开 `http://127.0.0.1:18765/admin`，输入管理员账号和密码。host 上线后页面会显示完整会话码和角色；点击「接管此会话」或手动填写会话码，再输入 host 的配对密码，即可在当前标签页打开 `/app` 远控。管理员密码通过环境变量注入，不要提交到仓库、写入日志或放进公开截图。HTTPS 反向代理部署还需设置 `X-Forwarded-Proto`，否则管理员 Cookie 不会带 `Secure`。
 
 终端 2，启动 host。默认只打印会话码和掩码密码；本机需要完整密码配对时，显式加 `--show-password`，且不要把该输出贴到公开日志或截图。密码推荐用 `--password-stdin`（从 stdin 读一行）或 `--password-file <仅本人可读的文件>` 传入；`--password <值>` 会出现在进程命令行，不建议使用，程序会在 stderr 警告：
 
@@ -284,13 +299,16 @@ $env:AURORA_MASK_SECRETS = '1'     # 只用于截图遮罩密码
 cargo run -p aurora-client --offline
 ```
 
+启动后默认同时开启本地浏览器工作台。在「设置 → 后台与窗口」可配置后台行为、浏览器端口和全局快捷键；浏览器直接打开 `http://127.0.0.1:17865/`（端口被修改时用新端口）即可使用。关闭原生窗口或关闭浏览器标签页都不会结束后台进程；客户端里的「彻底退出 Aurora Desk」和浏览器中的「彻底退出」是仅有的正常退出入口。
+
 ## 功能矩阵
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
 | relay 房间配对与密文转发 | Windows 已实测 | `/ws`、`/health`、1 host + 1 controller、真实 WebSocket 测试 |
-| 服务端 Web 控制台 | Windows 已实测 | 同源 `/`、`/admin`、`/api/status`；Chromium 与 Firefox 实测，只读且不显示秘密 |
+| 管理员 Web 控制台与浏览器接管 | Windows 已实测 | `/admin` 管理员登录、在线 host/controller 快照、会话码/IP/时长、`/api/admin/*` 受保护接口；可从页面直接进入 `/app` 完成真实 Noise 远控 |
 | 浏览器 controller | Windows 已实测 | 同源 `/app`，WASM 内完成 Noise/Argon2id/bincode；收到真实 JPEG，键鼠真实注入；仅 relay 数据面 |
+| 本地浏览器工作台与后台运行 | Windows 已实测 | 默认 `127.0.0.1:17865`；浏览器直连、召唤/隐藏客户端、全局快捷键、明确退出；关闭窗口只隐藏到后台 |
 | UDP rendezvous / NAT 打洞探测 | Windows 本机已实测 | 独立 `aurora-p2p-server` 或 relay 内嵌；真实双进程 `punch_ok`，跨公网 NAT 未验收 |
 | P2P 屏幕数据面 | Windows 本机已实测 | 打洞后 QUIC + Noise 承载屏幕帧，失败/5 秒无数据自动回退 relay；跨公网 NAT/弱网未验收 |
 | 被控端屏幕采集与 JPEG | Windows 已实测 | `xcap` 真实采集；采集在线程 + 有界 channel 中运行 |
@@ -316,8 +334,8 @@ cargo run -p aurora-client --offline
 - controller 与 host 使用 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`；PSK 由密码和会话码经 Argon2id 派生。
 - relay 只看到房间码、密文长度、时序和连接元数据，不能解密 `payload`。
 - 浏览器客户端复用同一 `Noise_XXpsk3` 协议，在 WASM 内完成握手和传输加解密；密码与 PSK 不发送给 relay。WASM 由 relay 同源提供，因此被攻陷的 relay 可以篡改页面代码——这是 Web 部署边界，不能把“同源页面”当成比 relay 更可信。
-- 控制台是只读页面且不显示密码、PSK、密钥或完整会话码；动态文本全部通过 `textContent` 写入，避免 XSS。
-- relay 当前限制：单房间 2 人、单条 WebSocket 消息 2 MiB、单条 payload 768 KiB、每连接 16 MiB/s（突发 24 MiB）按字节限流、单房间 60 秒 10 次加入尝试、按来源 IP 60 秒 60 次加入尝试、单 IP 8 个活跃房间/10 分钟 20 次建房尝试、最多 512 个房间；房间寿命 12 小时、无 controller 时 10 分钟空闲清理。出站队列满时用背压等待，不静默丢弃密文。
+- 管理员页面需要登录，公开 `/api/status` 仍只显示聚合计数；受保护 `/api/admin/overview` 会显示完整会话码与来源 IP，但永不显示密码、PSK、密钥、设备名或画面。动态文本全部通过 `textContent` 写入，避免 XSS。
+- relay 当前限制：单房间 2 人、单条 WebSocket JSON 消息 256 KiB、单个二进制 payload 密文 65,535 字节、每连接 16 MiB/s（突发 24 MiB）按字节限流、单房间 60 秒 10 次加入尝试、按来源 IP 60 秒 60 次加入尝试、单 IP 8 个活跃房间/10 分钟 20 次建房尝试、最多 512 个房间；房间寿命 12 小时、无 controller 时 10 分钟空闲清理。出站队列满时用背压等待，不静默丢弃密文。
 - 反向代理后若要让 relay 按真实客户端 IP 限流，必须显式设置 `AURORA_TRUST_PROXY=1`，并只允许可信代理访问 relay；否则会使用 TCP 对端地址（代理 IP）。relay 看不到 Noise 握手结果，当前没有按密码失败次数锁定的能力。
 - 公网必须使用 `wss://` 并校验证书；relay 自身不做 TLS 终止，需由 Caddy/Nginx 等反向代理终止 TLS。
 - 日志不得记录密码、PSK、会话密钥、屏幕内容或剪贴板内容。host CLI 默认只打印掩码密码；`--show-password` 才会输出完整值，该输出同样不得贴到公开日志。

@@ -3,6 +3,5 @@
 *.pdb
 .DS_Store
 dist/
-work/runtime/
-work/test-output/
+work/
 

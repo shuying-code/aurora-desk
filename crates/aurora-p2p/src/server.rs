@@ -27,6 +27,10 @@ pub const DEFAULT_MAX_ROOMS: usize = 1024;
 const MAX_DATAGRAM: usize = 65_535;
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
 const IP_WINDOW_IDLE: Duration = Duration::from_secs(10 * 60);
+/// Source addresses can be spoofed, so keep the per-IP bucket map bounded.
+/// When it is full, drop an arbitrary entry; rate-limited clients will simply
+/// reinsert themselves on their next probe.
+const MAX_IP_WINDOWS: usize = 16_384;
 const STUN_HEADER_LEN: usize = 20;
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_SUCCESS: u16 = 0x0101;
@@ -187,6 +191,11 @@ impl ServerState {
 
     fn rate_allow(&mut self, ip: IpAddr, now: Instant) -> bool {
         let config = &self.config;
+        if !self.ip_windows.contains_key(&ip) && self.ip_windows.len() >= MAX_IP_WINDOWS {
+            if let Some(victim) = self.ip_windows.keys().next().copied() {
+                self.ip_windows.remove(&victim);
+            }
+        }
         let window = self
             .ip_windows
             .entry(ip)

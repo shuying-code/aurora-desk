@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fmt,
     net::SocketAddr,
     path::PathBuf,
     time::{Duration, Instant},
@@ -7,7 +8,9 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_clipboard::ClipboardBridge;
-use aurora_file::{FileOfferInfo, IncomingTransfer, OutgoingFile};
+use aurora_file::{
+    FileOfferInfo, IncomingTransfer, OutgoingFile, TRANSFER_CHUNKS_PER_TICK, TRANSFER_TICK_INTERVAL,
+};
 use aurora_p2p::{connect_controller, P2pDataStats};
 use aurora_proto::{
     decode_host, derive_p2p_session_id, encode_control, normalize_code, now_ms, AssembledFrame,
@@ -17,7 +20,7 @@ use aurora_proto::{
 };
 use image::ImageFormat;
 use rand::Rng;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::transport::{connect_relay, join_room, RelayWire};
 
@@ -39,7 +42,7 @@ const FILE_UPLOAD_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// host-offered download ids (which start at 1).
 const FILE_UPLOAD_ID_BASE: u32 = 0x8000_0000;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ControllerConfig {
     pub relay_url: String,
     pub code: String,
@@ -55,6 +58,25 @@ pub struct ControllerConfig {
     pub download_dir: Option<PathBuf>,
     /// Optional UDP rendezvous address. Empty/None keeps relay-only behavior.
     pub p2p_server: Option<String>,
+}
+
+impl fmt::Debug for ControllerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControllerConfig")
+            .field("relay_url", &self.relay_url)
+            .field("code", &self.code)
+            .field("password", &"<redacted>")
+            .field("client_name", &self.client_name)
+            .field("quality", &self.quality)
+            .field("max_width", &self.max_width)
+            .field("target_fps", &self.target_fps)
+            .field("input_enabled", &self.input_enabled)
+            .field("allow_clipboard", &self.allow_clipboard)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .field("download_dir", &self.download_dir)
+            .field("p2p_server", &self.p2p_server)
+            .finish()
+    }
 }
 
 impl Default for ControllerConfig {
@@ -140,6 +162,9 @@ pub struct RemoteFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Original JPEG payload, kept so the local browser UI can stream the
+    /// encoded frame without re-encoding the decoded RGBA buffer.
+    pub jpeg: Vec<u8>,
     pub received_at: Instant,
     pub jpeg_bytes: usize,
     /// True when this frame was assembled from the authenticated UDP P2P path.
@@ -461,6 +486,13 @@ enum P2pClientEvent {
     Failed(String),
 }
 
+#[derive(Clone)]
+struct FrameDecodeJob {
+    frame: AssembledFrame,
+    via_p2p: bool,
+    received_at: Instant,
+}
+
 struct ClientP2p {
     attempted: bool,
     requested_at: Option<Instant>,
@@ -648,6 +680,8 @@ async fn connected_loop(
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
 
+    let (decode_tx, decode_rx) = watch::channel(None::<FrameDecodeJob>);
+    tokio::spawn(run_frame_decoder(decode_rx, events.clone()));
     let mut assembler = FrameAssembler::new();
     let mut gate = FrameGate::new();
     let mut p2p = ClientP2p::default();
@@ -684,7 +718,7 @@ async fn connected_loop(
     let mut upload_ack: Option<(FileOfferInfo, PathBuf)> = None;
     let mut next_upload_id = FILE_UPLOAD_ID_BASE;
     let mut last_file_progress: Option<Instant> = None;
-    let mut file_tick = tokio::time::interval(Duration::from_millis(10));
+    let mut file_tick = tokio::time::interval(TRANSFER_TICK_INTERVAL);
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
@@ -955,8 +989,11 @@ async fn connected_loop(
                     message @ HostMessage::FrameChunk { .. } => {
                         if let Some(frame) = accept_frame(&mut gate, &mut assembler, message)? {
                             p2p.relay_frames = p2p.relay_frames.saturating_add(1);
-                            let _ =
-                                events.try_send(ControllerEvent::Frame(decode_frame(frame, false)?));
+                            decode_tx.send_replace(Some(FrameDecodeJob {
+                                frame,
+                                via_p2p: false,
+                                received_at: Instant::now(),
+                            }));
                         }
                     }
                     HostMessage::P2pAccept {
@@ -1324,26 +1361,30 @@ async fn connected_loop(
                         generation,
                         message,
                     }) => {
-                        let seq = match &message {
-                            HostMessage::FrameChunk { seq, .. } => *seq,
-                            _ => 0,
-                        };
                         if p2p.active && generation >= p2p.generation {
                             p2p.last_activity = Instant::now();
                             if let Some(frame) =
                                 accept_frame(&mut gate, &mut assembler, message)?
                             {
+                                let seq = frame.seq;
                                 p2p.p2p_frames = p2p.p2p_frames.saturating_add(1);
-                                let _ = events.try_send(ControllerEvent::Frame(decode_frame(
-                                    frame, true,
-                                )?));
+                                decode_tx.send_replace(Some(FrameDecodeJob {
+                                    frame,
+                                    via_p2p: true,
+                                    received_at: Instant::now(),
+                                }));
+                                // Acknowledge one complete frame instead of
+                                // every 60 KiB chunk. This cuts relay control
+                                // traffic and Noise sealing work by 3-4x while
+                                // the heartbeat keeps the host watchdog fresh
+                                // on static screens.
+                                let _ = send_control(
+                                    &mut session,
+                                    &mut wire,
+                                    &ControlMessage::P2pAck { generation, seq },
+                                )
+                                .await;
                             }
-                            let _ = send_control(
-                                &mut session,
-                                &mut wire,
-                                &ControlMessage::P2pAck { generation, seq },
-                            )
-                            .await;
                         }
                     }
                     Some(P2pClientEvent::Heartbeat { generation, seq }) => {
@@ -1452,7 +1493,7 @@ async fn connected_loop(
                 let offer = file.offer().clone();
                 let mut finished = false;
                 let mut failed: Option<String> = None;
-                for _ in 0..8 {
+                for _ in 0..TRANSFER_CHUNKS_PER_TICK {
                     match file.next_chunk() {
                         Ok(Some((offset, data))) => {
                             let transferred = offset.saturating_add(data.len() as u64);
@@ -1609,21 +1650,61 @@ fn send_control<'a>(
     })
 }
 
-fn decode_frame(frame: AssembledFrame, via_p2p: bool) -> Result<RemoteFrame, Failure> {
+async fn run_frame_decoder(
+    mut jobs: watch::Receiver<Option<FrameDecodeJob>>,
+    events: mpsc::Sender<ControllerEvent>,
+) {
+    loop {
+        if jobs.changed().await.is_err() {
+            return;
+        }
+        let Some(job) = jobs.borrow_and_update().clone() else {
+            continue;
+        };
+        let decoded = match tokio::task::spawn_blocking(move || decode_frame(job)).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(error)) => {
+                let _ = events.try_send(ControllerEvent::Notice(
+                    NoticeLevel::Warning,
+                    format!("画面解码失败，已丢弃该帧: {error}"),
+                ));
+                continue;
+            }
+            Err(_) => return,
+        };
+        // If newer frame data arrived while this JPEG was decoding, sending
+        // the completed (but stale) frame would only add queue latency.
+        if jobs.has_changed().unwrap_or(true) {
+            continue;
+        }
+        if events.send(ControllerEvent::Frame(decoded)).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn decode_frame(job: FrameDecodeJob) -> Result<RemoteFrame, String> {
+    let FrameDecodeJob {
+        frame,
+        via_p2p,
+        received_at,
+    } = job;
     if frame.width == 0 || frame.height == 0 || frame.data.len() > aurora_proto::MAX_FRAME_BYTES {
-        return Err(Failure::Network("被控端画面尺寸无效".into()));
+        return Err("被控端画面尺寸无效".into());
     }
     let image = image::load_from_memory_with_format(&frame.data, ImageFormat::Jpeg)
-        .map_err(|_| Failure::Network("JPEG 画面解码失败".into()))?;
+        .map_err(|_| "JPEG 画面解码失败".to_string())?;
     let rgba = image.to_rgba8();
+    let jpeg_bytes = frame.data.len();
     Ok(RemoteFrame {
         seq: frame.seq,
         monitor_id: frame.monitor_id,
         width: rgba.width(),
         height: rgba.height(),
         rgba: rgba.into_raw(),
-        received_at: Instant::now(),
-        jpeg_bytes: frame.data.len(),
+        jpeg: frame.data,
+        received_at,
+        jpeg_bytes,
         via_p2p,
     })
 }
@@ -1737,5 +1818,16 @@ mod tests {
         assert!(!gate.accepts(0, 30, 0, 8, 4));
         // A duplicate P2P chunk after completion is also rejected.
         assert!(!gate.accepts(2, 30, 4, 8, 4));
+    }
+
+    #[test]
+    fn controller_config_debug_redacts_password() {
+        let config = ControllerConfig {
+            password: "correct horse battery".into(),
+            ..ControllerConfig::default()
+        };
+        let output = format!("{config:?}");
+        assert!(!output.contains("correct horse battery"));
+        assert!(output.contains("<redacted>"));
     }
 }

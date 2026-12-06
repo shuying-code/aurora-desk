@@ -3,14 +3,19 @@ pub mod input;
 
 use std::{
     collections::HashMap,
+    fmt,
     net::SocketAddr,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_clipboard::ClipboardBridge;
-use aurora_file::{list_shared_files, IncomingTransfer, OutgoingFile, ReceivePolicy};
+use aurora_file::{
+    list_shared_files, IncomingTransfer, OutgoingFile, ReceivePolicy, TRANSFER_CHUNKS_PER_TICK,
+    TRANSFER_TICK_INTERVAL,
+};
 use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
     decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
@@ -18,9 +23,11 @@ use aurora_proto::{
     ProtoError, QualityUpdate, RelayClientMessage, RelayServerMessage, SecureSession,
     FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
 };
-use capture::{capture_jpeg, host_info, map_to_screen, CaptureTarget};
+use bytes::Bytes;
+use capture::{host_info, map_to_screen, CaptureCache, CaptureTarget};
 use futures_util::{SinkExt, StreamExt};
 use input::InputInjector;
+use parking_lot::Mutex;
 use rand::Rng;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{
@@ -40,7 +47,7 @@ const CONTROL_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HostConfig {
     pub relay_url: String,
     pub code: Option<String>,
@@ -63,6 +70,27 @@ pub struct HostConfig {
     pub file_receive_quota_bytes: Option<u64>,
     /// Optional UDP rendezvous address. Empty/None keeps the relay-only path.
     pub p2p_server: Option<String>,
+}
+
+impl fmt::Debug for HostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostConfig")
+            .field("relay_url", &self.relay_url)
+            .field("code", &self.code)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("device_name", &self.device_name)
+            .field("monitor_id", &self.monitor_id)
+            .field("quality", &self.quality)
+            .field("max_width", &self.max_width)
+            .field("target_fps", &self.target_fps)
+            .field("allow_input", &self.allow_input)
+            .field("allow_clipboard", &self.allow_clipboard)
+            .field("file_receive_dir", &self.file_receive_dir)
+            .field("file_share_dir", &self.file_share_dir)
+            .field("file_receive_quota_bytes", &self.file_receive_quota_bytes)
+            .field("p2p_server", &self.p2p_server)
+            .finish()
+    }
 }
 
 impl Default for HostConfig {
@@ -205,6 +233,8 @@ impl Drop for HostSession {
 }
 
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type WsSink = futures_util::stream::SplitSink<Ws, Message>;
+type WsStream = futures_util::stream::SplitStream<Ws>;
 
 async fn host_task(
     config: HostConfig,
@@ -330,9 +360,9 @@ async fn serve_once(
         allow_clipboard: config.allow_clipboard,
     };
     let p2p_server = config.p2p_endpoint()?;
+    let mut link = HostLink::new(wire, session);
     stream_loop(
-        &mut session,
-        &mut wire,
+        &mut link,
         &mut shared,
         p2p_server,
         code,
@@ -387,6 +417,7 @@ struct HostP2p {
     stats: P2pDataStats,
     frames_sent: u64,
     relay_frames_sent: u64,
+    frames_dropped: u64,
 }
 
 fn spawn_p2p_host(
@@ -481,12 +512,7 @@ async fn recv_p2p_event(events: &mut Option<mpsc::Receiver<P2pHostEvent>>) -> Op
     }
 }
 
-async fn fallback_host_p2p(
-    session: &mut SecureSession,
-    wire: &mut HostWire,
-    p2p: &mut HostP2p,
-    reason: &str,
-) -> Result<()> {
+async fn fallback_host_p2p(link: &HostLink, p2p: &mut HostP2p, reason: &str) -> Result<()> {
     if let Some(sender) = p2p.sender.take() {
         sender.task.abort();
     }
@@ -501,7 +527,7 @@ async fn fallback_host_p2p(
         active: false,
         reason: reason.to_string(),
     };
-    send_host(session, wire, &status).await?;
+    link.send_host(status).await?;
     warn!(
         generation = p2p.generation,
         reason, "P2P data path fell back to relay"
@@ -510,8 +536,7 @@ async fn fallback_host_p2p(
 }
 
 async fn stream_loop(
-    session: &mut SecureSession,
-    wire: &mut HostWire,
+    link: &mut HostLink,
     state: &mut SharedState,
     p2p_server: Option<SocketAddr>,
     code: &str,
@@ -526,7 +551,7 @@ async fn stream_loop(
             .await
             .context("输入初始化任务失败")??
     };
-    let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(2);
+    let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
     let (settings_tx, settings_rx) = watch::channel(state.quality.clone());
     let capture_targets = state.targets.clone();
     let capture_initial = state.target.clone();
@@ -546,7 +571,7 @@ async fn stream_loop(
     let mut incoming_upload: Option<IncomingTransfer> = None;
     let mut offered_files: HashMap<u32, OutgoingFile> = HashMap::new();
     let mut active_download: Option<OutgoingFile> = None;
-    let mut file_tick = tokio::time::interval(Duration::from_millis(10));
+    let mut file_tick = tokio::time::interval(TRANSFER_TICK_INTERVAL);
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     if let Some(share_dir) = file_share_dir.clone() {
@@ -567,16 +592,12 @@ async fn stream_loop(
             Ok(Ok(files)) => {
                 for file in files {
                     let offer = file.offer().clone();
-                    send_host(
-                        session,
-                        wire,
-                        &HostMessage::FileOffer {
-                            transfer_id: offer.transfer_id,
-                            name: offer.name.clone(),
-                            size: offer.size,
-                            sha256: offer.sha256.unwrap_or(FILE_DIGEST_PENDING),
-                        },
-                    )
+                    link.send_host(HostMessage::FileOffer {
+                        transfer_id: offer.transfer_id,
+                        name: offer.name.clone(),
+                        size: offer.size,
+                        sha256: offer.sha256.unwrap_or(FILE_DIGEST_PENDING),
+                    })
                     .await?;
                     offered_files.insert(offer.transfer_id, file);
                 }
@@ -595,7 +616,7 @@ async fn stream_loop(
                 match capture {
                     Some(CaptureEvent::Frame { width, height, data }) => {
                         seq = seq.wrapping_add(1);
-                        send_frame(session, wire, &mut p2p, seq, &state.target.monitor, width, height, data).await?;
+                        send_frame(link, &mut p2p, seq, &state.target.monitor, width, height, data).await?;
                     }
                     Some(CaptureEvent::Error(err)) => {
                         if last_capture_error
@@ -604,14 +625,11 @@ async fn stream_loop(
                         {
                             warn!(error = %err, "screen capture failed");
                             last_capture_error = Some(Instant::now());
-                            let _ = send_host(
-                                session,
-                                wire,
-                                &HostMessage::Notice {
+                            let _ = link
+                                .send_host(HostMessage::Notice {
                                     level: aurora_proto::NoticeLevel::Warning,
                                     text: "屏幕采集暂时失败，正在重试".into(),
-                                },
-                            )
+                                })
                             .await;
                         }
                     }
@@ -621,22 +639,16 @@ async fn stream_loop(
                     }
                 }
             }
-            payload = wire.recv_payload() => {
-                let payload = payload?;
-                let plain = session.open(&payload)
-                    .map_err(|_| anyhow!("会话密文校验失败"))?;
-                let message = decode_control(&plain)?;
+            message = link.recv_control() => {
+                let message = message?;
                 last_control = Instant::now();
                 match message {
                     ControlMessage::P2pRequest { client_token } => {
                         if p2p.attempted {
-                            let _ = send_host(
-                                session,
-                                wire,
-                                &HostMessage::P2pReject {
+                            let _ = link
+                                .send_host(HostMessage::P2pReject {
                                     reason: "本次会话已尝试过 P2P".into(),
-                                },
-                            )
+                                })
                             .await;
                         } else if let Some(server) = p2p_server {
                             p2p.attempted = true;
@@ -645,16 +657,12 @@ async fn stream_loop(
                             let session_id =
                                 derive_p2p_session_id(code, &client_token, &host_token)?;
                             let generation = p2p.generation.saturating_add(1).max(1);
-                            send_host(
-                                session,
-                                wire,
-                                &HostMessage::P2pAccept {
+                            link.send_host(HostMessage::P2pAccept {
                                     generation,
                                     host_token,
-                                },
-                            )
+                                })
                             .await?;
-                            let (frame_tx, frame_rx) = mpsc::channel(4);
+                            let (frame_tx, frame_rx) = mpsc::channel(1);
                             let (event_tx, event_rx) = mpsc::channel(16);
                             let task = spawn_p2p_host(
                                 server,
@@ -674,13 +682,9 @@ async fn stream_loop(
                             info!(generation, "P2P setup started");
                         } else {
                             p2p.attempted = true;
-                            send_host(
-                                session,
-                                wire,
-                                &HostMessage::P2pReject {
+                            link.send_host(HostMessage::P2pReject {
                                     reason: "被控端未配置 P2P 服务".into(),
-                                },
-                            )
+                                })
                             .await?;
                         }
                     }
@@ -699,22 +703,21 @@ async fn stream_loop(
                                 .targets
                                 .iter()
                                 .find(|target| target.monitor.id == monitor_id)
-                                .cloned()
-                                .unwrap_or_else(|| state.target.clone());
-                            let (px, py) = map_to_screen(&target.monitor, 0, 0, x, y);
-                            let injector = &mut injector;
-                            let result = tokio::task::block_in_place(|| injector.pointer(px, py));
-                            if let Err(err) = result {
-                                warn!(error = %err, "pointer injection failed");
+                                .cloned();
+                            if !x.is_finite() || !y.is_finite() {
+                                warn!(monitor_id, "pointer rejected: non-finite coordinate");
+                            } else if let Some(target) = target {
+                                let (px, py) = map_to_screen(&target.monitor, 0, 0, x, y);
+                                let injector = &mut injector;
+                                let result =
+                                    tokio::task::block_in_place(|| injector.pointer(px, py));
+                                if let Err(err) = result {
+                                    warn!(error = %err, "pointer injection failed");
+                                } else {
+                                    debug!(monitor_id, x, y, px, py, "pointer injected");
+                                }
                             } else {
-                                debug!(
-                                    monitor_id,
-                                    x,
-                                    y,
-                                    px,
-                                    py,
-                                    "pointer injected"
-                                );
+                                warn!(monitor_id, "pointer rejected: unknown monitor");
                             }
                         } else {
                             debug!("pointer ignored: input disabled");
@@ -770,20 +773,14 @@ async fn stream_loop(
                         sha256,
                     } => {
                         if incoming_upload.is_some() {
-                            let _ = send_host(
-                                session,
-                                wire,
-                                &HostMessage::FileCancel { transfer_id },
-                            )
+                            let _ = link
+                                .send_host(HostMessage::FileCancel { transfer_id })
                             .await;
-                            let _ = send_host(
-                                session,
-                                wire,
-                                &HostMessage::Notice {
+                            let _ = link
+                                .send_host(HostMessage::Notice {
                                     level: aurora_proto::NoticeLevel::Warning,
                                     text: "已有文件上传任务，请等待完成".into(),
-                                },
-                            )
+                                })
                             .await;
                         } else if let Some(dir) = file_receive_dir.as_deref() {
                             let policy = ReceivePolicy {
@@ -801,66 +798,44 @@ async fn stream_loop(
                                         "file upload accepted"
                                     );
                                     incoming_upload = Some(transfer);
-                                    send_host(
-                                        session,
-                                        wire,
-                                        &HostMessage::FileAccept { transfer_id },
-                                    )
+                                    link.send_host(HostMessage::FileAccept { transfer_id })
                                     .await?;
                                 }
                                 Err(err) => {
-                                    let _ = send_host(
-                                        session,
-                                        wire,
-                                        &HostMessage::FileCancel { transfer_id },
-                                    )
+                                    let _ = link
+                                        .send_host(HostMessage::FileCancel { transfer_id })
                                     .await;
-                                    let _ = send_host(
-                                        session,
-                                        wire,
-                                        &HostMessage::Notice {
+                                    let _ = link
+                                        .send_host(HostMessage::Notice {
                                             level: aurora_proto::NoticeLevel::Warning,
                                             text: format!("文件被拒绝: {err}"),
-                                        },
-                                    )
+                                        })
                                     .await;
                                 }
                             }
                         } else {
-                            let _ = send_host(
-                                session,
-                                wire,
-                                &HostMessage::FileCancel { transfer_id },
-                            )
+                            let _ = link
+                                .send_host(HostMessage::FileCancel { transfer_id })
                             .await;
-                            let _ = send_host(
-                                session,
-                                wire,
-                                &HostMessage::Notice {
+                            let _ = link
+                                .send_host(HostMessage::Notice {
                                     level: aurora_proto::NoticeLevel::Info,
                                     text: "被控端未启用文件接收".into(),
-                                },
-                            )
+                                })
                             .await;
                         }
                     }
                     ControlMessage::FileAccept { transfer_id } => {
                         if let Some(file) = offered_files.remove(&transfer_id) {
                             if active_download.is_some() {
-                                let _ = send_host(
-                                    session,
-                                    wire,
-                                    &HostMessage::FileCancel { transfer_id },
-                                )
+                                let _ = link
+                                    .send_host(HostMessage::FileCancel { transfer_id })
                                 .await;
-                                let _ = send_host(
-                                    session,
-                                    wire,
-                                    &HostMessage::Notice {
+                                let _ = link
+                                    .send_host(HostMessage::Notice {
                                         level: aurora_proto::NoticeLevel::Warning,
                                         text: "已有文件下载任务，请等待完成".into(),
-                                    },
-                                )
+                                    })
                                 .await;
                             } else {
                                 info!(
@@ -893,20 +868,14 @@ async fn stream_loop(
                                     .map(|transfer| transfer.name().to_string())
                                     .unwrap_or_else(|| "文件".into());
                                 incoming_upload = None;
-                                let _ = send_host(
-                                    session,
-                                    wire,
-                                    &HostMessage::FileCancel { transfer_id },
-                                )
+                                let _ = link
+                                    .send_host(HostMessage::FileCancel { transfer_id })
                                 .await;
-                                let _ = send_host(
-                                    session,
-                                    wire,
-                                    &HostMessage::Notice {
+                                let _ = link
+                                    .send_host(HostMessage::Notice {
                                         level: aurora_proto::NoticeLevel::Error,
                                         text: format!("{name} 接收失败: {err}"),
-                                    },
-                                )
+                                    })
                                 .await;
                             }
                         }
@@ -928,37 +897,24 @@ async fn stream_loop(
                                         size,
                                         "file upload saved"
                                     );
-                                    send_host(
-                                        session,
-                                        wire,
-                                        &HostMessage::FileComplete { transfer_id },
-                                    )
+                                    link.send_host(HostMessage::FileComplete { transfer_id })
                                     .await?;
-                                    let _ = send_host(
-                                        session,
-                                        wire,
-                                        &HostMessage::Notice {
+                                    let _ = link
+                                        .send_host(HostMessage::Notice {
                                             level: aurora_proto::NoticeLevel::Info,
                                             text: format!("已接收文件 {name}（{size} 字节）"),
-                                        },
-                                    )
+                                        })
                                     .await;
                                 }
                                 Err(err) => {
-                                    let _ = send_host(
-                                        session,
-                                        wire,
-                                        &HostMessage::FileCancel { transfer_id },
-                                    )
+                                    let _ = link
+                                        .send_host(HostMessage::FileCancel { transfer_id })
                                     .await;
-                                    let _ = send_host(
-                                        session,
-                                        wire,
-                                        &HostMessage::Notice {
+                                    let _ = link
+                                        .send_host(HostMessage::Notice {
                                             level: aurora_proto::NoticeLevel::Error,
                                             text: format!("{name} 校验失败: {err}"),
-                                        },
-                                    )
+                                        })
                                     .await;
                                 }
                             }
@@ -983,20 +939,14 @@ async fn stream_loop(
                                     .map(|transfer| transfer.name().to_string())
                                     .unwrap_or_else(|| "文件".into());
                                 incoming_upload = None;
-                                let _ = send_host(
-                                    session,
-                                    wire,
-                                    &HostMessage::FileCancel { transfer_id },
-                                )
+                                let _ = link
+                                    .send_host(HostMessage::FileCancel { transfer_id })
                                 .await;
-                                let _ = send_host(
-                                    session,
-                                    wire,
-                                    &HostMessage::Notice {
+                                let _ = link
+                                    .send_host(HostMessage::Notice {
                                         level: aurora_proto::NoticeLevel::Warning,
                                         text: format!("{name} 摘要无效: {err}"),
-                                    },
-                                )
+                                    })
                                 .await;
                             }
                         }
@@ -1010,14 +960,11 @@ async fn stream_loop(
                             let transfer = incoming_upload.take().expect("checked above");
                             let name = transfer.name().to_string();
                             transfer.cancel();
-                            let _ = send_host(
-                                session,
-                                wire,
-                                &HostMessage::Notice {
+                            let _ = link
+                                .send_host(HostMessage::Notice {
                                     level: aurora_proto::NoticeLevel::Info,
                                     text: format!("文件上传已取消: {name}"),
-                                },
-                            )
+                                })
                             .await;
                         }
                         if active_download
@@ -1030,16 +977,13 @@ async fn stream_loop(
                         }
                     }
                     ControlMessage::Ping { sequence } => {
-                        send_host(session, wire, &HostMessage::Pong { sequence }).await?;
+                        link.send_host(HostMessage::Pong { sequence }).await?;
                     }
                     ControlMessage::Bye => {
-                        let _ = send_host(
-                            session,
-                            wire,
-                            &HostMessage::Bye {
+                        let _ = link
+                            .send_host(HostMessage::Bye {
                                 reason: "控制端已断开".into(),
-                            },
-                        )
+                            })
                         .await;
                         return Ok(());
                     }
@@ -1056,15 +1000,11 @@ async fn stream_loop(
                         p2p.active = true;
                         p2p.generation = generation;
                         p2p.last_ack = Some(Instant::now());
-                        send_host(
-                            session,
-                            wire,
-                            &HostMessage::P2pStatus {
+                        link.send_host(HostMessage::P2pStatus {
                                 generation,
                                 active: true,
                                 reason: String::new(),
-                            },
-                        )
+                            })
                         .await?;
                         info!(generation, %local, %remote, "P2P data path active");
                     }
@@ -1073,6 +1013,7 @@ async fn stream_loop(
                         info!(
                             generation = p2p.generation,
                             p2p_frames_sent = p2p.frames_sent,
+                            p2p_frames_dropped = p2p.frames_dropped,
                             relay_frames_sent = p2p.relay_frames_sent,
                             p2p_app_frames = stats.frames_sent,
                             p2p_app_bytes = stats.bytes_sent,
@@ -1082,15 +1023,15 @@ async fn stream_loop(
                         );
                     }
                     Some(P2pHostEvent::Failed(reason)) => {
-                        fallback_host_p2p(session, wire, &mut p2p, &reason).await?;
+                        fallback_host_p2p(link, &mut p2p, &reason).await?;
                     }
                     Some(P2pHostEvent::Ended(reason)) => {
-                        fallback_host_p2p(session, wire, &mut p2p, &reason).await?;
+                        fallback_host_p2p(link, &mut p2p, &reason).await?;
                     }
                     None => {
                         p2p_events = None;
                         if p2p.active || p2p.sender.is_some() {
-                            fallback_host_p2p(session, wire, &mut p2p, "P2P 数据通道已关闭")
+                            fallback_host_p2p(link, &mut p2p, "P2P 数据通道已关闭")
                                 .await?;
                         }
                     }
@@ -1098,7 +1039,7 @@ async fn stream_loop(
             }
             _ = p2p_watchdog.tick() => {
                 if p2p.active && p2p_ack_expired(p2p.last_ack, Instant::now()) {
-                    fallback_host_p2p(session, wire, &mut p2p, "P2P 数据通道 4 秒无确认")
+                    fallback_host_p2p(link, &mut p2p, "P2P 数据通道 4 秒无确认")
                         .await?;
                 }
             }
@@ -1107,18 +1048,15 @@ async fn stream_loop(
                 let transfer_id = file.offer().transfer_id;
                 let mut finished = false;
                 let mut failed: Option<String> = None;
-                for _ in 0..8 {
+                for _ in 0..TRANSFER_CHUNKS_PER_TICK {
                     match file.next_chunk() {
                         Ok(Some((offset, data))) => {
-                            if let Err(err) = send_host(
-                                session,
-                                wire,
-                                &HostMessage::FileChunk {
+                            if let Err(err) = link
+                                .send_host(HostMessage::FileChunk {
                                     transfer_id,
                                     offset,
                                     data,
-                                },
-                            )
+                                })
                             .await
                             {
                                 failed = Some(err.to_string());
@@ -1130,24 +1068,18 @@ async fn stream_loop(
                                 failed = Some("文件摘要未能生成".into());
                                 break;
                             };
-                            if let Err(err) = send_host(
-                                session,
-                                wire,
-                                &HostMessage::FileDigest {
+                            if let Err(err) = link
+                                .send_host(HostMessage::FileDigest {
                                     transfer_id,
                                     sha256: digest,
-                                },
-                            )
+                                })
                             .await
                             {
                                 failed = Some(err.to_string());
                                 break;
                             }
-                            match send_host(
-                                session,
-                                wire,
-                                &HostMessage::FileComplete { transfer_id },
-                            )
+                            match link
+                                .send_host(HostMessage::FileComplete { transfer_id })
                             .await
                             {
                                 Ok(()) => finished = true,
@@ -1163,11 +1095,8 @@ async fn stream_loop(
                 }
                 if let Some(error) = failed {
                     warn!(transfer_id, %error, "file download failed");
-                    let _ = send_host(
-                        session,
-                        wire,
-                        &HostMessage::FileCancel { transfer_id },
-                    )
+                    let _ = link
+                        .send_host(HostMessage::FileCancel { transfer_id })
                     .await;
                 } else if finished {
                     info!(transfer_id, "file download finished");
@@ -1183,7 +1112,7 @@ async fn stream_loop(
             clipboard_event = clipboard.recv(), if clipboard.is_enabled() => {
                 match clipboard_event {
                     Some(text) => {
-                        send_host(session, wire, &HostMessage::ClipboardText { text }).await?;
+                        link.send_host(HostMessage::ClipboardText { text }).await?;
                     }
                     None => clipboard.shutdown(),
                 }
@@ -1205,6 +1134,8 @@ fn apply_quality(
         if let Some(target) = state.targets.iter().find(|target| target.monitor.id == id) {
             state.target = target.clone();
             state.quality.monitor_id = Some(id);
+        } else {
+            warn!(monitor_id = id, "quality update rejected: unknown monitor");
         }
     }
     injector.set_enabled(state.allow_input);
@@ -1219,6 +1150,13 @@ fn capture_worker(
     events: tokio::sync::mpsc::Sender<CaptureEvent>,
 ) {
     let mut current = initial;
+    let mut source = match CaptureCache::new() {
+        Ok(source) => source,
+        Err(err) => {
+            let _ = events.try_send(CaptureEvent::Error(err.to_string()));
+            return;
+        }
+    };
     loop {
         let quality = settings.borrow().clone();
         if let Some(id) = quality.monitor_id {
@@ -1226,28 +1164,34 @@ fn capture_worker(
                 current = target.clone();
             }
         }
+        if events.capacity() == 0 {
+            // The async side is still sending the previous frame. Do not
+            // spend CPU capturing and encoding a frame that would immediately
+            // be discarded; the next capture will be the newest one.
+            std::thread::sleep(Duration::from_millis(5));
+            if settings.has_changed().is_err() {
+                return;
+            }
+            let _ = settings.borrow_and_update();
+            continue;
+        }
         let started = Instant::now();
-        match capture_jpeg(&current, quality.max_width, quality.quality) {
+        match source.capture_jpeg(current.monitor.id, quality.max_width, quality.quality) {
             Ok((data, width, height)) => {
-                if events
-                    .blocking_send(CaptureEvent::Frame {
-                        width,
-                        height,
-                        data,
-                    })
-                    .is_err()
-                {
-                    return;
+                match events.try_send(CaptureEvent::Frame {
+                    width,
+                    height,
+                    data,
+                }) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
                 }
             }
-            Err(err) => {
-                if events
-                    .blocking_send(CaptureEvent::Error(err.to_string()))
-                    .is_err()
-                {
-                    return;
-                }
-            }
+            Err(err) => match events.try_send(CaptureEvent::Error(err.to_string())) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+            },
         }
         let fps = quality.target_fps.max(1) as u64;
         let interval = Duration::from_millis((1000 / fps).max(30));
@@ -1262,8 +1206,7 @@ fn capture_worker(
 }
 
 async fn send_frame(
-    session: &mut SecureSession,
-    wire: &mut HostWire,
+    link: &HostLink,
     p2p: &mut HostP2p,
     seq: u64,
     monitor: &MonitorInfo,
@@ -1288,25 +1231,43 @@ async fn send_frame(
                     p2p.frames_sent = p2p.frames_sent.saturating_add(1);
                     return Ok(());
                 }
-                Err(error) => {
-                    drop(error);
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // A saturated P2P queue means the network is slower than
+                    // capture. Dropping one frame preserves low latency and
+                    // keeps the established P2P path alive; the ACK watchdog
+                    // still detects a genuinely dead channel.
+                    p2p.frames_dropped = p2p.frames_dropped.saturating_add(1);
+                    return Ok(());
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    fallback_host_p2p(link, p2p, "P2P 发送队列已关闭").await?;
+                    messages = frame_chunks(
+                        seq,
+                        monitor,
+                        width,
+                        height,
+                        timestamp_ms,
+                        p2p.generation,
+                        &data,
+                    )?;
                 }
             }
+        } else {
+            fallback_host_p2p(link, p2p, "P2P 发送任务已结束").await?;
+            messages = frame_chunks(
+                seq,
+                monitor,
+                width,
+                height,
+                timestamp_ms,
+                p2p.generation,
+                &data,
+            )?;
         }
-        fallback_host_p2p(session, wire, p2p, "P2P 发送队列已满").await?;
-        messages = frame_chunks(
-            seq,
-            monitor,
-            width,
-            height,
-            timestamp_ms,
-            p2p.generation,
-            &data,
-        )?;
     }
-    for message in messages {
-        send_host(session, wire, &message).await?;
-        tokio::task::yield_now().await;
+    if !link.try_send_frame(messages)? {
+        p2p.frames_dropped = p2p.frames_dropped.saturating_add(1);
+        return Ok(());
     }
     p2p.relay_frames_sent = p2p.relay_frames_sent.saturating_add(1);
     Ok(())
@@ -1386,6 +1347,7 @@ async fn connect(url: &str) -> Result<Ws> {
     )
     .await
     .map_err(|_| anyhow!("连接中继超时"))??;
+    let _ = ws.get_ref().get_ref().set_nodelay(true);
     Ok(ws)
 }
 
@@ -1456,7 +1418,12 @@ async fn next_relay(ws: &mut Ws) -> Result<RelayServerMessage> {
                 return serde_json::from_str(text.as_str()).context("中继消息格式错误")
             }
             Message::Binary(data) => {
-                return serde_json::from_slice(&data).context("中继消息格式错误")
+                if data.len() > aurora_proto::MAX_WS_MESSAGE {
+                    bail!("中继消息过大");
+                }
+                return Ok(RelayServerMessage::Payload {
+                    data: data.to_vec(),
+                });
             }
             Message::Ping(data) => {
                 ws.send(Message::Pong(data)).await?;
@@ -1480,8 +1447,10 @@ impl HostWire {
     }
 
     async fn send_payload(&mut self, data: Vec<u8>) -> Result<()> {
-        let text = serde_json::to_string(&RelayClientMessage::Payload { data })?;
-        self.ws.send(Message::text(text)).await?;
+        if data.len() > aurora_proto::MAX_WS_MESSAGE {
+            bail!("中继消息过大");
+        }
+        self.ws.send(Message::Binary(Bytes::from(data))).await?;
         Ok(())
     }
 
@@ -1499,6 +1468,193 @@ impl HostWire {
             }
         }
     }
+}
+
+enum HostOutbound {
+    Message(HostMessage),
+    Raw(Message),
+}
+
+/// Post-handshake relay link with independent network writer.
+///
+/// Control messages and frame batches share one Noise transport state but use
+/// separate queues. The writer seals messages in order, then releases the
+/// session lock before awaiting the socket. Input handling therefore never
+/// waits for a full frame flush.
+struct HostLink {
+    session: Arc<Mutex<SecureSession>>,
+    control_tx: mpsc::Sender<HostOutbound>,
+    frame_tx: mpsc::Sender<Vec<HostMessage>>,
+    incoming: WsStream,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+impl HostLink {
+    fn new(wire: HostWire, session: SecureSession) -> Self {
+        let (sink, incoming) = wire.ws.split();
+        let session = Arc::new(Mutex::new(session));
+        let (control_tx, control_rx) = mpsc::channel(32);
+        let (frame_tx, frame_rx) = mpsc::channel(1);
+        let writer = spawn_host_writer(sink, session.clone(), control_rx, frame_rx);
+        Self {
+            session,
+            control_tx,
+            frame_tx,
+            incoming,
+            writer,
+        }
+    }
+
+    async fn send_host(&self, message: HostMessage) -> Result<()> {
+        self.control_tx
+            .send(HostOutbound::Message(message))
+            .await
+            .map_err(|_| anyhow!("中继写队列已关闭"))
+    }
+
+    async fn send_raw(&self, message: Message) -> Result<()> {
+        self.control_tx
+            .send(HostOutbound::Raw(message))
+            .await
+            .map_err(|_| anyhow!("中继写队列已关闭"))
+    }
+
+    fn try_send_frame(&self, messages: Vec<HostMessage>) -> Result<bool> {
+        match self.frame_tx.try_send(messages) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(anyhow!("中继帧写队列已关闭")),
+        }
+    }
+
+    async fn recv_payload(&mut self) -> Result<Vec<u8>> {
+        loop {
+            let message = self
+                .incoming
+                .next()
+                .await
+                .ok_or_else(|| anyhow!("中继连接已关闭"))??;
+            match message {
+                Message::Text(text) => {
+                    let parsed: RelayServerMessage =
+                        serde_json::from_str(text.as_str()).context("中继消息格式错误")?;
+                    match parsed {
+                        RelayServerMessage::Payload { data } => return Ok(data),
+                        RelayServerMessage::PeerLeft => bail!("控制端已离开"),
+                        RelayServerMessage::Error { error } => bail!("中继错误: {error:?}"),
+                        _ => {}
+                    }
+                }
+                Message::Binary(data) => {
+                    if data.len() > aurora_proto::MAX_WS_MESSAGE {
+                        bail!("中继消息过大");
+                    }
+                    return Ok(data.to_vec());
+                }
+                Message::Ping(data) => self.send_raw(Message::Pong(data)).await?,
+                Message::Pong(_) | Message::Frame(_) => {}
+                Message::Close(_) => bail!("中继连接关闭"),
+            }
+        }
+    }
+
+    async fn recv_control(&mut self) -> Result<ControlMessage> {
+        let payload = self.recv_payload().await?;
+        let plain = self
+            .session
+            .lock()
+            .open(&payload)
+            .map_err(|_| anyhow!("客户端消息解密失败"))?;
+        decode_control(&plain).map_err(Into::into)
+    }
+}
+
+impl Drop for HostLink {
+    fn drop(&mut self) {
+        self.writer.abort();
+    }
+}
+
+fn spawn_host_writer(
+    mut sink: WsSink,
+    session: Arc<Mutex<SecureSession>>,
+    mut control_rx: mpsc::Receiver<HostOutbound>,
+    mut frame_rx: mpsc::Receiver<Vec<HostMessage>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                outbound = control_rx.recv() => {
+                    let Some(outbound) = outbound else {
+                        return;
+                    };
+                    let result = match outbound {
+                        HostOutbound::Message(message) => {
+                            let payload = seal_host_message(&session, &message);
+                            match payload {
+                                Ok(payload) => sink.send(Message::Binary(payload)).await,
+                                Err(error) => {
+                                    warn!(%error, "host control encryption failed");
+                                    return;
+                                }
+                            }
+                        }
+                        HostOutbound::Raw(message) => sink.send(message).await,
+                    };
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                batch = frame_rx.recv() => {
+                    let Some(batch) = batch else {
+                        return;
+                    };
+                    let payloads = {
+                        let mut session = session.lock();
+                        let mut payloads = Vec::with_capacity(batch.len());
+                        let mut failed = None;
+                        for message in &batch {
+                            match encode_host(message).and_then(|plain| {
+                                session.seal(&plain).map_err(Into::into)
+                            }) {
+                                Ok(sealed) => payloads.push(Bytes::from(sealed)),
+                                Err(error) => {
+                                    failed = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                        match failed {
+                            Some(error) => Err(anyhow!(error)),
+                            None => Ok(payloads),
+                        }
+                    };
+                    let payloads = match payloads {
+                        Ok(payloads) => payloads,
+                        Err(error) => {
+                            warn!(%error, "host frame encryption failed");
+                            return;
+                        }
+                    };
+                    for payload in payloads {
+                        if sink.feed(Message::Binary(payload)).await.is_err() {
+                            return;
+                        }
+                    }
+                    if sink.flush().await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn seal_host_message(session: &Arc<Mutex<SecureSession>>, message: &HostMessage) -> Result<Bytes> {
+    let plain = encode_host(message)?;
+    let sealed = session.lock().seal(&plain)?;
+    Ok(Bytes::from(sealed))
 }
 
 #[async_trait::async_trait]
@@ -1583,6 +1739,17 @@ mod tests {
             key_event_log_fields(&aurora_proto::KeyEvent::Down { key: "KeyA".into() }),
             ("down", 0)
         );
+    }
+
+    #[test]
+    fn host_config_debug_redacts_password() {
+        let config = HostConfig {
+            password: Some("correct horse battery".into()),
+            ..HostConfig::default()
+        };
+        let output = format!("{config:?}");
+        assert!(!output.contains("correct horse battery"));
+        assert!(output.contains("<redacted>"));
     }
 
     #[test]

@@ -8,11 +8,11 @@
 | --- | --- | --- | --- |
 | `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、代际去重、路径净化、常量 | 已实现，22 个测试 |
 | `aurora-file` | library | 文件接收/发送状态机：安全文件名、临时文件、长度与 SHA-256 校验、原子改名、共享目录扫描、单遍摘要与磁盘配额 | 已实现，11 个测试；relay 回环双向文件 smoke 通过 |
-| `aurora-relay` | binary | WebSocket 房间、密文转发、按字节/按房间/按来源 IP 限流、背压、房间清理；同源只读 Web 控制台与浏览器客户端资源；可选内嵌 UDP rendezvous | 已实现，16 个测试，含真实 WebSocket、`/health` P2P 字段、同源 HTML/CSS/JS/WASM 资源、`/api/status` 秘密泄漏检查与 12 路并发轮询 |
+| `aurora-relay` | binary | WebSocket 房间、密文转发、按字节/按房间/按来源 IP 限流、背压、房间清理；管理员登录、受保护在线成员快照、浏览器远控入口；可选内嵌 UDP rendezvous | 已实现，23 个测试，含真实 WebSocket、管理员 Cookie/限流/登录态、在线成员与 Secure Cookie、`/health` P2P 字段、同源 HTML/CSS/JS/WASM 资源与公开状态泄漏检查 |
 | `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-server` / `aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
 | `aurora-clipboard` | library | 独立阻塞线程上的文本剪贴板桥接 | 已实现，1 个测试；待双机实机验收 |
-| `aurora-host` | library + binary | xcap 采集、JPEG、输入注入、HostSession、P2P 帧发送与 relay 回退、CLI | 已实现，15 个测试；Windows 真实回环验证 |
-| `aurora-client` | library + GUI + smoke | controller session、P2P 帧接收与回退、egui 三页 GUI、`aurora-smoke` | 已实现，15 个测试；GUI 与真实 P2P 帧验证 |
+| `aurora-host` | library + binary | xcap 采集、JPEG、输入注入、HostSession、P2P 帧发送与 relay 回退、CLI | 已实现，17 个测试；Windows 真实回环验证 |
+| `aurora-client` | library + GUI + smoke | controller session、P2P 帧接收与回退、egui 三页 GUI、`aurora-smoke` | 已实现，30 个测试；GUI 与真实 P2P 帧验证 |
 | `aurora-web-core` | library（wasm32） | 复用 `aurora-proto` 的 Noise/Argon2id/bincode/FrameGate/FrameAssembler，导出裸 C ABI 供 `/app` 的 JS 调用 | 已实现，3 个测试；原生测试与 WASM 固定向量一致，Edge/Firefox 真实客户端均收到 JPEG 帧 |
 
 依赖方向：
@@ -105,8 +105,9 @@ flowchart LR
 
 ### 2.5 Web 控制台与浏览器客户端
 
-- `aurora-relay` 通过 `include_str!`/`include_bytes!` 内嵌 `admin.html`、`app.html`、`app.css`、`app.js` 和 `aurora_core.wasm`，同源提供 `/`、`/admin`、`/app`、`/assets/*` 与只读 `/api/status`；不依赖外部 CDN、npm 运行时或外部服务，离线可运行。
-- 控制台是只读页面：每 3 秒轮询 `/api/status`，只展示服务名、版本、协议、运行时长、房间数/上限、host/controller 数、P2P 统计与最近活动。所有动态文本通过 `textContent` 写入；不显示密码、PSK、密钥或完整会话码。
+- `aurora-relay` 通过 `include_str!`/`include_bytes!` 内嵌 `admin.html`、`admin.js`、`app.html`、`app.css`、`app.js` 和 `aurora_core.wasm`，同源提供 `/`、`/admin`、`/app`、`/assets/*`、公共 `/api/status` 与受保护 `/api/admin/*`；不依赖外部 CDN、npm 运行时或外部服务，离线可运行。
+- `/admin` 先校验管理员登录态；登录成功后每 3 秒轮询 `/api/admin/overview`，展示服务概览、在线 host/controller、完整会话码、来源 IP、连接时长与可接管状态。管理员 Cookie 为随机 32 字节令牌，服务端只保存 SHA-256 摘要，30 分钟滑动过期；所有动态文本通过 `textContent` 写入。
+- 管理员页面的远控表单把 host 会话码与密码一次性交接给同标签页 `/app`；配对密码不进入 URL 或 relay，浏览器仍在 WASM 内完成 Argon2id/Noise。`can_control` 仅在 host 存在且 controller 为空时为真。
 - 浏览器客户端 `/app` 是独立 controller：`app.js` 加载同源 WASM，WASM 内复用 `aurora-proto` 的 snow Noise、Argon2id PSK、bincode 与 `FrameAssembler`。密码只进入 WASM 的 Argon2id 调用，随后输入框清空；relay 的 `join/payload` JSON 中看不到密码或 PSK，只有 Noise 密文。
 - WASM 通过两个 JS import 与宿主交互：`aurora_random_fill`（`crypto.getRandomValues`）和 `aurora_now_ms`（`Date.now`）。不能在 WASM 内调用 `std::time::SystemTime::now()`，否则 wasm32-unknown-unknown 上会 trap；帧重组的时间戳由 JS 时钟提供。
 - 浏览器一期只实现 relay 数据面；不请求 P2P，不实现剪贴板、文件传输与显示器选择，默认使用 `monitors[0]`。同一 host 仍限制 1 个 controller，浏览器与桌面客户端可分别连接不同 host 并行使用。
@@ -290,7 +291,7 @@ E:\Codex\2026-11-28\f-codex\outputs\aurora-gui-share.png
 
 ### 11.2 服务端控制台与浏览器客户端
 
-- `/`、`/admin`：同源只读控制台，3 秒轮询；已在 Chromium/Edge 与 Firefox 161.0.1 真实浏览器验证渲染、uptime 刷新与 `2 / 2` host/controller 展示。
+- `/`、`/admin`：管理员登录与在线客户端控制台，3 秒轮询受保护快照；已在 Chromium/In-app Browser 真实验证登录、host/controller、完整会话码、接管按钮与从 `/admin` 进入 `/app` 的完整远控链路。
 - `/app`：同源浏览器 controller；已在 Edge 与 Firefox 161.0.1 上收到真实 `1600×900` JPEG 帧，Edge 额外验证鼠标移动、左键 down/up、Shift down/up 与 35 秒静置心跳。
 - 两个独立 Edge 实例同时打开控制台、两个 host + 桌面/浏览器两个 controller 并行会话已实测，`/api/status` 记录 `rooms=2, hosts=2, controllers=2`。
 - 浏览器客户端与桌面客户端互不影响；同一 host 同时只允许 1 个 controller，不支持同一 host 多 controller。
