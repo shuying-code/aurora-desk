@@ -102,7 +102,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 - 文件传输双向实测：relay + host（`--receive-dir` + `--share-dir`）+ `aurora-smoke --upload ... --download ...`，800033 字节上传与 500035 字节下载均完成；两端 SHA-256 与源文件一致，接收目录无 `.aurora-part-*` 临时文件残留。
 - 文件传输单遍摘要实测（`2026-12-05`）：协议 v3 的 `FileOffer.sha256` 显示 `pending`，上传 800033 字节、下载 500035 字节完成后由 `FileDigest` 校验 SHA-256，均与磁盘文件一致；接收目录临时文件残留为 0，整轮 smoke 耗时约 2.9 秒。
 - 浏览器 `/app` 协议 v3 自检（`2026-12-05`）：Headless Edge 加载同源 WASM，`AuroraCore.selfTest()` 返回 `ok=true`、固定向量哈希 `f63f7294...e1dc92`；relay `/api/status` 返回 `protocol=3`。
-- 本地浏览器工作台（`2026-12-06`）：临时端口直接打开 `http://127.0.0.1:17965/` 能自动注入当前令牌并读取快照；隐藏/召唤命令使 `window_visible` 在 `false/true` 间切换；实际发送 `Ctrl+Alt+Shift+A` 可召唤与隐藏；隐藏后保留最小化刷新循环并从任务栏/Alt-Tab 移除，浏览器命令仍可立即唤回；发送窗口关闭请求后进程存活并隐藏到后台；浏览器「彻底退出」后进程退出且监听端口关闭。全程未生成截图。
+- 本地浏览器工作台（`2026-12-06`）：临时端口直接打开 `http://127.0.0.1:17965/` 能自动注入当前令牌并读取快照；隐藏/召唤命令使 `window_visible` 在 `false/true` 间切换；实际发送 `Ctrl+Alt+Shift+A` 可召唤与隐藏；隐藏后保留最小化刷新循环并从任务栏/Alt-Tab 移除，浏览器命令仍可立即唤回；发送窗口关闭请求后进程存活并隐藏到后台；浏览器「彻底退出」后进程退出且监听端口关闭。全程未生成截图。同日复验 `--hidden` 启动：窗口创建即最小化停放在屏幕外且无任务栏按钮，浏览器直连、`show_window` 召唤、快捷键往返切换、`WM_CLOSE` 只隐藏不退出、浏览器「彻底退出」结束进程并释放端口，14 项检查全部通过，同样全程无截图。
 
 ### 已实现但仅代码/单测，未跨平台实机
 
@@ -299,7 +299,7 @@ $env:AURORA_MASK_SECRETS = '1'     # 只用于截图遮罩密码
 cargo run -p aurora-client --offline
 ```
 
-启动后默认同时开启本地浏览器工作台。在「设置 → 后台与窗口」可配置后台行为、浏览器端口和全局快捷键；浏览器直接打开 `http://127.0.0.1:17865/`（端口被修改时用新端口）即可使用。关闭原生窗口或关闭浏览器标签页都不会结束后台进程；客户端里的「彻底退出 Aurora Desk」和浏览器中的「彻底退出」是仅有的正常退出入口。
+启动后默认同时开启本地浏览器工作台。在「设置 → 后台与窗口」可配置后台行为、浏览器端口和全局快捷键；浏览器直接打开 `http://127.0.0.1:17865/`（端口被修改时用新端口）即可使用。关闭原生窗口或关闭浏览器标签页都不会结束后台进程；客户端里的「彻底退出 Aurora Desk」和浏览器中的「彻底退出」是仅有的正常退出入口。用 `aurora-client --hidden` 启动时原生窗口从不出现，进程作为纯后台运行，浏览器照常可用，全局快捷键或浏览器里的「召唤客户端」仍可唤出原生窗口。
 
 ## 功能矩阵
 
@@ -309,6 +309,7 @@ cargo run -p aurora-client --offline
 | 管理员 Web 控制台与浏览器接管 | Windows 已实测 | `/admin` 管理员登录、在线 host/controller 快照、会话码/IP/时长、`/api/admin/*` 受保护接口；可从页面直接进入 `/app` 完成真实 Noise 远控 |
 | 浏览器 controller | Windows 已实测 | 同源 `/app`，WASM 内完成 Noise/Argon2id/bincode；收到真实 JPEG，键鼠真实注入；仅 relay 数据面 |
 | 本地浏览器工作台与后台运行 | Windows 已实测 | 默认 `127.0.0.1:17865`；浏览器直连、召唤/隐藏客户端、全局快捷键、明确退出；关闭窗口只隐藏到后台 |
+| IPv6/IPv4 自适应中继线路 | Windows 已实测 | 客户端与被控端解析中继域名后并发评估 IPv6/IPv4：分别完成 TCP+TLS+WS 握手并测 Ping RTT，综合选择更流畅的一侧，接近时优先 IPv6；会话内定时探测备用线路，明显更快时自动切换；无 IPv6 时自动仅用 IPv4 |
 | UDP rendezvous / NAT 打洞探测 | Windows 本机已实测 | 独立 `aurora-p2p-server` 或 relay 内嵌；真实双进程 `punch_ok`，跨公网 NAT 未验收 |
 | P2P 屏幕数据面 | Windows 本机已实测 | 打洞后 QUIC + Noise 承载屏幕帧，失败/5 秒无数据自动回退 relay；跨公网 NAT/弱网未验收 |
 | 被控端屏幕采集与 JPEG | Windows 已实测 | `xcap` 真实采集；采集在线程 + 有界 channel 中运行 |

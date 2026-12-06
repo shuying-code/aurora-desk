@@ -4,6 +4,11 @@ fn main() -> eframe::Result {
     )
     .init();
 
+    // `--hidden` starts the process as a pure background worker: the browser
+    // UI stays usable without the native window ever appearing. The global
+    // hotkey and the browser UI's "召唤客户端" can still bring it up.
+    let start_hidden = std::env::args().any(|arg| arg == "--hidden" || arg == "--background");
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -27,6 +32,7 @@ fn main() -> eframe::Result {
             Ok(Box::new(aurora_client::AuroraApp::new(
                 cc,
                 runtime.handle().clone(),
+                start_hidden,
             )))
         }),
     )

@@ -277,6 +277,7 @@ dependencies = [
  "aurora-clipboard",
  "aurora-file",
  "aurora-host",
+ "aurora-net",
  "aurora-p2p",
  "aurora-proto",
  "axum",
@@ -331,6 +332,7 @@ dependencies = [
  "async-trait",
  "aurora-clipboard",
  "aurora-file",
+ "aurora-net",
  "aurora-p2p",
  "aurora-proto",
  "base64 0.22.1",
@@ -352,6 +354,17 @@ dependencies = [
  "uuid",
  "xcap",
  "zeroize",
+]
+
+[[package]]
+name = "aurora-net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "log",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]

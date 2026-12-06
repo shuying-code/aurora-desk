@@ -11,6 +11,7 @@ use aurora_clipboard::ClipboardBridge;
 use aurora_file::{
     FileOfferInfo, IncomingTransfer, OutgoingFile, TRANSFER_CHUNKS_PER_TICK, TRANSFER_TICK_INTERVAL,
 };
+use aurora_net::{relay_preferences, IpFamily, RelayChoice, RelayEndpoint};
 use aurora_p2p::{connect_controller, P2pDataStats};
 use aurora_proto::{
     decode_host, derive_p2p_session_id, encode_control, normalize_code, now_ms, AssembledFrame,
@@ -38,6 +39,9 @@ const P2P_DATA_TIMEOUT: Duration = Duration::from_secs(5);
 const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
 const FILE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const FILE_UPLOAD_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+const ROUTE_PROBE_INTERVAL: Duration = Duration::from_secs(45);
+const ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const ROUTE_SWITCH_VOTES: u32 = 2;
 /// Upload transfer ids live in the high half so they can never collide with
 /// host-offered download ids (which start at 1).
 const FILE_UPLOAD_ID_BASE: u32 = 0x8000_0000;
@@ -176,6 +180,7 @@ pub enum ControllerEvent {
     Status(ControllerStatus),
     Frame(RemoteFrame),
     Latency(u32),
+    Route(RouteInfo),
     Notice(NoticeLevel, String),
     ClipboardText(String),
     Transport(TransportStats),
@@ -205,6 +210,18 @@ pub enum ControllerEvent {
         name: String,
         error: String,
     },
+}
+
+/// Which relay address family a session runs on and how the alternative one
+/// measures, refreshed by the in-session family monitor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteInfo {
+    pub family: String,
+    pub remote: String,
+    pub rtt_ms: Option<u64>,
+    pub alt_family: String,
+    pub alt_rtt_ms: Option<u64>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,10 +402,11 @@ async fn connect_once(
         .p2p_endpoint()
         .map_err(|err| Failure::Network(err.to_string()))?;
 
-    let mut ws = tokio::time::timeout(CONNECT_TIMEOUT, connect_relay(&config.relay_url))
-        .await
-        .map_err(|_| Failure::Network("连接中继超时".into()))?
-        .map_err(|err| Failure::Network(err.to_string()))?;
+    let (mut ws, route, endpoint) =
+        tokio::time::timeout(CONNECT_TIMEOUT, connect_relay(&config.relay_url))
+            .await
+            .map_err(|_| Failure::Network("连接中继超时".into()))?
+            .map_err(|err| Failure::Network(err.to_string()))?;
     join_room(&mut ws, &code)
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
@@ -424,7 +442,10 @@ async fn connect_once(
         },
     );
 
-    connected_loop(config, session, wire, commands, events, p2p_server, &code).await
+    connected_loop(
+        config, session, wire, commands, events, p2p_server, &code, route, endpoint,
+    )
+    .await
 }
 
 fn validate_welcome(
@@ -491,6 +512,22 @@ struct FrameDecodeJob {
     frame: AssembledFrame,
     via_p2p: bool,
     received_at: Instant,
+}
+
+struct RouteProbe {
+    family: IpFamily,
+    rtt_ms: u64,
+}
+
+fn emit_route(events: &mpsc::Sender<ControllerEvent>, route: &RelayChoice) {
+    let _ = events.try_send(ControllerEvent::Route(RouteInfo {
+        family: route.family.as_str().to_string(),
+        remote: route.remote.to_string(),
+        rtt_ms: route.rtt_ms,
+        alt_family: route.family.other().as_str().to_string(),
+        alt_rtt_ms: route.alternative_rtt_ms,
+        reason: route.reason.clone(),
+    }));
 }
 
 struct ClientP2p {
@@ -662,7 +699,46 @@ async fn connected_loop(
     events: &mpsc::Sender<ControllerEvent>,
     p2p_server: Option<SocketAddr>,
     code: &str,
+    route: RelayChoice,
+    endpoint: RelayEndpoint,
 ) -> Result<(), Failure> {
+    emit_route(events, &route);
+    let current_family = route.family;
+    let alt_family = route.family.other();
+    let mut active_heartbeat_rtt: Option<u64> = None;
+    let mut switch_votes = 0_u32;
+    let relay_key = endpoint.key();
+
+    // Background monitor: probe the unused family so future reconnects (and
+    // the switch decision below) follow the smoother path.
+    let (probe_tx, mut probe_rx) = mpsc::channel::<RouteProbe>(4);
+    {
+        let probe_endpoint = endpoint.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(ROUTE_PROBE_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(rtt_ms) = probe_endpoint
+                    .probe(alt_family, None, ROUTE_PROBE_TIMEOUT)
+                    .await
+                else {
+                    continue;
+                };
+                if probe_tx
+                    .send(RouteProbe {
+                        family: alt_family,
+                        rtt_ms,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
     let initial = QualityUpdate {
         quality: config.quality,
         max_width: config.max_width,
@@ -1068,9 +1144,12 @@ async fn connected_loop(
                     HostMessage::Pong { sequence } => {
                         if let Some((seq, started)) = last_ping {
                             if seq == sequence {
-                                let _ = events.try_send(ControllerEvent::Latency(
-                                    started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                                ));
+                                let rtt_us = started.elapsed();
+                                let rtt_ms =
+                                    rtt_us.as_millis().min(u32::MAX as u128) as u32;
+                                active_heartbeat_rtt = Some(rtt_ms as u64);
+                                let _ =
+                                    events.try_send(ControllerEvent::Latency(rtt_ms));
                             }
                         }
                     }
@@ -1424,6 +1503,51 @@ async fn connected_loop(
                             ));
                         }
                     }
+                }
+            }
+            probe = probe_rx.recv() => {
+                let Some(probe) = probe else { continue };
+                if probe.family == current_family {
+                    continue;
+                }
+                emit_route(events, &RelayChoice {
+                    family: current_family,
+                    remote: route.remote,
+                    rtt_ms: active_heartbeat_rtt,
+                    alternative_rtt_ms: Some(probe.rtt_ms),
+                    reason: route.reason.clone(),
+                });
+                let Some(active) = active_heartbeat_rtt else { continue };
+                let clear_win = probe.rtt_ms < active
+                    && active.saturating_sub(probe.rtt_ms) >= 25
+                    && active.saturating_sub(probe.rtt_ms) * 100 >= active * 30;
+                let rescues_bad_path =
+                    active >= 200 && probe.rtt_ms.saturating_mul(100) < active * 60;
+                let transfers_idle = pending_upload.is_none()
+                    && active_upload.is_none()
+                    && incoming_download.is_none();
+                if (clear_win || rescues_bad_path) && !p2p.active && transfers_idle {
+                    switch_votes = switch_votes.saturating_add(1);
+                } else {
+                    switch_votes = 0;
+                }
+                if switch_votes >= ROUTE_SWITCH_VOTES && config.auto_reconnect
+                    && relay_preferences().switches_allowed(&relay_key)
+                {
+                    relay_preferences().prefer(&relay_key, probe.family);
+                    let _ = events.try_send(ControllerEvent::Notice(
+                        NoticeLevel::Info,
+                        format!(
+                            "检测到 {} 线路更流畅（{}ms vs {}ms），正在切换",
+                            probe.family.as_str(),
+                            probe.rtt_ms,
+                            active,
+                        ),
+                    ));
+                    return Err(Failure::Network(format!(
+                        "切换至更流畅的 {} 线路",
+                        probe.family.as_str()
+                    )));
                 }
             }
             _ = heartbeat.tick() => {

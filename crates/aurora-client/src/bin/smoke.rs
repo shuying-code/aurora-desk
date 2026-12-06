@@ -309,6 +309,17 @@ async fn run() -> Result<(), String> {
                 );
             }
             ControllerEvent::Status(_) => {}
+            ControllerEvent::Route(route) => {
+                println!(
+                    "route family={} remote={} rtt={:?}ms alt={}({:?}ms) reason={}",
+                    route.family,
+                    route.remote,
+                    route.rtt_ms,
+                    route.alt_family,
+                    route.alt_rtt_ms,
+                    route.reason,
+                );
+            }
         }
     }
 

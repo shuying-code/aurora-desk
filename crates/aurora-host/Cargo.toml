@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 aurora-clipboard = { path = "../aurora-clipboard" }
 aurora-file = { path = "../aurora-file" }
+aurora-net = { path = "../aurora-net" }
 aurora-p2p = { path = "../aurora-p2p" }
 aurora-proto = { path = "../aurora-proto" }
 anyhow.workspace = true

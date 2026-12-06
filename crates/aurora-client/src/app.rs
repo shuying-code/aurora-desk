@@ -18,7 +18,7 @@ use crate::background::{
 use crate::input::{key_event_from_key, modifier_events, shortcut_modifier_active};
 use crate::session::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
-    FileDirection, TransportStats,
+    FileDirection, RouteInfo, TransportStats,
 };
 use crate::settings::{Settings, UiMaterial, UiSkin};
 use crate::theme;
@@ -111,6 +111,7 @@ pub struct AuroraApp {
     session: Option<ControllerSession>,
     status: ControllerStatus,
     transport: Option<TransportStats>,
+    route: Option<RouteInfo>,
     remote: RemoteView,
     share_code: String,
     share_password: String,
@@ -143,7 +144,11 @@ pub struct AuroraApp {
 }
 
 impl AuroraApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, runtime: tokio::runtime::Handle) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        runtime: tokio::runtime::Handle,
+        start_hidden: bool,
+    ) -> Self {
         let settings = Settings::load();
         theme::apply(&cc.egui_ctx, settings.ui_skin);
         let window_hwnd = theme::apply_window_material(cc, settings.ui_material, settings.ui_skin);
@@ -154,7 +159,7 @@ impl AuroraApp {
         let background = BackgroundRuntime::start(background_config.clone(), move || {
             repaint_ctx.request_repaint();
         });
-        Self {
+        let mut app = Self {
             runtime,
             page: initial_page(),
             settings,
@@ -167,6 +172,7 @@ impl AuroraApp {
             session: None,
             status: ControllerStatus::Stopped("尚未连接".into()),
             transport: None,
+            route: None,
             remote: RemoteView::default(),
             share_code: generate_session_code(),
             share_password: generate_password(),
@@ -191,12 +197,22 @@ impl AuroraApp {
             applied_skin,
             background_runtime: background,
             background_config,
-            window_hidden: false,
+            window_hidden: start_hidden,
             window_hidden_since: None,
             quit_requested: false,
             quit_confirm_open: false,
             last_snapshot_at: Instant::now() - Duration::from_secs(1),
+        };
+        if start_hidden {
+            // Start as a background worker: minimal footprint and no taskbar
+            // button. Minimized (not SW_HIDE) keeps egui's repaint loop alive
+            // so hotkey and browser commands still reach the app.
+            background::set_native_taskbar_visibility(app.window_hwnd, false);
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            app.window_hidden_since = Some(Instant::now());
         }
+        app
     }
 
     fn poll_host(&mut self) {
@@ -323,6 +339,7 @@ impl AuroraApp {
         }
         self.password_input.zeroize();
         self.transport = None;
+        self.route = None;
         if self.status.is_live() {
             self.status = ControllerStatus::Stopped("已断开远程会话".into());
         }
@@ -343,6 +360,7 @@ impl AuroraApp {
                 ControllerEvent::Status(status) => {
                     if let ControllerStatus::Connected { monitors, .. } = &status {
                         self.remote.begin_session();
+                        self.route = None;
                         self.pending_pointer = None;
                         self.last_modifiers = egui::Modifiers::default();
                         self.remote.remote_monitors = monitors.clone();
@@ -376,6 +394,9 @@ impl AuroraApp {
                 }
                 ControllerEvent::Transport(stats) => {
                     self.transport = Some(stats);
+                }
+                ControllerEvent::Route(route) => {
+                    self.route = Some(route);
                 }
                 ControllerEvent::FileOffer {
                     transfer_id,
@@ -772,6 +793,24 @@ impl AuroraApp {
         }
     }
 
+    /// Compact route summary for the live bars: active family with its RTT,
+    /// plus the probed alternative when one was measured.
+    fn route_label(&self) -> Option<String> {
+        let route = self.route.as_ref()?;
+        match (route.rtt_ms, route.alt_rtt_ms) {
+            (Some(current), Some(alt)) => Some(format!(
+                "{} {current}ms · 备用 {} {alt}ms",
+                route.family, route.alt_family
+            )),
+            (Some(current), None) => Some(format!("{} {current}ms", route.family)),
+            (None, Some(alt)) => Some(format!(
+                "{} · 备用 {} {alt}ms",
+                route.family, route.alt_family
+            )),
+            (None, None) => Some(route.family.clone()),
+        }
+    }
+
     fn sync_window_state(&mut self) {
         let Some(hidden_since) = self.window_hidden_since else {
             return;
@@ -1035,11 +1074,17 @@ impl AuroraApp {
                 .unwrap_or(0)
         };
         let transport = self.transport.as_ref();
+        let route = self.route.as_ref();
         let controller = ControllerSnapshot {
             status: self.status.label(),
             live: self.status.is_live(),
             host,
             os,
+            relay_family: route.map(|route| route.family.clone()),
+            relay_remote: route.map(|route| route.remote.clone()),
+            relay_rtt_ms: route.and_then(|route| route.rtt_ms),
+            relay_alt_family: route.map(|route| route.alt_family.clone()),
+            relay_alt_rtt_ms: route.and_then(|route| route.alt_rtt_ms),
             fps: self.remote.fps_estimate,
             bandwidth_kbps: self.remote.bandwidth_kbps,
             jpeg_bytes: self.remote.jpeg_bytes,
@@ -2489,7 +2534,14 @@ impl AuroraApp {
                                 self.remote.fps_estimate,
                                 self.remote
                                     .latency_ms
-                                    .map(|ms| format!("{ms} ms"))
+                                    .map(|ms| {
+                                        let mut text = format!("{ms} ms");
+                                        if let Some(route) = self.route_label() {
+                                            text.push_str(" · ");
+                                            text.push_str(&route);
+                                        }
+                                        text
+                                    })
                                     .unwrap_or_else(|| "-- ms".into())
                             ))
                             .font(FontId::monospace(10.0))
@@ -2642,13 +2694,16 @@ impl AuroraApp {
             hud_right.left_top() + Vec2::new(34.0, 28.0),
             Align2::LEFT_TOP,
             format!(
-                "{} ms · {:.1} Mbps · JPEG {} KiB",
+                "{} ms · {:.1} Mbps · JPEG {} KiB{}",
                 self.remote
                     .latency_ms
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| "--".into()),
                 self.remote.bandwidth_kbps / 1000.0,
-                self.remote.jpeg_bytes / 1024
+                self.remote.jpeg_bytes / 1024,
+                self.route_label()
+                    .map(|route| format!(" · {route}"))
+                    .unwrap_or_default(),
             ),
             FontId::monospace(9.0),
             theme::text_low(),
@@ -3019,7 +3074,14 @@ impl AuroraApp {
                         self.remote.fps_estimate,
                         self.remote
                             .latency_ms
-                            .map(|ms| format!("{ms} ms"))
+                            .map(|ms| {
+                                let mut text = format!("{ms} ms");
+                                if let Some(route) = self.route_label() {
+                                    text.push_str(" · ");
+                                    text.push_str(&route);
+                                }
+                                text
+                            })
                             .unwrap_or_else(|| "-- ms".into())
                     ))
                     .size(11.0)

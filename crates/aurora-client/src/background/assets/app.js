@@ -245,7 +245,16 @@
     $("remote-host").textContent = controller.host || "远程桌面";
     $("remote-meta").textContent = `${controller.os || ""} · ${controller.status || ""}`;
     $("hud-transport").textContent = controller.p2p_active ? "P2P 直连" : "加密中继";
-    $("hud-stats").textContent = `${controller.latency_ms ?? "--"} ms · ${((controller.bandwidth_kbps || 0) / 1000).toFixed(1)} Mbps`;
+    const routeParts = [];
+    if (controller.relay_family) {
+      let route = controller.relay_family;
+      if (controller.relay_rtt_ms != null) route += ` ${controller.relay_rtt_ms}ms`;
+      if (controller.relay_alt_family && controller.relay_alt_rtt_ms != null) {
+        route += ` · 备用 ${controller.relay_alt_family} ${controller.relay_alt_rtt_ms}ms`;
+      }
+      routeParts.push(route);
+    }
+    $("hud-stats").textContent = `${controller.latency_ms ?? "--"} ms · ${((controller.bandwidth_kbps || 0) / 1000).toFixed(1)} Mbps${routeParts.length ? " · " + routeParts.join(" · ") : ""}`;
     $("frame-meta").textContent = controller.frame_width
       ? `${controller.frame_width} × ${controller.frame_height} · ${(controller.fps || 0).toFixed(1)} fps`
       : "等待首帧…";

@@ -16,6 +16,7 @@ use aurora_file::{
     list_shared_files, IncomingTransfer, OutgoingFile, ReceivePolicy, TRANSFER_CHUNKS_PER_TICK,
     TRANSFER_TICK_INTERVAL,
 };
+use aurora_net::{connect_evaluated, relay_preferences, RelayChoice, RelayEndpoint};
 use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
     decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
@@ -30,11 +31,7 @@ use input::InputInjector;
 use parking_lot::Mutex;
 use rand::Rng;
 use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
@@ -291,7 +288,7 @@ async fn serve_once(
         .unwrap_or_else(|| targets[0].clone());
     host_info.monitors = targets.iter().map(|target| target.monitor).collect();
 
-    let mut ws = connect(&config.relay_url).await?;
+    let (mut ws, _route) = connect(&config.relay_url).await?;
     ws.send(Message::text(serde_json::to_string(
         &RelayClientMessage::Create {
             code: code.to_string(),
@@ -1329,26 +1326,38 @@ async fn recv_control(session: &mut SecureSession, wire: &mut HostWire) -> Resul
     decode_control(&plain).map_err(Into::into)
 }
 
-async fn connect(url: &str) -> Result<Ws> {
+async fn connect(url: &str) -> Result<(Ws, RelayChoice)> {
     let ws_url = websocket_url(url)?;
-    let request = ws_url
-        .as_str()
-        .into_client_request()
-        .with_context(|| format!("无效的中继地址: {ws_url}"))?;
+    let (request, endpoint) =
+        RelayEndpoint::from_url(&ws_url).with_context(|| format!("无效的中继地址: {ws_url}"))?;
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(aurora_proto::MAX_WS_MESSAGE))
         .max_frame_size(Some(aurora_proto::MAX_WS_MESSAGE))
         .read_buffer_size(256 * 1024)
         .write_buffer_size(64 * 1024)
         .max_write_buffer_size(2 * 1024 * 1024);
-    let (ws, _) = tokio::time::timeout(
+    let (ws, choice) = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        connect_async_with_config(request, Some(config), true),
+        connect_evaluated(
+            &endpoint,
+            Some(config),
+            request,
+            CONNECT_TIMEOUT,
+            Some(relay_preferences()),
+        ),
     )
     .await
     .map_err(|_| anyhow!("连接中继超时"))??;
     let _ = ws.get_ref().get_ref().set_nodelay(true);
-    Ok(ws)
+    info!(
+        family = %choice.family.as_str(),
+        remote = %choice.remote,
+        rtt_ms = ?choice.rtt_ms,
+        alt_rtt_ms = ?choice.alternative_rtt_ms,
+        reason = %choice.reason,
+        "relay route chosen",
+    );
+    Ok((ws, choice))
 }
 
 fn websocket_url(input: &str) -> Result<String> {

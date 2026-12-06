@@ -1,15 +1,16 @@
 use anyhow::{anyhow, bail, Context, Result};
+use aurora_net::{connect_evaluated, relay_preferences, RelayChoice, RelayEndpoint};
 use aurora_proto::{RelayClientMessage, RelayServerMessage, DEFAULT_PORT, MAX_WS_MESSAGE};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Budget for one evaluated connect (DNS + dual race + two pings). The caller
+/// still wraps the whole call in its own timeout.
+const CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(11);
 
 pub fn websocket_url(input: &str) -> Result<String> {
     let trimmed = input.trim();
@@ -32,12 +33,10 @@ pub fn websocket_url(input: &str) -> Result<String> {
     Ok(url)
 }
 
-pub async fn connect_relay(input: &str) -> Result<Ws> {
+pub async fn connect_relay(input: &str) -> Result<(Ws, RelayChoice, RelayEndpoint)> {
     let url = websocket_url(input)?;
-    let mut request = url
-        .as_str()
-        .into_client_request()
-        .with_context(|| format!("无效的中继地址: {url}"))?;
+    let (mut request, endpoint) =
+        RelayEndpoint::from_url(&url).with_context(|| format!("无效的中继地址: {url}"))?;
     request.headers_mut().insert(
         "User-Agent",
         "AuroraDesk/0.1".parse().expect("static header"),
@@ -48,11 +47,25 @@ pub async fn connect_relay(input: &str) -> Result<Ws> {
         .read_buffer_size(256 * 1024)
         .write_buffer_size(64 * 1024)
         .max_write_buffer_size(2 * 1024 * 1024);
-    let (ws, _) = connect_async_with_config(request, Some(config), true)
-        .await
-        .with_context(|| format!("无法连接中继 {url}"))?;
+    let (ws, choice) = connect_evaluated(
+        &endpoint,
+        Some(config),
+        request,
+        CONNECT_BUDGET,
+        Some(relay_preferences()),
+    )
+    .await
+    .with_context(|| format!("无法连接中继 {url}"))?;
     let _ = ws.get_ref().get_ref().set_nodelay(true);
-    Ok(ws)
+    log::info!(
+        "relay route: {} {} rtt={:?} alt={:?} ({})",
+        choice.family.as_str(),
+        choice.remote,
+        choice.rtt_ms,
+        choice.alternative_rtt_ms,
+        choice.reason
+    );
+    Ok((ws, choice, endpoint))
 }
 
 pub async fn recv_relay(ws: &mut Ws) -> Result<RelayServerMessage> {
