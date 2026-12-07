@@ -169,19 +169,42 @@ pub enum UiCommand {
     HideWindow,
     ToggleWindow,
     Quit,
-    SaveSettings { settings: serde_json::Value },
+    SaveSettings {
+        settings: serde_json::Value,
+    },
     ShareStart,
     ShareStop,
     ShareRegenerate,
-    Connect { code: String, password: String },
+    Connect {
+        code: String,
+        password: String,
+    },
     Disconnect,
-    SelectMonitor { id: u32 },
+    SelectMonitor {
+        id: u32,
+    },
     RequestKeyframe,
-    PointerMove { x: f64, y: f64 },
-    MouseButton { button: String, action: String },
-    Wheel { horizontal: i32, vertical: i32 },
-    Key { action: String, code: String },
-    TextInput { text: String },
+    PointerMove {
+        x: f64,
+        y: f64,
+    },
+    MouseButton {
+        button: String,
+        action: String,
+        x: Option<f64>,
+        y: Option<f64>,
+    },
+    Wheel {
+        horizontal: i32,
+        vertical: i32,
+    },
+    Key {
+        action: String,
+        code: String,
+    },
+    TextInput {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone)]

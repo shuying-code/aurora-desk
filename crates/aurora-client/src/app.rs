@@ -44,6 +44,7 @@ struct RemoteView {
     bandwidth_kbps: f32,
     latency_ms: Option<u32>,
     command_monitor: u32,
+    displayed_monitor: Option<u32>,
     remote_monitors: Vec<aurora_proto::MonitorInfo>,
 }
 
@@ -84,6 +85,7 @@ impl Default for RemoteView {
             bandwidth_kbps: 0.0,
             latency_ms: None,
             command_monitor: 0,
+            displayed_monitor: None,
             remote_monitors: Vec::new(),
         }
     }
@@ -100,6 +102,7 @@ pub struct AuroraApp {
     connect_error: Option<String>,
     show_share_password: bool,
     session: Option<ControllerSession>,
+    repaint_ctx: egui::Context,
     status: ControllerStatus,
     transport: Option<TransportStats>,
     route: Option<RouteInfo>,
@@ -114,8 +117,8 @@ pub struct AuroraApp {
     notices: Vec<NoticeView>,
     notice_seq: u64,
     last_modifiers: egui::Modifiers,
-    last_pointer_sent: Option<Instant>,
-    pending_pointer: Option<(u32, f64, f64)>,
+    last_pointer_sent: Option<(u32, f64, f64)>,
+    pressed_mouse: [bool; 3],
     file_window_open: bool,
     file_upload_path: String,
     file_offers: Vec<FileOfferView>,
@@ -161,6 +164,7 @@ impl AuroraApp {
             connect_error: None,
             show_share_password: false,
             session: None,
+            repaint_ctx: cc.egui_ctx.clone(),
             status: ControllerStatus::Stopped("尚未连接".into()),
             transport: None,
             route: None,
@@ -176,7 +180,7 @@ impl AuroraApp {
             notice_seq: 0,
             last_modifiers: egui::Modifiers::default(),
             last_pointer_sent: None,
-            pending_pointer: None,
+            pressed_mouse: [false; 3],
             file_window_open: false,
             file_upload_path: String::new(),
             file_offers: Vec::new(),
@@ -319,7 +323,14 @@ impl AuroraApp {
                 .then(|| std::path::PathBuf::from(self.settings.file_download_dir.clone())),
             p2p_server: Some(self.settings.p2p_server.clone()).filter(|v| !v.trim().is_empty()),
         };
-        self.session = Some(ControllerSession::connect(&self.runtime, config));
+        let ctx = self.repaint_ctx.clone();
+        self.session = Some(ControllerSession::connect_with_repaint(
+            &self.runtime,
+            config,
+            move || {
+                ctx.request_repaint();
+            },
+        ));
         self.status = ControllerStatus::Connecting;
         self.remote = RemoteView::default();
     }
@@ -357,7 +368,8 @@ impl AuroraApp {
                     if let ControllerStatus::Connected { monitors, .. } = &status {
                         self.remote = RemoteView::default();
                         self.route = None;
-                        self.pending_pointer = None;
+                        self.last_pointer_sent = None;
+                        self.pressed_mouse = [false; 3];
                         self.last_modifiers = egui::Modifiers::default();
                         self.remote.remote_monitors = monitors.clone();
                         if let Some(first) = monitors.first() {
@@ -486,6 +498,7 @@ impl AuroraApp {
             }
             let jpeg = Bytes::from(std::mem::take(&mut frame.jpeg));
             self.remote.last_seq = frame.seq;
+            self.remote.displayed_monitor = Some(frame.monitor_id);
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
                 &frame.rgba,
@@ -577,11 +590,19 @@ impl AuroraApp {
             .or_else(|| self.remote.remote_monitors.first().copied())
     }
 
+    fn displayed_monitor(&self) -> Option<aurora_proto::MonitorInfo> {
+        self.remote
+            .remote_monitors
+            .iter()
+            .find(|monitor| Some(monitor.id) == self.remote.displayed_monitor)
+            .copied()
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context, image_rect: Rect, blocked: &[Rect]) {
         if !self.status.is_live() {
             return;
         }
-        let Some(monitor) = self.current_monitor() else {
+        let Some(monitor) = self.displayed_monitor() else {
             return;
         };
         let modifiers = ctx.input(|input| input.modifiers);
@@ -593,52 +614,70 @@ impl AuroraApp {
             }
         }
 
-        let (pointer, any_down, primary_down, secondary_down, middle_down, scroll) =
-            ctx.input(|input| {
-                (
-                    input.pointer.hover_pos(),
-                    input.pointer.any_down(),
-                    input.pointer.primary_down(),
-                    input.pointer.secondary_down(),
-                    input.pointer.middle_down(),
-                    input.smooth_scroll_delta,
-                )
-            });
+        let (pointer, scroll, mouse_events) = ctx.input(|input| {
+            let mouse_events = input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        ..
+                    } => Some((*pos, *button, *pressed)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (
+                input.pointer.hover_pos(),
+                input.smooth_scroll_delta,
+                mouse_events,
+            )
+        });
+        let contains =
+            |pos| image_rect.contains(pos) && !blocked.iter().any(|rect| rect.contains(pos));
+        let normalize = |pos: egui::Pos2| {
+            (
+                ((pos.x - image_rect.left()) / image_rect.width()).clamp(0.0, 1.0) as f64,
+                ((pos.y - image_rect.top()) / image_rect.height()).clamp(0.0, 1.0) as f64,
+            )
+        };
         let pointer_in_image = pointer.filter(|pos| image_rect.contains(*pos));
-        let hovered = pointer
-            .filter(|pos| {
-                image_rect.contains(*pos) && !blocked.iter().any(|rect| rect.contains(*pos))
-            })
-            .map(|pos| {
-                (
-                    ((pos.x - image_rect.left()) / image_rect.width()).clamp(0.0, 1.0) as f64,
-                    ((pos.y - image_rect.top()) / image_rect.height()).clamp(0.0, 1.0) as f64,
-                )
-            });
-        if let Some((x, y)) = hovered {
-            self.queue_pointer(monitor.id, x, y);
+        let hovered = pointer.filter(|&pos| contains(pos)).map(normalize);
+        for (pos, button, pressed) in mouse_events {
+            let (index, button) = match button {
+                egui::PointerButton::Primary => (0, MouseButton::Left),
+                egui::PointerButton::Secondary => (1, MouseButton::Right),
+                egui::PointerButton::Middle => (2, MouseButton::Middle),
+                _ => continue,
+            };
+            let action = match pressed {
+                true if contains(pos) => MouseEventKind::Down,
+                false if self.pressed_mouse[index] => MouseEventKind::Up,
+                _ => continue,
+            };
+            let (x, y) = normalize(pos);
+            if self.try_command(ControllerCommand::MouseButtonAt {
+                monitor_id: monitor.id,
+                x,
+                y,
+                button,
+                action,
+            }) {
+                self.last_pointer_sent = Some((monitor.id, x, y));
+                self.pressed_mouse[index] = pressed;
+            }
         }
-
-        let _ = any_down;
-        if hovered.is_some() {
-            self.map_button(
-                ctx,
-                egui::PointerButton::Primary,
-                primary_down,
-                MouseButton::Left,
-            );
-            self.map_button(
-                ctx,
-                egui::PointerButton::Secondary,
-                secondary_down,
-                MouseButton::Right,
-            );
-            self.map_button(
-                ctx,
-                egui::PointerButton::Middle,
-                middle_down,
-                MouseButton::Middle,
-            );
+        if let Some((x, y)) = hovered {
+            if self.last_pointer_sent != Some((monitor.id, x, y))
+                && self.try_command(ControllerCommand::PointerMove {
+                    monitor_id: monitor.id,
+                    x,
+                    y,
+                })
+            {
+                self.last_pointer_sent = Some((monitor.id, x, y));
+            }
         }
 
         if hovered.is_some() && scroll != Vec2::ZERO {
@@ -683,60 +722,10 @@ impl AuroraApp {
                 self.send_key(event);
             }
         }
-
-        if self.pending_pointer.is_some()
-            && self
-                .last_pointer_sent
-                .map(|sent| sent.elapsed() >= Duration::from_millis(16))
-                .unwrap_or(true)
-        {
-            if let Some((monitor_id, x, y)) = self.pending_pointer.take() {
-                self.command(ControllerCommand::PointerMove { monitor_id, x, y });
-                self.last_pointer_sent = Some(Instant::now());
-            }
-        }
-    }
-
-    fn map_button(
-        &mut self,
-        ctx: &egui::Context,
-        egui_button: egui::PointerButton,
-        now_down: bool,
-        button: MouseButton,
-    ) {
-        let was_down = ctx.input(|input| input.pointer.button_down(egui_button));
-        let clicked = ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::PointerButton { button: b, pressed, .. } if *b == egui_button && *pressed))
-        });
-        let released = ctx.input(|input| {
-            input.events.iter().any(
-                |event| matches!(event, egui::Event::PointerButton { button: b, pressed, .. } if *b == egui_button && !*pressed),
-            )
-        });
-        let _ = (was_down, now_down);
-        if clicked {
-            self.command(ControllerCommand::MouseButton {
-                button,
-                action: MouseEventKind::Down,
-            });
-        }
-        if released {
-            self.command(ControllerCommand::MouseButton {
-                button,
-                action: MouseEventKind::Up,
-            });
-        }
     }
 
     fn send_key(&mut self, event: aurora_proto::KeyEvent) {
         self.command(ControllerCommand::Key(event));
-    }
-
-    fn queue_pointer(&mut self, monitor_id: u32, x: f64, y: f64) {
-        self.pending_pointer = Some((monitor_id, x, y));
     }
 
     fn command(&mut self, command: ControllerCommand) {
@@ -745,6 +734,12 @@ impl AuroraApp {
                 log::debug!("controller command queue is full");
             }
         }
+    }
+
+    fn try_command(&self, command: ControllerCommand) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.try_command(command))
     }
 
     fn schedule_save(&mut self) {
@@ -971,7 +966,7 @@ impl AuroraApp {
             UiCommand::SelectMonitor { id } => self.select_monitor(id),
             UiCommand::RequestKeyframe => self.command(ControllerCommand::RequestKeyframe),
             UiCommand::PointerMove { x, y } => {
-                if let Some(monitor) = self.current_monitor() {
+                if let Some(monitor) = self.displayed_monitor() {
                     self.command(ControllerCommand::PointerMove {
                         monitor_id: monitor.id,
                         x: x.clamp(0.0, 1.0),
@@ -979,11 +974,26 @@ impl AuroraApp {
                     });
                 }
             }
-            UiCommand::MouseButton { button, action } => {
+            UiCommand::MouseButton {
+                button,
+                action,
+                x,
+                y,
+            } => {
                 if let (Some(button), Some(action)) =
                     (parse_mouse_button(&button), parse_mouse_action(&action))
                 {
-                    self.command(ControllerCommand::MouseButton { button, action });
+                    if let (Some(monitor), Some(x), Some(y)) = (self.displayed_monitor(), x, y) {
+                        self.command(ControllerCommand::MouseButtonAt {
+                            monitor_id: monitor.id,
+                            x: x.clamp(0.0, 1.0),
+                            y: y.clamp(0.0, 1.0),
+                            button,
+                            action,
+                        });
+                    } else {
+                        self.command(ControllerCommand::MouseButton { button, action });
+                    }
                 }
             }
             UiCommand::Wheel {

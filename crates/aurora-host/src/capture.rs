@@ -75,14 +75,16 @@ pub fn capture_jpeg(
 /// cache refreshes only when a display disappears or a requested id is not
 /// present.
 pub struct CaptureCache {
-    monitors: Vec<Monitor>,
+    monitors: Vec<(u32, Monitor)>,
 }
 
 impl CaptureCache {
     pub fn new() -> Result<Self> {
-        Ok(Self {
-            monitors: Monitor::all().context("无法枚举显示器")?,
-        })
+        let mut cache = Self {
+            monitors: Vec::new(),
+        };
+        cache.refresh()?;
+        Ok(cache)
     }
 
     pub fn capture_jpeg(
@@ -91,6 +93,11 @@ impl CaptureCache {
         max_width: u32,
         quality: u8,
     ) -> Result<(Vec<u8>, u32, u32)> {
+        let rgba = self.capture_rgba(monitor_id)?;
+        encode_jpeg(&rgba, rgba.width(), rgba.height(), max_width, quality)
+    }
+
+    pub fn capture_rgba(&mut self, monitor_id: u32) -> Result<RgbaImage> {
         let monitor = match self.find(monitor_id) {
             Some(monitor) => monitor,
             None => {
@@ -117,18 +124,22 @@ impl CaptureCache {
         if width == 0 || height == 0 {
             return Err(anyhow!("采集到空画面"));
         }
-        encode_jpeg_owned(rgba, width, height, max_width, quality)
+        Ok(rgba)
     }
 
-    fn find(&self, monitor_id: u32) -> Option<Monitor> {
+    fn find(&self, monitor_id: u32) -> Option<&Monitor> {
         self.monitors
             .iter()
-            .find(|monitor| monitor.id().ok() == Some(monitor_id))
-            .cloned()
+            .find(|(id, _)| *id == monitor_id)
+            .map(|(_, monitor)| monitor)
     }
 
     fn refresh(&mut self) -> Result<()> {
-        self.monitors = Monitor::all().context("无法重新枚举显示器")?;
+        self.monitors = Monitor::all()
+            .context("无法重新枚举显示器")?
+            .into_iter()
+            .filter_map(|monitor| Some((monitor.id().ok()?, monitor)))
+            .collect();
         Ok(())
     }
 }
@@ -155,16 +166,6 @@ pub fn encode_jpeg(
     max_width: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, u32, u32)> {
-    encode_jpeg_owned(rgba.clone(), width, height, max_width, quality)
-}
-
-fn encode_jpeg_owned(
-    rgba: RgbaImage,
-    width: u32,
-    height: u32,
-    max_width: u32,
-    quality: u8,
-) -> Result<(Vec<u8>, u32, u32)> {
     let max_width = max_width.max(320);
     let (target_width, target_height) = if width > max_width {
         let ratio = max_width as f32 / width as f32;
@@ -172,25 +173,17 @@ fn encode_jpeg_owned(
     } else {
         (width, height)
     };
-    let resized = if target_width != width || target_height != height {
-        image::imageops::resize(&rgba, target_width, target_height, FilterType::Triangle)
+    let resized;
+    let pixels = if target_width != width || target_height != height {
+        resized = image::imageops::resize(rgba, target_width, target_height, FilterType::Triangle);
+        &resized
     } else {
         rgba
     };
-    // `into_rgb8` consumes the RGBA buffer, avoiding the extra full-frame
-    // clone that `to_rgb8` would otherwise make on every captured frame.
-    let rgb = image::DynamicImage::ImageRgba8(resized).into_rgb8();
     let mut data = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut data, quality.clamp(1, 95));
-    encoder
-        .encode(
-            rgb.as_raw(),
-            rgb.width(),
-            rgb.height(),
-            image::ExtendedColorType::Rgb8,
-        )
-        .context("JPEG 编码失败")?;
-    Ok((data, rgb.width(), rgb.height()))
+    encoder.encode_image(pixels).context("JPEG 编码失败")?;
+    Ok((data, pixels.width(), pixels.height()))
 }
 
 /// Maps normalized coordinates inside the *captured frame* to the logical

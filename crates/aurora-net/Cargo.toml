@@ -8,5 +8,5 @@ license.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true
 log.workspace = true
-tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-tungstenite.workspace = true

@@ -13,8 +13,9 @@
   let connected = false;
   let viewerVisible = false;
   let handshakeStage = "idle";
-  let lastPointer = null;
+  let pendingPointer = null;
   let pointerRaf = 0;
+  const pressedButtons = new Set();
   let pingTimer = 0;
   let pingSequence = 0;
   let lastPongAt = Date.now();
@@ -305,11 +306,12 @@
         } catch (_) {
           continue;
         }
-        if (socket !== frameSocket || pendingFrame || !connected) {
+        if (socket !== frameSocket || !connected) {
           decoded.bitmap.close();
           continue;
         }
         drawBitmap(decoded.bitmap, event.width, event.height);
+        currentMonitorId = event.monitor_id;
         frameCount = event.frames;
         state.frames = frameCount;
         lastFrame = {
@@ -346,16 +348,9 @@
       showViewer();
       const monitorId = event.monitors && event.monitors.length ? event.monitors[0].id : 0;
       currentMonitorId = monitorId;
-      sendControl({
-        type: "pointer_move",
-        monitor_id: monitorId,
-        x: 0.5,
-        y: 0.5,
-      });
-      const quality = call0("aurora_request_keyframe");
-      sendPayload(quality.payload);
       const qualityMessage = callNumber("aurora_set_quality", 72, 1600, 20, -1);
       sendPayload(qualityMessage.payload);
+      sendPayload(call0("aurora_request_keyframe").payload);
       return;
     }
     if (event.kind === "frame") {
@@ -443,7 +438,8 @@
     connected = false;
     state.connected = false;
     pendingFrame = null;
-    lastPointer = null;
+    pendingPointer = null;
+    pressedButtons.clear();
     if (pointerRaf) cancelAnimationFrame(pointerRaf);
     pointerRaf = 0;
     clearInterval(pingTimer);
@@ -564,17 +560,30 @@
 
   function queuePointerMove(event) {
     if (!connected) return;
+    pendingPointer = { x: event.clientX, y: event.clientY };
+    if (!pointerRaf) pointerRaf = requestAnimationFrame(flushPointerMove);
+  }
+
+  function flushPointerMove() {
+    pointerRaf = 0;
+    if (!pendingPointer || !connected) return;
+    if (socket.bufferedAmount > 16 * 1024) {
+      pointerRaf = requestAnimationFrame(flushPointerMove);
+      return;
+    }
+    const { x, y } = pendingPointer;
+    pendingPointer = null;
+    const command = pointerCommand(x, y);
+    if (command) sendControl(command);
+  }
+
+  function sendButton(event, button, action) {
+    pendingPointer = null;
+    if (pointerRaf) cancelAnimationFrame(pointerRaf);
+    pointerRaf = 0;
     const command = pointerCommand(event.clientX, event.clientY);
-    if (!command) return;
-    lastPointer = { ...command, clientX: event.clientX, clientY: event.clientY };
-    if (pointerRaf) return;
-    pointerRaf = requestAnimationFrame(() => {
-      pointerRaf = 0;
-      if (!lastPointer || !connected) return;
-      try {
-        sendControl(lastPointer);
-      } catch (_) {}
-    });
+    if (command) sendControl(command);
+    sendControl({ type: "mouse_button", button, action });
   }
 
   function mouseButtonName(button) {
@@ -592,13 +601,18 @@
       event.preventDefault();
       $("canvas-wrap").focus();
       const button = mouseButtonName(event.button);
-      if (button) sendControl({ type: "mouse_button", button, action: "down" });
+      if (button) {
+        sendButton(event, button, "down");
+        pressedButtons.add(button);
+      }
     });
-    canvas.addEventListener("mouseup", (event) => {
+    window.addEventListener("mouseup", (event) => {
       if (!connected) return;
-      event.preventDefault();
       const button = mouseButtonName(event.button);
-      if (button) sendControl({ type: "mouse_button", button, action: "up" });
+      if (pressedButtons.delete(button)) {
+        event.preventDefault();
+        sendButton(event, button, "up");
+      }
     });
     canvas.addEventListener("contextmenu", (event) => event.preventDefault());
     canvas.addEventListener(

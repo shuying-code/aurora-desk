@@ -413,6 +413,9 @@ fn transport_config() -> Result<TransportConfig> {
     // room for one frame chunk plus Noise/TLS overhead.
     transport.stream_receive_window((MAX_DATA_FRAME as u64 * 4).try_into()?);
     transport.receive_window((MAX_DATA_FRAME as u64 * 16).try_into()?);
+    // Keep slow paths from accepting megabytes of video before backpressure
+    // reaches the host's replaceable frame slot.
+    transport.send_window(MAX_DATA_FRAME as u64 * 8);
     Ok(transport)
 }
 

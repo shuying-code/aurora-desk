@@ -3,7 +3,10 @@ use std::{
     fmt,
     net::SocketAddr,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -12,7 +15,7 @@ use aurora_clipboard::ClipboardBridge;
 use aurora_file::{
     FileOfferInfo, IncomingTransfer, OutgoingFile, TRANSFER_CHUNKS_PER_TICK, TRANSFER_TICK_INTERVAL,
 };
-use aurora_net::{relay_preferences, IpFamily, RelayChoice, RelayEndpoint};
+use aurora_net::{latest, relay_preferences, IpFamily, RelayChoice, RelayEndpoint};
 use aurora_p2p::{connect_controller, P2pDataStats};
 use aurora_proto::{
     decode_host, derive_p2p_session_id, encode_control, normalize_code, now_ms, AssembledFrame,
@@ -22,7 +25,7 @@ use aurora_proto::{
 };
 use image::ImageFormat;
 use rand::Rng;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
 use crate::transport::{connect_relay_with_preference, join_room, RelayWire};
 
@@ -37,6 +40,7 @@ const FRAME_REASSEMBLY_TIMEOUT_MS: u64 = 2_000;
 const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const P2P_DATA_TIMEOUT: Duration = Duration::from_secs(5);
 const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
+const P2P_EVENT_QUEUE: usize = 4;
 const FILE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const FILE_UPLOAD_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 const ROUTE_PROBE_INTERVAL: Duration = Duration::from_secs(45);
@@ -263,6 +267,13 @@ pub enum ControllerCommand {
         button: MouseButton,
         action: MouseEventKind,
     },
+    MouseButtonAt {
+        monitor_id: u32,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        action: MouseEventKind,
+    },
     Wheel {
         horizontal: i32,
         vertical: i32,
@@ -284,25 +295,78 @@ pub enum ControllerCommand {
 
 pub struct ControllerSession {
     pub commands: mpsc::Sender<ControllerCommand>,
-    pub events: mpsc::Receiver<ControllerEvent>,
+    pub events: ControllerEvents,
     task: tokio::task::JoinHandle<()>,
+}
+
+pub struct ControllerEvents {
+    control: mpsc::Receiver<ControllerEvent>,
+    frames: latest::Receiver<RemoteFrame>,
+}
+
+impl ControllerEvents {
+    pub async fn recv(&mut self) -> Option<ControllerEvent> {
+        tokio::select! {
+            biased;
+            Some(event) = self.control.recv() => Some(event),
+            Some(frame) = self.frames.recv() => Some(ControllerEvent::Frame(frame)),
+            else => None,
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<ControllerEvent, mpsc::error::TryRecvError> {
+        match self.control.try_recv() {
+            Ok(event) => Ok(event),
+            Err(control_state) => match self.frames.try_recv() {
+                Ok(frame) => Ok(ControllerEvent::Frame(frame)),
+                Err(mpsc::error::TryRecvError::Empty) => Err(mpsc::error::TryRecvError::Empty),
+                Err(mpsc::error::TryRecvError::Disconnected) => Err(control_state),
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FrameOutput {
+    tx: latest::Sender<RemoteFrame>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl ControllerSession {
     pub fn connect(runtime: &tokio::runtime::Handle, config: ControllerConfig) -> Self {
+        Self::connect_with_repaint(runtime, config, || {})
+    }
+
+    pub(crate) fn connect_with_repaint(
+        runtime: &tokio::runtime::Handle,
+        config: ControllerConfig,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE);
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
+        let (frame_tx, frame_rx) = latest::channel();
+        let output = FrameOutput {
+            tx: frame_tx,
+            repaint: Arc::new(repaint),
+        };
         let task = runtime.spawn(async move {
-            run_controller(config, cmd_rx, event_tx).await;
+            run_controller(config, cmd_rx, event_tx, output).await;
         });
         Self {
             commands: cmd_tx,
-            events: event_rx,
+            events: ControllerEvents {
+                control: event_rx,
+                frames: frame_rx,
+            },
             task,
         }
     }
 
     pub fn try_command(&self, command: ControllerCommand) -> bool {
+        if matches!(command, ControllerCommand::PointerMove { .. }) && self.commands.capacity() <= 8
+        {
+            return false;
+        }
         self.commands.try_send(command).is_ok()
     }
 
@@ -338,31 +402,33 @@ async fn run_controller(
     mut config: ControllerConfig,
     mut commands: mpsc::Receiver<ControllerCommand>,
     events: mpsc::Sender<ControllerEvent>,
+    frames: FrameOutput,
 ) {
     let mut reconnect = ReconnectState::default();
     loop {
         if reconnect.attempt == 0 {
             emit_status(&events, ControllerStatus::Connecting);
         }
-        let reason = match connect_once(&config, &mut commands, &events, &mut reconnect).await {
-            Ok(()) => {
-                emit_status(&events, ControllerStatus::Stopped("远程会话已结束".into()));
-                return;
-            }
-            Err(Failure::Auth(reason)) => {
-                emit_status(&events, ControllerStatus::AuthFailed(reason));
-                return;
-            }
-            Err(Failure::Stopped) => {
-                emit_status(&events, ControllerStatus::Stopped("已断开远程会话".into()));
-                return;
-            }
-            Err(Failure::Network(reason)) => reason,
-            Err(Failure::RouteSwitch { family, reason }) => {
-                reconnect.preferred = Some(family);
-                reason
-            }
-        };
+        let reason =
+            match connect_once(&config, &mut commands, &events, &frames, &mut reconnect).await {
+                Ok(()) => {
+                    emit_status(&events, ControllerStatus::Stopped("远程会话已结束".into()));
+                    return;
+                }
+                Err(Failure::Auth(reason)) => {
+                    emit_status(&events, ControllerStatus::AuthFailed(reason));
+                    return;
+                }
+                Err(Failure::Stopped) => {
+                    emit_status(&events, ControllerStatus::Stopped("已断开远程会话".into()));
+                    return;
+                }
+                Err(Failure::Network(reason)) => reason,
+                Err(Failure::RouteSwitch { family, reason }) => {
+                    reconnect.preferred = Some(family);
+                    reason
+                }
+            };
         if !config.auto_reconnect {
             emit_status(&events, ControllerStatus::Stopped(reason));
             return;
@@ -417,6 +483,7 @@ async fn connect_once(
     config: &ControllerConfig,
     commands: &mut mpsc::Receiver<ControllerCommand>,
     events: &mpsc::Sender<ControllerEvent>,
+    frames: &FrameOutput,
     reconnect: &mut ReconnectState,
 ) -> Result<(), Failure> {
     let code =
@@ -476,7 +543,7 @@ async fn connect_once(
         .map_err(|_| Failure::Stopped)?;
 
     match connected_loop(
-        config, session, &mut wire, commands, events, p2p_server, &code, route, endpoint,
+        config, session, &mut wire, commands, events, frames, p2p_server, &code, route, endpoint,
         session_id,
     )
     .await
@@ -547,7 +614,6 @@ enum P2pClientEvent {
     Failed(String),
 }
 
-#[derive(Clone)]
 struct FrameDecodeJob {
     frame: AssembledFrame,
     via_p2p: bool,
@@ -738,6 +804,7 @@ async fn connected_loop(
     wire: &mut RelayWire,
     commands: &mut mpsc::Receiver<ControllerCommand>,
     events: &mpsc::Sender<ControllerEvent>,
+    frames: &FrameOutput,
     p2p_server: Option<SocketAddr>,
     code: &str,
     mut route: RelayChoice,
@@ -785,8 +852,14 @@ async fn connected_loop(
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
 
-    let (decode_tx, decode_rx) = watch::channel(None::<FrameDecodeJob>);
-    tokio::spawn(run_frame_decoder(decode_rx, events.clone(), session_id));
+    let (decode_tx, decode_rx) = latest::channel();
+    let mut decoder = tokio::task::JoinSet::new();
+    decoder.spawn(run_frame_decoder(
+        decode_rx,
+        events.clone(),
+        frames.clone(),
+        session_id,
+    ));
     let mut assembler = FrameAssembler::new();
     let mut gate = FrameGate::new();
     let mut p2p = ClientP2p::default();
@@ -825,13 +898,19 @@ async fn connected_loop(
     let mut last_file_progress: Option<Instant> = None;
     let mut file_tick = tokio::time::interval(TRANSFER_TICK_INTERVAL);
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut buffered_command = None;
 
     loop {
         if wire.connection_failed() {
             return Err(Failure::Network("中继连接已中断".into()));
         }
         tokio::select! {
-            command = commands.recv() => {
+            command = async {
+                match buffered_command.take() {
+                    Some(command) => Some(command),
+                    None => commands.recv().await,
+                }
+            } => {
                 let Some(command) = command else {
                     return Err(Failure::Stopped);
                 };
@@ -845,8 +924,27 @@ async fn connected_loop(
                         return Err(Failure::Stopped);
                     }
                     ControllerCommand::PointerMove { monitor_id, x, y } => {
-                        let message = ControlMessage::PointerMove { monitor_id, x, y };
+                        let mut message = ControlMessage::PointerMove { monitor_id, x, y };
+                        // Keep click/key/wheel transitions in order while collapsing a burst of moves.
+                        for _ in 0..commands.len() {
+                            match commands.try_recv() {
+                                Ok(ControllerCommand::PointerMove { monitor_id, x, y }) => {
+                                    message = ControlMessage::PointerMove { monitor_id, x, y };
+                                }
+                                Ok(command) => {
+                                    buffered_command = Some(command);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         send_control(&mut session, wire, &message).await
+                            .map_err(|err| Failure::Network(err.to_string()))?;
+                    }
+                    ControllerCommand::MouseButtonAt { monitor_id, x, y, button, action } => {
+                        send_control(&mut session, wire, &ControlMessage::PointerMove { monitor_id, x, y }).await
+                            .map_err(|err| Failure::Network(err.to_string()))?;
+                        send_control(&mut session, wire, &ControlMessage::MouseButton { button, action }).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::MouseButton { button, action } => {
@@ -1097,11 +1195,11 @@ async fn connected_loop(
                     message @ HostMessage::FrameChunk { .. } => {
                         if let Some(frame) = accept_frame(&mut gate, &mut assembler, message)? {
                             p2p.relay_frames = p2p.relay_frames.saturating_add(1);
-                            decode_tx.send_replace(Some(FrameDecodeJob {
+                            let _ = decode_tx.replace(FrameDecodeJob {
                                 frame,
                                 via_p2p: false,
                                 received_at: Instant::now(),
-                            }));
+                            });
                         }
                     }
                     HostMessage::P2pAccept {
@@ -1114,7 +1212,7 @@ async fn connected_loop(
                             if p2p.task.is_none() {
                                 match derive_p2p_session_id(code, &client_token, &host_token) {
                                     Ok(session_id) => {
-                                        let (event_tx, event_rx) = mpsc::channel(64);
+                                        let (event_tx, event_rx) = mpsc::channel(P2P_EVENT_QUEUE);
                                         let task = spawn_p2p_client(
                                             server,
                                             code.to_string(),
@@ -1476,11 +1574,11 @@ async fn connected_loop(
                             {
                                 let seq = frame.seq;
                                 p2p.p2p_frames = p2p.p2p_frames.saturating_add(1);
-                                decode_tx.send_replace(Some(FrameDecodeJob {
+                                let _ = decode_tx.replace(FrameDecodeJob {
                                     frame,
                                     via_p2p: true,
                                     received_at: Instant::now(),
-                                }));
+                                });
                                 // Acknowledge one complete frame instead of
                                 // every 60 KiB chunk. This cuts relay control
                                 // traffic and Noise sealing work by 3-4x while
@@ -1630,7 +1728,8 @@ async fn connected_loop(
             _ = transport_tick.tick() => {
                 let _ = events.try_send(ControllerEvent::Transport(p2p.transport_stats()));
             }
-            _ = file_tick.tick(), if active_upload.is_some() => {
+            _ = file_tick.tick(), if active_upload.is_some() && buffered_command.is_none()
+                && commands.is_empty() => {
                 let mut file = active_upload.take().expect("guard checked");
                 let offer = file.offer().clone();
                 let mut finished = false;
@@ -1793,17 +1892,12 @@ fn send_control<'a>(
 }
 
 async fn run_frame_decoder(
-    mut jobs: watch::Receiver<Option<FrameDecodeJob>>,
+    mut jobs: latest::Receiver<FrameDecodeJob>,
     events: mpsc::Sender<ControllerEvent>,
+    frames: FrameOutput,
     session_id: u64,
 ) {
-    loop {
-        if jobs.changed().await.is_err() {
-            return;
-        }
-        let Some(job) = jobs.borrow_and_update().clone() else {
-            continue;
-        };
+    while let Some(job) = jobs.recv().await {
         let decoded = match tokio::task::spawn_blocking(move || decode_frame(job, session_id)).await
         {
             Ok(Ok(frame)) => frame,
@@ -1816,14 +1910,11 @@ async fn run_frame_decoder(
             }
             Err(_) => return,
         };
-        // If newer frame data arrived while this JPEG was decoding, sending
-        // the completed (but stale) frame would only add queue latency.
-        if jobs.has_changed().unwrap_or(true) {
-            continue;
-        }
-        if events.send(ControllerEvent::Frame(decoded)).await.is_err() {
+        // Always make progress when decoding takes longer than a frame interval.
+        if frames.tx.replace(decoded).is_err() {
             return;
         }
+        (frames.repaint)();
     }
 }
 
@@ -1838,7 +1929,7 @@ fn decode_frame(job: FrameDecodeJob, session_id: u64) -> Result<RemoteFrame, Str
     }
     let image = image::load_from_memory_with_format(&frame.data, ImageFormat::Jpeg)
         .map_err(|_| "JPEG 画面解码失败".to_string())?;
-    let rgba = image.to_rgba8();
+    let rgba = image.into_rgba8();
     let jpeg_bytes = frame.data.len();
     Ok(RemoteFrame {
         session_id,

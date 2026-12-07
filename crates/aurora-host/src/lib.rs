@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod input;
+mod video;
 
 use std::{
     collections::HashMap,
@@ -16,16 +17,16 @@ use aurora_file::{
     list_shared_files, IncomingTransfer, OutgoingFile, ReceivePolicy, TRANSFER_CHUNKS_PER_TICK,
     TRANSFER_TICK_INTERVAL,
 };
-use aurora_net::{connect_evaluated, relay_preferences, RelayChoice, RelayEndpoint};
+use aurora_net::{connect_evaluated, latest, relay_preferences, RelayChoice, RelayEndpoint};
 use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
     decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
-    normalize_code, now_ms, redact_code, ControlMessage, HostMessage, MessageWire, MonitorInfo,
-    ProtoError, QualityUpdate, RelayClientMessage, RelayServerMessage, SecureSession,
-    FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
+    normalize_code, now_ms, redact_code, ControlMessage, HostMessage, MessageWire, ProtoError,
+    QualityUpdate, RelayClientMessage, RelayServerMessage, SecureSession, FILE_DIGEST_PENDING,
+    MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
 };
 use bytes::Bytes;
-use capture::{host_info, map_to_screen, CaptureCache, CaptureTarget};
+use capture::{encode_jpeg, host_info, map_to_screen, CaptureCache, CaptureTarget};
 use futures_util::{SinkExt, StreamExt};
 use input::InputInjector;
 use parking_lot::Mutex;
@@ -33,6 +34,7 @@ use rand::Rng;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
+use video::AdaptiveVideo;
 use zeroize::Zeroizing;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -45,6 +47,8 @@ const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const RELAY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
 const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
+const STATIC_FRAME_REFRESH: Duration = Duration::from_secs(1);
+const HOST_CONTROL_QUEUE: usize = 32;
 
 #[derive(Clone)]
 pub struct HostConfig {
@@ -384,12 +388,16 @@ struct SharedState {
 }
 
 enum CaptureEvent {
-    Frame {
-        width: u32,
-        height: u32,
-        data: Vec<u8>,
-    },
+    Frame(CapturedFrame),
     Error(String),
+}
+
+struct CapturedFrame {
+    monitor_id: u32,
+    timestamp_ms: u64,
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
 }
 
 enum P2pHostEvent {
@@ -404,7 +412,7 @@ enum P2pHostEvent {
 }
 
 struct P2pSender {
-    tx: mpsc::Sender<Vec<HostMessage>>,
+    tx: latest::Sender<Vec<HostMessage>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -427,7 +435,7 @@ fn spawn_p2p_host(
     password: String,
     session_id: [u8; 32],
     generation: u32,
-    mut frames: mpsc::Receiver<Vec<HostMessage>>,
+    mut frames: latest::Receiver<Vec<HostMessage>>,
     events: mpsc::Sender<P2pHostEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -554,11 +562,11 @@ async fn stream_loop(
     };
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
     let (settings_tx, settings_rx) = watch::channel(state.quality.clone());
-    let capture_targets = state.targets.clone();
-    let capture_initial = state.target.clone();
+    let capture_initial = state.target.monitor.id;
     let capture_task = tokio::task::spawn_blocking(move || {
-        capture_worker(capture_initial, capture_targets, settings_rx, capture_tx);
+        capture_worker(capture_initial, settings_rx, capture_tx);
     });
+    let mut video = AdaptiveVideo::new(Instant::now());
     let mut seq = 0_u64;
     let mut last_capture_error: Option<Instant> = None;
     let mut last_control = Instant::now();
@@ -615,9 +623,17 @@ async fn stream_loop(
         tokio::select! {
             capture = capture_rx.recv() => {
                 match capture {
-                    Some(CaptureEvent::Frame { width, height, data }) => {
+                    Some(CaptureEvent::Frame(frame)) => {
+                        if frame.monitor_id != state.target.monitor.id {
+                            continue;
+                        }
                         seq = seq.wrapping_add(1);
-                        send_frame(link, &mut p2p, seq, &state.target.monitor, width, height, data).await?;
+                        let replaced = send_frame(link, &mut p2p, seq, frame).await?;
+                        if video.observe(replaced, Instant::now()) {
+                            let quality = video.settings(&state.quality);
+                            debug!(quality = quality.quality, max_width = quality.max_width, fps = quality.target_fps, "adjusted video for send pressure");
+                            settings_tx.send_replace(quality);
+                        }
                     }
                     Some(CaptureEvent::Error(err)) => {
                         if last_capture_error
@@ -663,7 +679,7 @@ async fn stream_loop(
                                     host_token,
                                 })
                             .await?;
-                            let (frame_tx, frame_rx) = mpsc::channel(1);
+                            let (frame_tx, frame_rx) = latest::channel();
                             let (event_tx, event_rx) = mpsc::channel(16);
                             let task = spawn_p2p_host(
                                 server,
@@ -694,17 +710,22 @@ async fn stream_loop(
                             p2p.last_ack = Some(Instant::now());
                         }
                     }
-                    ControlMessage::RequestKeyframe => {}
+                    ControlMessage::RequestKeyframe => settings_tx.send_modify(|_| {}),
                     ControlMessage::SetQuality(update) => {
-                        apply_quality(state, &mut injector, &settings_tx, update)?;
+                        apply_quality(state, update);
+                        let quality = video.settings(&state.quality);
+                        settings_tx.send_if_modified(|current| {
+                            let changed = *current != quality;
+                            *current = quality;
+                            changed
+                        });
                     }
                     ControlMessage::PointerMove { monitor_id, x, y } => {
                         if state.allow_input {
                             let target = state
                                 .targets
                                 .iter()
-                                .find(|target| target.monitor.id == monitor_id)
-                                .cloned();
+                                .find(|target| target.monitor.id == monitor_id);
                             if !x.is_finite() || !y.is_finite() {
                                 warn!(monitor_id, "pointer rejected: non-finite coordinate");
                             } else if let Some(target) = target {
@@ -1007,6 +1028,7 @@ async fn stream_loop(
                                 reason: String::new(),
                             })
                         .await?;
+                        settings_tx.send_modify(|_| {});
                         info!(generation, %local, %remote, "P2P data path active");
                     }
                     Some(P2pHostEvent::Stats(stats)) => {
@@ -1044,7 +1066,8 @@ async fn stream_loop(
                         .await?;
                 }
             }
-            _ = file_tick.tick(), if active_download.is_some() => {
+            _ = file_tick.tick(), if active_download.is_some()
+                && link.control_tx.capacity() == HOST_CONTROL_QUEUE => {
                 let mut file = active_download.take().expect("guard checked");
                 let transfer_id = file.offer().transfer_id;
                 let mut finished = false;
@@ -1122,12 +1145,7 @@ async fn stream_loop(
     }
 }
 
-fn apply_quality(
-    state: &mut SharedState,
-    injector: &mut InputInjector,
-    settings: &watch::Sender<QualityUpdate>,
-    update: QualityUpdate,
-) -> Result<()> {
+fn apply_quality(state: &mut SharedState, update: QualityUpdate) {
     state.quality.quality = update.quality.clamp(20, 92);
     state.quality.max_width = update.max_width.clamp(480, 3840);
     state.quality.target_fps = update.target_fps.clamp(1, 30);
@@ -1139,18 +1157,13 @@ fn apply_quality(
             warn!(monitor_id = id, "quality update rejected: unknown monitor");
         }
     }
-    injector.set_enabled(state.allow_input);
-    let _ = settings.send(state.quality.clone());
-    Ok(())
 }
 
 fn capture_worker(
-    initial: CaptureTarget,
-    targets: Vec<CaptureTarget>,
+    initial_monitor_id: u32,
     mut settings: watch::Receiver<QualityUpdate>,
-    events: tokio::sync::mpsc::Sender<CaptureEvent>,
+    events: mpsc::Sender<CaptureEvent>,
 ) {
-    let mut current = initial;
     let mut source = match CaptureCache::new() {
         Ok(source) => source,
         Err(err) => {
@@ -1158,51 +1171,58 @@ fn capture_worker(
             return;
         }
     };
-    loop {
-        let quality = settings.borrow().clone();
-        if let Some(id) = quality.monitor_id {
-            if let Some(target) = targets.iter().find(|target| target.monitor.id == id) {
-                current = target.clone();
-            }
-        }
-        if events.capacity() == 0 {
-            // The async side is still sending the previous frame. Do not
-            // spend CPU capturing and encoding a frame that would immediately
-            // be discarded; the next capture will be the newest one.
-            std::thread::sleep(Duration::from_millis(5));
-            if settings.has_changed().is_err() {
-                return;
-            }
-            let _ = settings.borrow_and_update();
-            continue;
-        }
+    let runtime = tokio::runtime::Handle::current();
+    let mut last_frame = None;
+    let mut force_frame = true;
+    while let Ok(permit) = runtime.block_on(events.reserve()) {
+        force_frame |= settings.has_changed().unwrap_or(false);
+        let quality = settings.borrow_and_update().clone();
+        let monitor_id = quality.monitor_id.unwrap_or(initial_monitor_id);
         let started = Instant::now();
-        match source.capture_jpeg(current.monitor.id, quality.max_width, quality.quality) {
-            Ok((data, width, height)) => {
-                match events.try_send(CaptureEvent::Frame {
-                    width,
-                    height,
-                    data,
-                }) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
-                }
+        let timestamp_ms = now_ms();
+        let frame = source.capture_rgba(monitor_id).and_then(|pixels| {
+            let unchanged =
+                last_frame
+                    .as_ref()
+                    .is_some_and(|(previous, at): &(image::RgbaImage, Instant)| {
+                        started.duration_since(*at) < STATIC_FRAME_REFRESH && pixels == *previous
+                    });
+            if !force_frame && unchanged {
+                return Ok(None);
             }
-            Err(err) => match events.try_send(CaptureEvent::Error(err.to_string())) {
-                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
-            },
+            let (data, width, height) = encode_jpeg(
+                &pixels,
+                pixels.width(),
+                pixels.height(),
+                quality.max_width,
+                quality.quality,
+            )?;
+            last_frame = Some((pixels, started));
+            Ok(Some(CapturedFrame {
+                monitor_id,
+                timestamp_ms,
+                width,
+                height,
+                data,
+            }))
+        });
+        match frame {
+            Ok(Some(frame)) => permit.send(CaptureEvent::Frame(frame)),
+            Ok(None) => drop(permit),
+            Err(err) => permit.send(CaptureEvent::Error(err.to_string())),
         }
-        let fps = quality.target_fps.max(1) as u64;
-        let interval = Duration::from_millis((1000 / fps).max(30));
-        if let Some(remaining) = interval.checked_sub(started.elapsed()) {
-            std::thread::sleep(remaining);
-        }
-        if settings.has_changed().is_err() {
+        let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
+        let Some(refresh) = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                changed = settings.changed() => changed.ok().map(|()| true),
+                _ = events.closed() => None,
+                _ = tokio::time::sleep_until((started + interval).into()) => Some(false),
+            }
+        }) else {
             return;
-        }
-        let _ = settings.borrow_and_update();
+        };
+        force_frame = refresh;
     }
 }
 
@@ -1210,68 +1230,31 @@ async fn send_frame(
     link: &HostLink,
     p2p: &mut HostP2p,
     seq: u64,
-    monitor: &MonitorInfo,
-    width: u32,
-    height: u32,
-    data: Vec<u8>,
-) -> Result<()> {
-    let timestamp_ms = now_ms();
-    let mut messages = frame_chunks(
-        seq,
-        monitor,
-        width,
-        height,
-        timestamp_ms,
-        p2p.generation,
-        &data,
-    )?;
+    frame: CapturedFrame,
+) -> Result<bool> {
     if p2p.active {
         if let Some(sender) = p2p.sender.as_ref() {
-            match sender.tx.try_send(messages) {
-                Ok(()) => {
-                    p2p.frames_sent = p2p.frames_sent.saturating_add(1);
-                    return Ok(());
+            match sender
+                .tx
+                .replace(frame_chunks(seq, p2p.generation, &frame)?)
+            {
+                Ok(replaced) => {
+                    p2p.frames_sent = p2p.frames_sent.saturating_add(u64::from(!replaced));
+                    p2p.frames_dropped = p2p.frames_dropped.saturating_add(u64::from(replaced));
+                    return Ok(replaced);
                 }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    // A saturated P2P queue means the network is slower than
-                    // capture. Dropping one frame preserves low latency and
-                    // keeps the established P2P path alive; the ACK watchdog
-                    // still detects a genuinely dead channel.
-                    p2p.frames_dropped = p2p.frames_dropped.saturating_add(1);
-                    return Ok(());
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(_) => {
                     fallback_host_p2p(link, p2p, "P2P 发送队列已关闭").await?;
-                    messages = frame_chunks(
-                        seq,
-                        monitor,
-                        width,
-                        height,
-                        timestamp_ms,
-                        p2p.generation,
-                        &data,
-                    )?;
                 }
             }
         } else {
             fallback_host_p2p(link, p2p, "P2P 发送任务已结束").await?;
-            messages = frame_chunks(
-                seq,
-                monitor,
-                width,
-                height,
-                timestamp_ms,
-                p2p.generation,
-                &data,
-            )?;
         }
     }
-    if !link.try_send_frame(messages)? {
-        p2p.frames_dropped = p2p.frames_dropped.saturating_add(1);
-        return Ok(());
-    }
-    p2p.relay_frames_sent = p2p.relay_frames_sent.saturating_add(1);
-    Ok(())
+    let replaced = link.queue_frame(frame_chunks(seq, p2p.generation, &frame)?)?;
+    p2p.frames_dropped = p2p.frames_dropped.saturating_add(u64::from(replaced));
+    p2p.relay_frames_sent = p2p.relay_frames_sent.saturating_add(u64::from(!replaced));
+    Ok(replaced)
 }
 
 fn p2p_ack_expired(last_ack: Option<Instant>, now: Instant) -> bool {
@@ -1280,15 +1263,8 @@ fn p2p_ack_expired(last_ack: Option<Instant>, now: Instant) -> bool {
         .unwrap_or(true)
 }
 
-fn frame_chunks(
-    seq: u64,
-    monitor: &MonitorInfo,
-    width: u32,
-    height: u32,
-    timestamp_ms: u64,
-    generation: u32,
-    data: &[u8],
-) -> Result<Vec<HostMessage>> {
+fn frame_chunks(seq: u64, generation: u32, frame: &CapturedFrame) -> Result<Vec<HostMessage>> {
+    let data = &frame.data;
     let total = u32::try_from(data.len()).context("帧过大")?;
     let mut offset = 0_usize;
     let mut chunks = Vec::new();
@@ -1297,11 +1273,11 @@ fn frame_chunks(
         chunks.push(HostMessage::FrameChunk {
             seq,
             generation,
-            monitor_id: monitor.id,
+            monitor_id: frame.monitor_id,
             codec: aurora_proto::Codec::Jpeg,
-            width,
-            height,
-            timestamp_ms,
+            width: frame.width,
+            height: frame.height,
+            timestamp_ms: frame.timestamp_ms,
             keyframe: true,
             total_len: total,
             offset: offset as u32,
@@ -1501,7 +1477,7 @@ enum HostOutbound {
 struct HostLink {
     session: Arc<Mutex<SecureSession>>,
     control_tx: mpsc::Sender<HostOutbound>,
-    frame_tx: mpsc::Sender<Vec<HostMessage>>,
+    frame_tx: latest::Sender<Vec<HostMessage>>,
     incoming: WsStream,
     writer: tokio::task::JoinHandle<()>,
 }
@@ -1510,8 +1486,8 @@ impl HostLink {
     fn new(wire: HostWire, session: SecureSession) -> Self {
         let (sink, incoming) = wire.ws.split();
         let session = Arc::new(Mutex::new(session));
-        let (control_tx, control_rx) = mpsc::channel(32);
-        let (frame_tx, frame_rx) = mpsc::channel(1);
+        let (control_tx, control_rx) = mpsc::channel(HOST_CONTROL_QUEUE);
+        let (frame_tx, frame_rx) = latest::channel();
         let writer = spawn_host_writer(sink, session.clone(), control_rx, frame_rx);
         Self {
             session,
@@ -1536,12 +1512,10 @@ impl HostLink {
             .map_err(|_| anyhow!("中继写队列已关闭"))
     }
 
-    fn try_send_frame(&self, messages: Vec<HostMessage>) -> Result<bool> {
-        match self.frame_tx.try_send(messages) {
-            Ok(()) => Ok(true),
-            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(anyhow!("中继帧写队列已关闭")),
-        }
+    fn queue_frame(&self, messages: Vec<HostMessage>) -> Result<bool> {
+        self.frame_tx
+            .replace(messages)
+            .map_err(|_| anyhow!("中继帧写队列已关闭"))
     }
 
     async fn recv_payload(&mut self) -> Result<Vec<u8>> {
@@ -1596,30 +1570,16 @@ fn spawn_host_writer(
     mut sink: WsSink,
     session: Arc<Mutex<SecureSession>>,
     mut control_rx: mpsc::Receiver<HostOutbound>,
-    mut frame_rx: mpsc::Receiver<Vec<HostMessage>>,
+    mut frame_rx: latest::Receiver<Vec<HostMessage>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                biased;
                 outbound = control_rx.recv() => {
                     let Some(outbound) = outbound else {
                         return;
                     };
-                    let result = match outbound {
-                        HostOutbound::Message(message) => {
-                            let payload = seal_host_message(&session, &message);
-                            match payload {
-                                Ok(payload) => sink.send(Message::Binary(payload)).await,
-                                Err(error) => {
-                                    warn!(%error, "host control encryption failed");
-                                    return;
-                                }
-                            }
-                        }
-                        HostOutbound::Raw(message) => sink.send(message).await,
-                    };
-                    if result.is_err() {
+                    if write_host_outbound(&mut sink, &session, outbound).await.is_err() {
                         return;
                     }
                 }
@@ -1627,40 +1587,16 @@ fn spawn_host_writer(
                     let Some(batch) = batch else {
                         return;
                     };
-                    let payloads = {
-                        let mut session = session.lock();
-                        let mut payloads = Vec::with_capacity(batch.len());
-                        let mut failed = None;
-                        for message in &batch {
-                            match encode_host(message).and_then(|plain| {
-                                session.seal(&plain).map_err(Into::into)
-                            }) {
-                                Ok(sealed) => payloads.push(Bytes::from(sealed)),
-                                Err(error) => {
-                                    failed = Some(error);
-                                    break;
-                                }
+                    for message in batch {
+                        // Choose order before sealing. Noise requires delivery in nonce order.
+                        if let Ok(control) = control_rx.try_recv() {
+                            if write_host_outbound(&mut sink, &session, control).await.is_err() {
+                                return;
                             }
                         }
-                        match failed {
-                            Some(error) => Err(anyhow!(error)),
-                            None => Ok(payloads),
-                        }
-                    };
-                    let payloads = match payloads {
-                        Ok(payloads) => payloads,
-                        Err(error) => {
-                            warn!(%error, "host frame encryption failed");
+                        if write_host_outbound(&mut sink, &session, HostOutbound::Message(message)).await.is_err() {
                             return;
                         }
-                    };
-                    for payload in payloads {
-                        if sink.feed(Message::Binary(payload)).await.is_err() {
-                            return;
-                        }
-                    }
-                    if sink.flush().await.is_err() {
-                        return;
                     }
                 }
             }
@@ -1668,10 +1604,21 @@ fn spawn_host_writer(
     })
 }
 
-fn seal_host_message(session: &Arc<Mutex<SecureSession>>, message: &HostMessage) -> Result<Bytes> {
-    let plain = encode_host(message)?;
-    let sealed = session.lock().seal(&plain)?;
-    Ok(Bytes::from(sealed))
+async fn write_host_outbound(
+    sink: &mut WsSink,
+    session: &Mutex<SecureSession>,
+    outbound: HostOutbound,
+) -> Result<()> {
+    let message = match outbound {
+        HostOutbound::Message(message) => {
+            let plain = encode_host(&message)?;
+            let sealed = session.lock().seal(&plain)?;
+            Message::Binary(Bytes::from(sealed))
+        }
+        HostOutbound::Raw(message) => message,
+    };
+    sink.send(message).await?;
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -1771,16 +1718,14 @@ mod tests {
 
     #[test]
     fn every_chunk_of_a_frame_shares_one_timestamp() {
-        let monitor = MonitorInfo {
-            id: 7,
-            x: 0,
-            y: 0,
+        let frame = CapturedFrame {
+            monitor_id: 7,
+            timestamp_ms: 123_456,
             width: 1280,
             height: 720,
-            scale_factor: 1.0,
+            data: vec![0xAB; MAX_FRAME_CHUNK * 2 + 123],
         };
-        let data = vec![0xAB; MAX_FRAME_CHUNK * 2 + 123];
-        let chunks = frame_chunks(42, &monitor, 1280, 720, 123_456, 0, &data).unwrap();
+        let chunks = frame_chunks(42, 0, &frame).unwrap();
         assert_eq!(chunks.len(), 3);
         let mut assembler = aurora_proto::FrameAssembler::new();
         let mut assembled = None;
@@ -1792,7 +1737,7 @@ mod tests {
                 assembled = Some(frame);
             }
         }
-        assert_eq!(assembled.unwrap().data, data);
+        assert_eq!(assembled.unwrap().data, frame.data);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! or stick with the previously used family to avoid flapping.
 
 mod dual;
+pub mod latest;
 
 pub use dual::{
     connect_evaluated, connect_with_preference, relay_preferences, IpFamily, RelayChoice,

@@ -11,12 +11,14 @@
     lastNoticeId: 0,
     frameSession: null,
     lastFrameSeq: 0,
-    frameBusy: false,
+    frameRequest: null,
     frameTimer: 0,
     pollTimer: 0,
     quitting: false,
     quitChecking: false,
-    pointer: { x: 0, y: 0, scheduled: 0, lastSent: 0 },
+    pointerRaf: 0,
+    inputQueue: [],
+    inputSending: false,
     keyCapture: false,
   };
 
@@ -116,6 +118,27 @@
     sendCommand(command).catch(() => {});
   }
 
+  function queueInput(command) {
+    if (!isLive() || state.quitting) return;
+    const queue = state.inputQueue;
+    if (command.type === "pointer_move" && queue.at(-1)?.type === "pointer_move") {
+      queue[queue.length - 1] = command;
+    } else {
+      queue.push(command);
+    }
+    if (!state.inputSending) flushInput();
+  }
+
+  async function flushInput() {
+    state.inputSending = true;
+    while (state.inputQueue.length && !state.quitting) {
+      try {
+        await sendCommand(state.inputQueue.shift());
+      } catch (_) {}
+    }
+    state.inputSending = false;
+  }
+
   async function waitForProcessExit() {
     let failures = 0;
     const deadline = performance.now() + 6000;
@@ -141,6 +164,8 @@
     state.quitting = true;
     window.clearTimeout(state.pollTimer);
     window.clearTimeout(state.frameTimer);
+    state.frameRequest?.abort();
+    cancelAnimationFrame(state.pointerRaf);
     $("shutdown-overlay").hidden = false;
   }
 
@@ -183,11 +208,18 @@
 
     const frameSession = controller.live ? controller.session_id : null;
     if (frameSession !== state.frameSession) {
+      window.clearTimeout(state.frameTimer);
+      state.frameRequest?.abort();
+      state.frameRequest = null;
+      cancelAnimationFrame(state.pointerRaf);
+      state.pointerRaf = 0;
+      state.inputQueue.length = 0;
       state.frameSession = frameSession;
       state.lastFrameSeq = 0;
       const canvas = $("screen");
       canvas.getContext("2d", { alpha: false }).clearRect(0, 0, canvas.width, canvas.height);
       $("canvas-empty").hidden = false;
+      if (frameSession != null) frameLoop();
     }
     if (controller.live && !wasLive) {
       setPage("connect");
@@ -606,12 +638,11 @@
     canvas.addEventListener("pointerdown", (event) => {
       canvas.focus();
       canvas.setPointerCapture(event.pointerId);
-      queuePointer(event, true);
-      sendMouseButton(event.button, "down");
+      sendMouseButton(event, "down");
       event.preventDefault();
     });
     canvas.addEventListener("pointerup", (event) => {
-      sendMouseButton(event.button, "up");
+      sendMouseButton(event, "up");
       event.preventDefault();
     });
     canvas.addEventListener("contextmenu", (event) => event.preventDefault());
@@ -621,7 +652,7 @@
       const vertical = event.deltaY === 0 ? 0 : event.deltaY > 0 ? -1 : 1;
       const horizontal = event.deltaX === 0 ? 0 : event.deltaX > 0 ? -1 : 1;
       if (vertical || horizontal) {
-        quietCommand({ type: "wheel", horizontal, vertical });
+        queueInput({ type: "wheel", horizontal, vertical });
       }
     }, { passive: false });
 
@@ -633,14 +664,14 @@
       event.preventDefault();
       event.stopPropagation();
       if (event.repeat) return;
-      quietCommand({ type: "key", action: "down", code: event.code });
+      queueInput({ type: "key", action: "down", code: event.code });
     }, true);
 
     window.addEventListener("keyup", (event) => {
       if (!state.keyCapture || state.quitting) return;
       event.preventDefault();
       event.stopPropagation();
-      quietCommand({ type: "key", action: "up", code: event.code });
+      queueInput({ type: "key", action: "up", code: event.code });
     }, true);
 
     window.addEventListener("paste", (event) => {
@@ -648,37 +679,38 @@
       const text = event.clipboardData?.getData("text");
       if (text) {
         event.preventDefault();
-        quietCommand({ type: "text_input", text });
+        queueInput({ type: "text_input", text });
       }
     });
   }
 
-  function queuePointer(event, force = false) {
+  function queuePointer(event) {
     if (!isLive()) return;
-    const canvas = $("screen");
-    const rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return;
-    state.pointer.x = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-    state.pointer.y = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
-    const now = performance.now();
-    if (force || now - state.pointer.lastSent >= 32) {
-      flushPointer(now);
-    } else if (!state.pointer.scheduled) {
-      state.pointer.scheduled = window.setTimeout(() => flushPointer(performance.now()), 32);
-    }
+    cancelAnimationFrame(state.pointerRaf);
+    state.pointerRaf = requestAnimationFrame(() => {
+      state.pointerRaf = 0;
+      const position = pointerPosition(event);
+      if (position) queueInput({ type: "pointer_move", ...position });
+    });
   }
 
-  function flushPointer(now) {
-    state.pointer.scheduled = 0;
-    state.pointer.lastSent = now;
-    quietCommand({ type: "pointer_move", x: state.pointer.x, y: state.pointer.y });
+  function pointerPosition(event) {
+    const rect = $("screen").getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return {
+      x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+      y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
+    };
   }
 
-  function sendMouseButton(button, action) {
-    if (!isLive()) return;
+  function sendMouseButton(event, action) {
     const names = { 0: "left", 1: "middle", 2: "right" };
-    const name = names[button];
-    if (name) quietCommand({ type: "mouse_button", button: name, action });
+    const button = names[event.button];
+    if (!button) return;
+    cancelAnimationFrame(state.pointerRaf);
+    state.pointerRaf = 0;
+    if (state.inputQueue.at(-1)?.type === "pointer_move") state.inputQueue.pop();
+    queueInput({ type: "mouse_button", button, action, ...pointerPosition(event) });
   }
 
   function isLive() {
@@ -687,30 +719,34 @@
 
   async function frameLoop() {
     const session = state.frameSession;
-    if (!state.quitting && session != null && !state.frameBusy) {
-      state.frameBusy = true;
-      try {
-        const response = await api(`/api/frame?session_id=${session}&after=${state.lastFrameSeq}`);
-        if (response.status === 200 && response.headers.get("x-frame-session-id") === String(session)) {
-          const seq = response.headers.get("x-frame-seq");
-          const blob = await response.blob();
-          const bitmap = await createImageBitmap(blob);
-          try {
-            if (session === state.frameSession && !state.quitting) {
-              drawFrame(bitmap, seq, blob.size);
-            }
-          } finally {
-            bitmap.close();
+    if (state.quitting || session == null) return;
+    const request = new AbortController();
+    state.frameRequest = request;
+    let delay = 0;
+    try {
+      const response = await api(`/api/frame?session_id=${session}&after=${state.lastFrameSeq}&wait=true`, { signal: request.signal });
+      if (response.status === 200 && response.headers.get("x-frame-session-id") === String(session)) {
+        const seq = response.headers.get("x-frame-seq");
+        const blob = await response.blob();
+        const bitmap = await createImageBitmap(blob);
+        try {
+          if (!request.signal.aborted && !state.quitting) {
+            drawFrame(bitmap, seq, blob.size);
           }
+        } finally {
+          bitmap.close();
         }
-      } catch (_) {
-        // Snapshot polling already reports a dead backend; frame loss is transient.
-      } finally {
-        state.frameBusy = false;
       }
+    } catch (_) {
+      delay = 150;
     }
-    if (!state.quitting) {
-      state.frameTimer = window.setTimeout(frameLoop, isLive() ? 45 : 500);
+    if (state.frameRequest === request && !state.quitting) {
+      state.frameRequest = null;
+      if (delay) {
+        state.frameTimer = window.setTimeout(frameLoop, delay);
+      } else {
+        frameLoop();
+      }
     }
   }
 
@@ -757,7 +793,6 @@
       toast("缺少访问令牌，请从 Aurora Desk 客户端打开本页面", "warning");
     }
     pollLoop();
-    frameLoop();
   }
 
   boot();

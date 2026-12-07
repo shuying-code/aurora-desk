@@ -26,6 +26,7 @@ use axum::{
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
+    serve::ListenerExt,
     Json, Router,
 };
 use bytes::Bytes;
@@ -47,7 +48,7 @@ const RATE_BYTE_BURST: f64 = 24.0 * 1024.0 * 1024.0;
 // Keep relay buffering bounded so a slow client cannot accumulate hundreds of
 // encrypted frame chunks in memory. Backpressure is preferable to queueing
 // seconds of stale screen data.
-const OUTBOUND_QUEUE: usize = 8;
+const OUTBOUND_QUEUE: usize = 3;
 const JOIN_ATTEMPTS_WINDOW: Duration = Duration::from_secs(60);
 const JOIN_ATTEMPTS_LIMIT: usize = 10;
 // Per-source-IP abuse controls. A single public NAT can legitimately host a
@@ -248,7 +249,13 @@ async fn main() -> anyhow::Result<()> {
     spawn_janitor(state.clone());
 
     let app = router(state);
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await?
+        .tap_io(|stream| {
+            if let Err(error) = stream.set_nodelay(true) {
+                debug!(%error, "could not set TCP_NODELAY");
+            }
+        });
     info!(%bind, max_rooms, "Aurora relay listening");
     axum::serve(
         listener,

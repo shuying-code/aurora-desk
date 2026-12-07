@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::Ipv4Addr,
     sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 
 use axum::{
@@ -15,6 +16,7 @@ use axum::{
     Json, Router,
 };
 use serde::Deserialize;
+use tokio::sync::watch;
 
 use super::{FramePacket, UiCommand, UiSnapshot};
 
@@ -22,10 +24,11 @@ const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
 const MAX_QUEUED_COMMANDS: usize = 256;
+const FRAME_WAIT: Duration = Duration::from_secs(1);
 
 pub struct SharedState {
     snapshot: RwLock<UiSnapshot>,
-    frame: RwLock<Option<FramePacket>>,
+    frame: watch::Sender<Option<FramePacket>>,
     commands: Mutex<VecDeque<UiCommand>>,
     token: String,
     repaint: Arc<dyn Fn() + Send + Sync>,
@@ -35,7 +38,7 @@ impl SharedState {
     pub fn new(repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             snapshot: RwLock::new(UiSnapshot::default()),
-            frame: RwLock::new(None),
+            frame: watch::channel(None).0,
             commands: Mutex::new(VecDeque::new()),
             token: format!(
                 "{:016x}{:016x}",
@@ -55,17 +58,31 @@ impl SharedState {
     }
 
     pub fn publish_frame(&self, frame: FramePacket) {
-        *self.frame.write().expect("frame poisoned") = Some(frame);
+        self.frame.send_replace(Some(frame));
     }
 
     pub fn clear_frame(&self) {
-        self.frame.write().expect("frame poisoned").take();
+        self.frame.send_replace(None);
     }
 
     pub fn push_command(&self, command: UiCommand) {
         let mut commands = self.commands.lock().expect("commands poisoned");
+        if matches!(command, UiCommand::PointerMove { .. })
+            && matches!(commands.back(), Some(UiCommand::PointerMove { .. }))
+        {
+            commands.pop_back();
+        }
         while commands.len() >= MAX_QUEUED_COMMANDS {
-            commands.pop_front();
+            if let Some(index) = commands
+                .iter()
+                .position(|cmd| matches!(cmd, UiCommand::PointerMove { .. }))
+            {
+                commands.remove(index);
+            } else if matches!(command, UiCommand::PointerMove { .. }) {
+                return;
+            } else {
+                commands.pop_front();
+            }
         }
         commands.push_back(command);
         drop(commands);
@@ -83,10 +100,6 @@ impl SharedState {
     fn snapshot_json(&self) -> String {
         serde_json::to_string(&*self.snapshot.read().expect("snapshot poisoned"))
             .unwrap_or_else(|_| "{}".into())
-    }
-
-    fn frame(&self) -> Option<FramePacket> {
-        self.frame.read().expect("frame poisoned").clone()
     }
 }
 
@@ -257,6 +270,8 @@ async fn api_snapshot(
 struct FrameQuery {
     session_id: Option<u64>,
     after: Option<u64>,
+    #[serde(default)]
+    wait: bool,
 }
 
 async fn api_frame(
@@ -267,14 +282,32 @@ async fn api_frame(
     if !api_allowed(&state, &headers, &HashMap::new()) {
         return forbidden("访问令牌无效");
     }
-    let Some(frame) = state.frame() else {
+    let matches = |frame: &FramePacket| {
+        query.session_id.is_none_or(|id| id == frame.session_id)
+            && query.after.is_none_or(|after| frame.seq > after)
+    };
+    let frame = if query.wait && query.session_id.is_some() {
+        let mut frames = state.frame.subscribe();
+        let result = tokio::time::timeout(
+            FRAME_WAIT,
+            frames.wait_for(|frame| frame.as_ref().is_some_and(matches)),
+        )
+        .await;
+        match result {
+            Ok(Ok(frame)) => frame.clone(),
+            _ => None,
+        }
+    } else {
+        state
+            .frame
+            .borrow()
+            .as_ref()
+            .filter(|frame| matches(frame))
+            .cloned()
+    };
+    let Some(frame) = frame else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    if query.session_id.is_some_and(|id| id != frame.session_id)
-        || query.after.is_some_and(|after| frame.seq <= after)
-    {
-        return StatusCode::NO_CONTENT.into_response();
-    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
@@ -363,6 +396,29 @@ mod tests {
     }
 
     #[test]
+    fn pointer_moves_coalesce_between_button_events() {
+        let shared = state();
+        shared.push_command(UiCommand::PointerMove { x: 0.0, y: 0.0 });
+        shared.push_command(UiCommand::PointerMove { x: 0.5, y: 0.5 });
+        shared.push_command(UiCommand::MouseButton {
+            button: "left".into(),
+            action: "down".into(),
+            x: Some(0.5),
+            y: Some(0.5),
+        });
+        shared.push_command(UiCommand::PointerMove { x: 1.0, y: 1.0 });
+        let commands = shared.take_commands().into_iter().collect::<Vec<_>>();
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                UiCommand::PointerMove { x: 0.5, .. },
+                UiCommand::MouseButton { .. },
+                UiCommand::PointerMove { x: 1.0, .. },
+            ]
+        ));
+    }
+
+    #[test]
     fn token_is_random_and_non_empty() {
         let a = state();
         let b = state();
@@ -391,6 +447,7 @@ mod tests {
                 Query(FrameQuery {
                     session_id: Some(session_id),
                     after: Some(after),
+                    wait: false,
                 }),
             )
         };
@@ -418,5 +475,34 @@ mod tests {
         assert_eq!(response.headers()["x-frame-session-id"], "2");
         assert_eq!(response.headers()["x-frame-seq"], "2");
         assert_eq!(fetch(2, 2).await.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn waiting_frame_request_wakes_with_newer_frame() {
+        let shared = state();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+        headers.insert("x-aurora-token", shared.token().parse().unwrap());
+        let request = api_frame(
+            State(shared.clone()),
+            headers,
+            Query(FrameQuery {
+                session_id: Some(4),
+                after: Some(9),
+                wait: true,
+            }),
+        );
+        let (response, ()) = tokio::join!(request, async {
+            tokio::task::yield_now().await;
+            shared.publish_frame(FramePacket {
+                session_id: 4,
+                seq: 10,
+                width: 1,
+                height: 1,
+                jpeg: "frame".into(),
+            });
+        });
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-frame-seq"], "10");
     }
 }
