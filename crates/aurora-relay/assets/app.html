@@ -2,9 +2,16 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
   <title>Aurora Desk · 浏览器客户端</title>
-  <link rel="icon" href="data:,">
+  <meta name="theme-color" content="#070b14">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Aurora Desk">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/assets/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/assets/icons/apple-touch-icon-180.png">
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body class="client-body">
@@ -54,9 +61,20 @@
             <span class="muted" id="frame-meta">等待画面…</span>
           </div>
           <div class="viewer-actions">
+            <button id="zoom-out" class="secondary" type="button" title="缩小">－</button>
+            <button id="zoom-reset" class="secondary" type="button" title="1:1 实际大小">1:1</button>
+            <button id="zoom-in" class="secondary" type="button" title="放大">＋</button>
+            <button id="kb-button" class="secondary" type="button" hidden>键盘</button>
             <span class="tag" id="frame-stats" data-testid="frame-stats">0 帧</span>
             <button id="disconnect-button" class="secondary" type="button">断开</button>
           </div>
+        </div>
+        <div class="touch-hints" id="touch-hints" hidden>
+          <p id="touch-hint-text" data-testid="touch-hint-text"></p>
+        </div>
+        <div class="kb-panel" id="kb-area" hidden>
+          <textarea id="kb-box" rows="2" maxlength="4096" placeholder="输入文本发送到被控端（IME 中文暂不支持）" autocomplete="off" spellcheck="false"></textarea>
+          <button id="kb-send" class="secondary" type="button">发送文本</button>
         </div>
         <div class="canvas-wrap" id="canvas-wrap" tabindex="0">
           <canvas id="screen" width="1280" height="720" data-testid="screen"></canvas>
@@ -67,6 +85,8 @@
       <section class="notes">
         <p><strong>当前数据面：</strong>浏览器客户端走 relay 密文转发；桌面客户端才支持 UDP P2P 直连。relay 无法解密画面或输入。</p>
         <p><strong>兼容性：</strong>客户端与控制台已在 Windows 实测 Chromium（Chrome/Edge）与 Firefox；Safari 未实机验收，其他当前版本浏览器不作兼容性承诺。</p>
+        <p><strong>移动端安装：</strong>手机、平板与电视盒子可直接使用浏览器访问；iOS 用 Safari「添加到主屏幕」安装为 PWA，Android Chrome 可直接安装。需要 HTTPS（或 localhost）才能启用离线缓存。</p>
+        <p><strong>触摸操作：</strong>轻点＝左键、长按＝右键、双指滑动＝滚轮、双指捏合＝缩放、双击＝还原 1:1。</p>
       </section>
     </main>
   </div>

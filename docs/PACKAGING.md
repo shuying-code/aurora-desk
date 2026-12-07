@@ -1,0 +1,165 @@
+# Aurora Desk 打包与产物矩阵
+
+本文描述多端发布产物的构成、构建方式、安装方式和签名现状。打包工程化不等于
+目标平台实机验证：目前只有 Windows 完成真实采集、注入与 GUI 回环（见
+[PLATFORM.md](PLATFORM.md)）。macOS/Linux/Android/iOS 的产物是"可以构建、
+按代码路径运行"，实机验收状态以 PLATFORM.md 为准。
+
+## 产物矩阵
+
+| 目标端 | 产物 | 架构 | 定位 |
+| --- | --- | --- | --- |
+| Windows 10/11 | `aurora-desk-windows-x64.zip` | x86_64 | client + host + relay + p2p，已本机验证 |
+| macOS 12+ | `aurora-desk-macos-universal.tar.gz` | universal（x86_64 + arm64） | 同上；需屏幕录制/辅助功能授权，未实机验证 |
+| Linux X11 | `aurora-desk-linux-x64.tar.gz` | x86_64 | 同上；X11 代码路径，未实机验证 |
+| Linux ARM（SBC/树莓派/刷 Linux 的电视盒子与 NAS） | `aurora-desk-linux-arm64.tar.gz`、`aurora-desk-linux-armv7.tar.gz` | aarch64 / armv7 | host + relay 常驻设备的首选 |
+| Android 手机 / Android TV 盒子 | `aurora-desk-viewer-arm64.apk`、`aurora-desk-viewer-armeabi-v7a.apk` | arm64-v8a / armeabi-v7a | controller 端（查看并控制其他设备），不能作为被控端 |
+| iOS / iPadOS / 任意带浏览器的电视盒子 | `aurora-web-mobile.zip`（PWA） | 浏览器 | Safari「添加到主屏幕」安装，浏览器 controller |
+| 服务器 / NAS | `ghcr.io/<owner>/<repo>/aurora-relay:latest` | linux/amd64 + linux/arm64 | relay 常驻服务，含同源 Web 控制台与 `/app` |
+
+所有 artifacts 由 [.github/workflows/release.yml](../.github/workflows/release.yml)
+在 workflow_dispatch 输入 tag 后构建，release job 汇总统一定稿并生成
+`SHA256SUMS.txt`。
+
+## 构建
+
+### CI（推荐）
+
+GitHub Actions 手工触发 `Release Build`，输入 tag，等待 10 个 job（
+windows / macos / linux-x64 / linux-arm64 / linux-armv7 / android / web / docker
++ release）。arm 与 docker 多架构构建依赖 QEMU 容器，比 x64 job 慢，
+已设置更长 timeout。
+
+### 本机
+
+Windows（PowerShell）：
+
+```powershell
+$env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'  # 可选
+cargo build --workspace --release --offline
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
+cargo build -p aurora-relay --release --offline
+```
+
+Android（本机已具备 NDK/SDK 时）：
+
+```powershell
+$env:CARGO_TARGET_DIR = 'E:\Codex\aurora-android-build'   # 建议放 E 盘，避开 F 盘空间
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-android.ps1 -Abi all
+# APK 输出到 dist\android\
+adb install dist\android\aurora-desk-viewer-arm64.apk
+```
+
+脚本自动探测 SDK/NDK/JDK（本机验证 NDK r26 可用），缺失开发 keystore 时自动生成；
+`crates/aurora-client/android/aurora-desk.jks` 被 `*.jks` 规则 ignore，CI runner
+每次重新生成。开发 keystore 密码 `aurora-desk-dev` 只用于测试签名，正式发布
+必须替换为私有 release keystore（生成与重签步骤见下文）。
+
+Web PWA bundle：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
+Compress-Archive -Path .\crates\aurora-relay\assets\* -DestinationPath .\dist\aurora-web-mobile.zip -Force
+```
+
+Linux（x64 本机或 qemu 模拟的 arm 容器）：
+
+```bash
+bash scripts/ci-build-linux.sh aurora-desk-linux-arm64   # 包名按架构命名
+```
+
+Docker 多架构镜像（需要 buildx + qemu）：
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/<owner>/<repo>/aurora-relay:latest -f docker/Dockerfile .
+```
+
+## 安装与运行
+
+### Windows
+
+解压 zip 后直接运行 `aurora-client.exe`（控制端）或 `aurora-host.exe`（被控端）。
+二进制未签名，SmartScreen 可能拦截，需手动"仍要运行"。
+
+### macOS
+
+```bash
+tar -xzf aurora-desk-macos-universal.tar.gz
+chmod +x aurora-desk-macos-universal/*
+xattr -dr com.apple.quarantine aurora-desk-macos-universal  # 未公证产物的临时放行
+```
+
+首次运行需在「系统设置 → 隐私与安全性」授予屏幕录制（host）与辅助功能（host），
+授权后重启应用。未签名未公证，替代分发的安装体验不可承诺。
+
+### Linux
+
+解压后直接运行；X11 会话下 host/客户端按代码路径可用。Wayland 采集需
+xdg-desktop-portal，当前未适配；armv7/arm64 包在 glibc 与脚本中声明的
+-dev 包同源发行版上可用。
+
+### Android 手机 / Android TV
+
+```bash
+adb install aurora-desk-viewer-arm64.apk     # 手机（arm64）
+adb install aurora-desk-viewer-armeabi-v7a.apk   # 老设备/部分盒子
+```
+
+Android TV 盒子通常没有应用商店上架，可用 `adb connect <盒子IP>` 走 ADB 安装，
+或用 U 盘拷贝 APK 后安装。APK 定位是 controller 端：装上后从手机/电视控制
+运行 Windows/macOS/Linux host 的设备；Android 设备本身不作为被控端。
+TV 遥控器方向键/确定键到远控输入的映射待真机验收。
+
+### iOS / iPadOS
+
+没有原生 App。用 Safari 打开 `https://<relay 域名>/app`，点击分享 →
+「添加到主屏幕」安装 PWA。之后以独立全屏方式打开，体验接近原生，
+但仍受限于浏览器的 WASM 与权限边界（无 P2P、剪贴板、文件传输）。
+
+### Docker relay
+
+```bash
+docker run -d --name aurora-relay --restart unless-stopped \
+  -p 127.0.0.1:8765:8765 \
+  -e AURORA_P2P_BIND=0.0.0.0:8766 \
+  ghcr.io/<owner>/<repo>/aurora-relay:latest
+```
+
+relay 自身不终止 TLS，公网必须放在 Caddy/Nginx 后面并只发布
+`127.0.0.1:8765`。UDP `8766` 仅在需要 P2P rendezvous 时放行。
+镜像默认 `AURORA_BIND=0.0.0.0:8765`（容器内），带 `/health` 健康检查，
+非 root 运行。多架构镜像可在 amd64 服务器与 arm64 的 NAS/盒子直接 pull。
+
+## 签名、公证与分发现状
+
+| 平台 | 状态 |
+| --- | --- |
+| Windows | 未代码签名。SmartScreen 提示是预期行为；正式分发需 OV/EV 证书 + signtool |
+| macOS | 未签名未公证。Gatekeeper 需手动放行；正式分发需 Developer ID 签名 + notarytool 公证 |
+| Android | cargo-apk 默认 debug keystore 签名，只用于测试。发布签名用 keytool 生成 keystore 后 zipAlign + apksigner 重签 |
+| Linux | 无签名/无 deb/rpm/AppImage，当前为 tar.gz 裸包 |
+| Docker | ghcr.io 摘要可验证（`docker buildx imagetools inspect`），未做 cosign |
+
+Android 发布签名示例（JDK 17）：
+
+```powershell
+keytool -genkeypair -v -keystore aurora-release.jks -alias aurora `
+  -keyalg RSA -keysize 4096 -validity 10950 -storepass <强密码>
+$bt = 'C:\Android\sdk\build-tools\34.0.0'
+& $bt\zipalign.exe -f 4 .\app-unsigned.apk .\app-aligned.apk
+& $bt\apksigner.bat sign --ks aurora-release.jks --ks-key-alias aurora --out app-signed.apk app-aligned.apk
+& $bt\apksigner.bat verify --print-certs app-signed.apk
+```
+
+`cargo apk` 的 release 签名读 `[package.metadata.android.signing.release]`，
+发布分支上把该 stanza 的 `path` 与密码换成私有 keystore（不入库）。
+
+## 已知限制
+
+- iOS 无原生 App；PWA 受 Safari/WASM 边界限制（无 P2P、剪贴板、文件传输）。
+- Android APK 是 controller 端；把 Android 设备作为被控端需要
+  MediaProjection + 无障碍服务，属新工作项。
+- Linux Wayland 采集与全局注入未适配；macOS 权限引导未实现。
+- 无自动更新、无 delta 升级、无 installers（msi/dmg/deb）。
+- 跨公网、弱网、真机多端互联尚未实机验收；打包通过不代表平台能力已验证。

@@ -106,7 +106,7 @@ relay 已执行房间 12 小时寿命与“无 controller 时 10 分钟空闲”
 QUIC stream
   └─ u32 big-endian length
      └─ Noise transport ciphertext
-        └─ bincode HostMessage (FrameChunk / P2pHeartbeat / ...)
+        └─ bincode HostMessage (FrameChunk / FrameRect / P2pHeartbeat / ...)
 ```
 
 P2P Noise 握手使用与 relay 相同的 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 与密码/会话码 PSK，但 prologue 为：
@@ -128,7 +128,7 @@ ControlMessage::P2pAck { generation: u32, seq: u64 }
 
 数据面规则：
 
-- 控制消息（键鼠、画质、剪贴板、Ping/Bye 等）始终走 relay；P2P 只承载屏幕 `FrameChunk` 与 `P2pHeartbeat`。
+- 控制消息（键鼠、画质、剪贴板、Ping/Bye 等）始终走 relay；P2P 只承载屏幕 `FrameChunk`/`FrameRect` 与 `P2pHeartbeat`。
 - P2P 建连、打洞、QUIC、Noise 或数据任一步失败，或 5 秒无有效 P2P 数据（host 4 秒无 ACK），host 发送 `P2pStatus { active:false }` 并递增 generation，后续帧回到 relay；不允许降级为明文。
 - `FrameChunk.generation` 与 relay 共用同一 frame 序列空间。客户端 `FrameGate` 按 `(generation, seq, offset)` 丢弃重复、旧 generation、乱序分片；relay 与 P2P 双路径不会重复注入同一帧。
 - QUIC 的 `P2P_IDLE_TIMEOUT` 为 5 秒、keep-alive 1 秒；P2P 应用层心跳每 2 秒，host ACK 超时 4 秒，client 数据超时 5 秒。
@@ -161,8 +161,8 @@ ControlMessage::P2pAck { generation: u32, seq: u64 }
 
 1. 浏览器通过 `WebSocket /ws` 发送 `join {code}`。
 2. 收到 `joined` 后，WASM 内调用与 Rust 相同的 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 作为 initiator，`msg1/msg2/msg3` 均 base64 后放进 `payload`。
-3. 握手完成后发送 `Hello`，处理 `Welcome`、`FrameChunk`、`Pong`、`Notice`、`Bye`；发送 `PointerMove`、`MouseButton`、`Wheel`、`Key`、`Ping`、`Bye`。
-4. `FrameChunk` 的 bincode 解码、`FrameGate` 去重、`FrameAssembler` 重组均在 WASM 内完成；JS 只负责 WebSocket、base64、JPEG Blob/Canvas 绘制和输入事件采集。
+3. 握手完成后发送 `Hello`，处理 `Welcome`、`FrameChunk`、`FrameRect`、`Pong`、`Notice`、`Bye`；发送 `PointerMove`、`MouseButton`、`Wheel`、`Key`、`Ping`、`Bye`。
+4. `FrameChunk`/`FrameRect` 的 bincode 解码、`FrameGate` 去重、`FrameAssembler` 重组均在 WASM 内完成；JS 只负责 WebSocket、base64、JPEG Blob/Canvas 绘制（全帧重绘、矩形补丁按 `x/y` 落到既有画布上）和输入事件采集。
 
 安全约束：
 
@@ -278,6 +278,7 @@ sequenceDiagram
 | `P2pStatus` | `generation`、`active`、`reason` | P2P 激活/回退状态 |
 | `P2pHeartbeat` | `generation`、`seq` | P2P 应用层心跳 |
 | `FrameChunk` | 见下文 | JPEG 帧分片 |
+| `FrameRect` | 见下文 | JPEG 局部区域分片（协议 v4） |
 | `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
 | `ClipboardImage` | P1 | 未实现 |
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
@@ -285,7 +286,7 @@ sequenceDiagram
 | `Notice` | `level`、`text` | 面向用户的提示，不得包含秘密 |
 | `Bye` | `reason` | 正常结束 |
 
-注意：帧消息名是 `FrameChunk`，不存在名为 `Frame` 的线上消息。
+注意：帧消息名是 `FrameChunk` 与 `FrameRect`，不存在名为 `Frame` 的线上消息。
 
 ### 5.3 FrameChunk
 
@@ -315,6 +316,35 @@ FrameChunk {
 - 同一 controller 最多保留 4 个未完成帧；超过时丢弃最老的未完成帧。
 - 重组超时为 2 秒；`aurora-client` 连接循环每 2 秒调用 `FrameAssembler::sweep` 清理过期未完成帧。
 - 完成条件是 `next_offset == total_len`；完成前不得把部分数据当作 JPEG 显示。
+
+#### 5.3.1 FrameRect（局部区域更新）
+
+```text
+FrameRect {
+    seq: u64,
+    generation: u32,
+    monitor_id: u32,
+    codec: Jpeg,
+    frame_width: u32,
+    frame_height: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    timestamp_ms: u64,
+    keyframe: bool,
+    total_len: u32,
+    offset: u32,
+    data: Vec<u8>,
+}
+```
+
+约束（在 `FrameChunk` 全部约束之上追加）：
+
+- `frame_width × frame_height` 是控制器保留画布的尺寸；JPEG payload 解码结果尺寸必须恰为 `width × height`，且 `x + width ≤ frame_width`、`y + height ≤ frame_height`，越界立即拒绝。
+- `keyframe` 恒为 `false`；整帧重同步使用 `FrameChunk`，不做覆盖整幅画布的 `FrameRect`。
+- host 的检测网格为 64×64 瓦片（8 的倍数，与 JPEG 宏块对齐），矩形为差异瓦片外接框；面积超过画布 65% 时改用整帧；每 24 个局部帧（或 P2P 路径切换、关键帧请求、分辨率变化）必须整帧重同步。
+- 帧序列跨 `FrameChunk`/`FrameRect` 共享同一 `seq` 空间与 `FrameGate` 判定；`FrameAssembler` 用 `rect` 元数据参与一致性校验。
 
 ### 5.4 文件传输
 
@@ -399,7 +429,7 @@ relay 当前限制：
 ## 9. 浏览器客户端兼容性
 
 - 浏览器 controller 必须实现的控制消息：`Hello`、`SetQuality`、`RequestKeyframe`、`PointerMove`、`MouseButton`、`Wheel`、`Key`、`Ping`、`Bye`、`P2pRequest`（一期不发）。
-- 浏览器 controller 必须处理的 host 消息：`Welcome`、`FrameChunk`、`Pong`、`Notice`、`Bye`；`P2pAccept/P2pReject/P2pStatus/P2pHeartbeat` 当前忽略。
+- 浏览器 controller 必须处理的 host 消息：`Welcome`、`FrameChunk`、`FrameRect`、`Pong`、`Notice`、`Bye`；`P2pAccept/P2pReject/P2pStatus/P2pHeartbeat` 当前忽略。
 - 已实测：Edge/Chromium 与 Firefox 161.0.1 均能打开 `/app`，WASM 自检哈希一致，并收到真实 `1600×900` JPEG 帧（Firefox `169377` 字节、`frames=7`；Edge `169403` 字节、`frames>0`）。
 - Safari 未实机验收，当前不作兼容性承诺；`app.html` 不得写“Safari 可用”。
 - 同一 host 同时只允许 1 个 controller。桌面客户端与浏览器客户端可连接不同 host 组成两个独立会话并行运行。

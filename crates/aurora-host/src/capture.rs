@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use aurora_proto::{HostInfo, MonitorInfo};
-use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, RgbaImage};
+use fast_image_resize::{images::Image, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::{codecs::jpeg::JpegEncoder, RgbaImage};
 use xcap::Monitor;
 
 #[derive(Debug, Clone)]
@@ -166,24 +167,90 @@ pub fn encode_jpeg(
     max_width: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, u32, u32)> {
-    let max_width = max_width.max(320);
-    let (target_width, target_height) = if width > max_width {
-        let ratio = max_width as f32 / width as f32;
-        (max_width, ((height as f32 * ratio).round() as u32).max(1))
-    } else {
-        (width, height)
-    };
+    let (target_width, target_height) = delivery_size(width, height, max_width);
     let resized;
     let pixels = if target_width != width || target_height != height {
-        resized = image::imageops::resize(rgba, target_width, target_height, FilterType::Triangle);
+        resized = resize_rgba(rgba, target_width, target_height).unwrap_or_else(|| {
+            image::imageops::resize(
+                rgba,
+                target_width,
+                target_height,
+                image::imageops::FilterType::Triangle,
+            )
+        });
         &resized
     } else {
         rgba
     };
+    let data = encode_raw_jpeg(pixels, quality)?;
+    Ok((data, pixels.width(), pixels.height()))
+}
+
+/// Computes the delivery frame size for a captured frame, keeping the exact
+/// sizing rules used since the first JPEG path: clamp the target width to at
+/// least 320 px, downscale proportionally, and round the height to the
+/// nearest pixel.
+pub fn delivery_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    let max_width = max_width.max(320);
+    if width > max_width {
+        let ratio = max_width as f32 / width as f32;
+        (max_width, ((height as f32 * ratio).round() as u32).max(1))
+    } else {
+        (width, height)
+    }
+}
+
+/// Downscales a captured frame to its delivery size. Returns the original
+/// pixels unchanged (cloned) when they already fit.
+pub fn downscale(rgba: &RgbaImage, max_width: u32) -> (RgbaImage, u32, u32) {
+    let (target_width, target_height) = delivery_size(rgba.width(), rgba.height(), max_width);
+    if target_width != rgba.width() || target_height != rgba.height() {
+        (
+            resize_rgba(rgba, target_width, target_height).unwrap_or_else(|| {
+                image::imageops::resize(
+                    rgba,
+                    target_width,
+                    target_height,
+                    image::imageops::FilterType::Triangle,
+                )
+            }),
+            target_width,
+            target_height,
+        )
+    } else {
+        (rgba.clone(), target_width, target_height)
+    }
+}
+
+/// SIMD downscale via `fast_image_resize` (bilinear convolution) used on the
+/// hot capture path; 4K captures reach delivery size several times faster
+/// than the `image` crate's scalar triangle filter.
+fn resize_rgba(rgba: &RgbaImage, target_width: u32, target_height: u32) -> Option<RgbaImage> {
+    let src = Image::from_vec_u8(
+        rgba.width(),
+        rgba.height(),
+        rgba.as_raw().clone(),
+        PixelType::U8x4,
+    )
+    .ok()?;
+    let mut dst = Image::new(target_width, target_height, PixelType::U8x4);
+    let mut resizer = Resizer::new();
+    resizer
+        .resize(
+            &src,
+            &mut dst,
+            &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear)),
+        )
+        .ok()?;
+    RgbaImage::from_raw(target_width, target_height, dst.into_vec())
+}
+
+/// JPEG-encodes an image at its current size without any resizing.
+pub fn encode_raw_jpeg(pixels: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut data, quality.clamp(1, 95));
     encoder.encode_image(pixels).context("JPEG 编码失败")?;
-    Ok((data, pixels.width(), pixels.height()))
+    Ok(data)
 }
 
 /// Maps normalized coordinates inside the *captured frame* to the logical
@@ -280,5 +347,51 @@ mod tests {
         assert_eq!(height, 540);
         assert!(data.starts_with(&[0xFF, 0xD8]));
         assert!(data.len() > 100);
+    }
+
+    #[test]
+    fn delivery_size_matches_the_legacy_scaling_math() {
+        assert_eq!(delivery_size(1920, 1080, 960), (960, 540));
+        assert_eq!(delivery_size(1920, 1080, 1920), (1920, 1080));
+        assert_eq!(delivery_size(3840, 2160, 1280), (1280, 720));
+        assert_eq!(delivery_size(800, 600, 1600), (800, 600));
+        assert_eq!(delivery_size(3840, 2160, 0), (320, 180));
+        assert_eq!(delivery_size(200, 100, 999), (200, 100));
+    }
+
+    #[test]
+    fn downscale_resizes_and_passes_through_small_frames() {
+        let image = RgbaImage::from_pixel(1920, 1080, Rgba([20, 80, 160, 255]));
+        let (scaled, width, height) = downscale(&image, 960);
+        assert_eq!((width, height), (960, 540));
+        assert_eq!(scaled.dimensions(), (960, 540));
+        let (same, width, height) = downscale(&scaled, 1600);
+        assert_eq!((width, height), (960, 540));
+        assert_eq!(same.dimensions(), (960, 540));
+    }
+
+    #[test]
+    fn raw_jpeg_encoding_never_resizes() {
+        let image = RgbaImage::from_pixel(960, 540, Rgba([20, 80, 160, 255]));
+        let data = encode_raw_jpeg(&image, 70).unwrap();
+        assert!(data.starts_with(&[0xFF, 0xD8]));
+        let decoded = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(decoded.width(), 960);
+        assert_eq!(decoded.height(), 540);
+    }
+
+    #[test]
+    fn resize_rgba_preserves_constant_colors_and_hits_the_target_size() {
+        let image = RgbaImage::from_pixel(3840, 2160, Rgba([40, 120, 200, 255]));
+        let scaled = resize_rgba(&image, 1280, 720).unwrap();
+        assert_eq!(scaled.dimensions(), (1280, 720));
+        assert!(scaled
+            .pixels()
+            .all(|pixel| *pixel == Rgba([40, 120, 200, 255])));
+        let same = resize_rgba(&image, 3840, 2160).unwrap();
+        assert_eq!(same.dimensions(), (3840, 2160));
+        assert!(same
+            .pixels()
+            .all(|pixel| *pixel == Rgba([40, 120, 200, 255])));
     }
 }

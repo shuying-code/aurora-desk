@@ -356,7 +356,9 @@ pub unsafe extern "C" fn aurora_open_host(payload_ptr: *const u8, payload_len: u
                 host,
                 session_code,
             } => Ok(succeed(welcome_value(version, &host, &session_code))),
-            HostMessage::FrameChunk { .. } => open_frame(session, message),
+            HostMessage::FrameChunk { .. } | HostMessage::FrameRect { .. } => {
+                open_frame(session, message)
+            }
             HostMessage::Pong { sequence } => Ok(succeed(
                 json!({"ok": true, "kind": "pong", "sequence": sequence}),
             )),
@@ -411,23 +413,32 @@ fn welcome_value(version: u16, host: &HostInfo, session_code: &str) -> Value {
 }
 
 fn open_frame(session: &mut WebSession, message: HostMessage) -> Result<i32, String> {
-    let HostMessage::FrameChunk {
-        generation,
-        seq,
-        offset,
-        total_len,
-        data,
-        ..
-    } = &message
-    else {
-        return Err("not a frame chunk".into());
+    match &message {
+        HostMessage::FrameChunk {
+            generation,
+            seq,
+            offset,
+            total_len,
+            data,
+            ..
+        }
+        | HostMessage::FrameRect {
+            generation,
+            seq,
+            offset,
+            total_len,
+            data,
+            ..
+        } => {
+            if !session
+                .gate
+                .accepts(*generation, *seq, *offset, *total_len, data.len())
+            {
+                return Ok(succeed(json!({"ok": true, "kind": "duplicate"})));
+            }
+        }
+        _ => return Err("not a frame chunk".into()),
     };
-    if !session
-        .gate
-        .accepts(*generation, *seq, *offset, *total_len, data.len())
-    {
-        return Ok(succeed(json!({"ok": true, "kind": "duplicate"})));
-    }
     let assembled = session
         .assembler
         .push(message, web_now_ms())
@@ -455,6 +466,10 @@ fn frame_value(frame: &AssembledFrame, frames: u64, total_bytes: u64) -> Value {
         "codec": "jpeg",
         "width": frame.width,
         "height": frame.height,
+        "frame_width": frame.rect.map_or(frame.width, |rect| rect.frame_width),
+        "frame_height": frame.rect.map_or(frame.height, |rect| rect.frame_height),
+        "x": frame.rect.map_or(0, |rect| rect.x),
+        "y": frame.rect.map_or(0, |rect| rect.y),
         "timestamp_ms": frame.timestamp_ms,
         "keyframe": frame.keyframe,
         "jpeg_bytes": frame.data.len(),
@@ -788,6 +803,51 @@ mod tests {
         let sealed = seal_host(&mut responder, &duplicate);
         let value = call_one(aurora_open_host, &STANDARD.encode(sealed));
         assert_eq!(value["kind"], "duplicate");
+
+        // Host -> web: a multi-chunk partial-region update carries the canvas
+        // bounds and patch placement alongside the payload dimensions.
+        let patch = b"\xff\xd8aurora-rect-patch\xff\xd9".to_vec();
+        let mid = patch.len() / 2;
+        for (seq, offset, chunk) in [
+            (43_u64, 0_usize, patch[..mid].to_vec()),
+            (43_u64, mid, patch[mid..].to_vec()),
+        ] {
+            let message = HostMessage::FrameRect {
+                seq,
+                generation: 0,
+                monitor_id: 7,
+                codec: Codec::Jpeg,
+                frame_width: 1600,
+                frame_height: 900,
+                x: 704,
+                y: 386,
+                width: 192,
+                height: 128,
+                timestamp_ms: 2,
+                keyframe: false,
+                total_len: patch.len() as u32,
+                offset: offset as u32,
+                data: chunk,
+            };
+            let sealed = seal_host(&mut responder, &message);
+            let value = call_one(aurora_open_host, &STANDARD.encode(sealed));
+            if offset == 0 {
+                assert_eq!(value["kind"], "frame_partial");
+            } else {
+                assert_eq!(value["kind"], "frame");
+                assert_eq!(value["jpeg_bytes"], patch.len() as u64);
+                assert_eq!(value["frame_width"], 1600);
+                assert_eq!(value["frame_height"], 900);
+                assert_eq!(value["x"], 704);
+                assert_eq!(value["y"], 386);
+                assert_eq!(value["width"], 192);
+                assert_eq!(value["height"], 128);
+                assert_eq!(
+                    decode_b64(value["jpeg_base64"].as_str().unwrap()).unwrap(),
+                    patch
+                );
+            }
+        }
 
         // Web -> host: mouse control message.
         let control = br#"{"type":"mouse_button","button":"left","action":"down"}"#;

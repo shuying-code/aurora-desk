@@ -8,7 +8,8 @@ Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应�
 
 - 单应用三页：`连接远程`、`允许被控`、`设置`；`允许被控`页已接 `HostSession`，可直接启动真实采集与共享。
 - 「星雾玻璃」界面已落地：深空星雾背景、半透明玻璃卡片、线性图标、雷达状态与远端会话 HUD；设置页可切换 `星雾 / 云母 / 纯色` 三档材质，Windows 11 的「云母」档通过 DWM Mica 生效。
-- 被控端使用 `xcap` 采集真实显示器，缩放后编码为 JPEG，经 `FrameChunk` 分片发送。
+- 被控端使用 `xcap` 采集真实显示器，缩放后编码为 JPEG，经 `FrameChunk` 分片发送；64×64 瓦片变化检测只把变化瓦片的外接矩形编码成 `FrameRect` 局部更新，静止画面零视频流量。
+- 向日葵式交互管线：键鼠注入成功后立即触发采集（25 ms 节流），主控端与浏览器客户端把局部补丁合成进保留画布、只上传补丁区域；每 24 个局部帧或 P2P 路径切换/关键帧请求时自动整帧重同步。
 - 中继使用 WebSocket `/ws`，只转发 Noise 密文；有房间配对、1 host + 1 controller 限制、房间寿命/空闲清理、消息大小上限和连接级令牌桶限流。
 - UDP rendezvous 服务：按会话码交换双方公网 UDP endpoint，支持 UDP 打洞探测、房间 120 秒过期、按来源 IP 探测限流和房间数上限；同一 UDP 端口兼容标准 STUN Binding（XOR-MAPPED-ADDRESS），只交换地址，不接触屏幕内容或密钥。
 - P2P 屏幕数据面：打洞成功后把同一 UDP socket 交给 Quinn，屏幕帧经 QUIC 可靠有序流传输；每条应用消息仍在 QUIC 之上经 Noise transport 加密并绑定 `session_id`。P2P 失败或 5 秒无数据自动回退 relay，`FrameGate` 按 generation/seq/offset 去重。
@@ -75,20 +76,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 
 | 范围 | 说明 |
 | --- | --- |
-| `aurora-proto` 协议与密码学 | 22 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、P2P session id、FrameGate 代际去重、帧重组与元数据一致性、路径净化、文件分片线宽、`FileDigest` 往返等 |
+| `aurora-proto` 协议与密码学 | 25 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、P2P session id、FrameGate 代际去重、整帧与 `FrameRect` 局部帧重组、矩形边界校验、路径净化、文件分片线宽、`FileDigest` 往返等 |
 | `aurora-file` 文件传输状态机 | 11 个测试，覆盖路径穿越/保留名拒绝、临时文件原子改名、长度与 SHA-256 校验、延迟摘要校验、目录配额/剩余空间拒绝、乱序/超限分片拒绝、哈希失败清理、发送分片边界与共享目录过滤 |
-| relay 房间、转发与 Web 服务 | 23 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、默认回环绑定与非回环告警、可选 P2P 健康状态、同源 HTML/CSS/JS/WASM 资源、`/api/status` 不泄漏秘密、管理员登录/登出与限流、受保护在线客户端快照、Secure Cookie、12 个并发状态请求 |
+| relay 房间、转发与 Web 服务 | 24 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、默认回环绑定与非回环告警、可选 P2P 健康状态、同源 HTML/CSS/JS/WASM/PWA 资源、`/api/status` 不泄漏秘密、管理员登录/登出与限流、受保护在线客户端快照、Secure Cookie、12 个并发状态请求 |
 | `aurora-p2p` rendezvous、STUN、打洞与 QUIC 数据面 | 19 个测试，覆盖探测帧编解码、房间配对、nonce 换代、房间过期、房间上限、按 IP 限流（含畸形包消耗令牌）、畸形/超长 UDP 包拒绝、STUN Binding（IPv4/IPv6）、UDP punch 双向收包与 Windows UDP 错误处理、打洞后 QUIC + Noise 往返、错误 session id 拒绝、60 KiB 多 datagram 分片 |
 | `aurora-clipboard` 文本剪贴板桥接 | 1 个测试，覆盖空文本、超限文本与 12 KiB 边界 |
-| host 采集/编码/输入映射/CLI | 17 个测试，包含负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、整帧分片时间戳一致、按键日志脱敏、密码掩码、密码来源互斥、P2P ACK 超时 |
-| client 设置/输入/传输/本地浏览器工作台 | 30 个测试，覆盖设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、心跳超时判定、P2P 失败/超时回退、双路径去重、剪贴板旧配置迁移、relay URL、Welcome 版本/会话码校验、本地浏览器令牌注入、后台命令序列化与鼠标命令校验 |
+| host 采集/编码/输入映射/CLI | 30 个测试，包含 64×64 瓦片脏矩形检测与阈值判定、SIMD 投递分辨率缩放、局部帧分片元数据、负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、整帧分片时间戳一致、按键日志脱敏、密码掩码、密码来源互斥、P2P ACK 超时 |
+| client 设置/输入/传输/本地浏览器工作台 | 38 个测试，覆盖整帧/局部帧分类与画布重建、zune-jpeg 快速解码对等校验、设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、心跳超时判定、P2P 失败/超时回退、双路径去重、剪贴板旧配置迁移、relay URL、Welcome 版本/会话码校验、本地浏览器令牌注入、后台命令序列化与鼠标命令校验 |
 | `aurora-web-core` 浏览器 WASM 加密核心 | 3 个测试，覆盖 Rust/WASM 固定向量、Noise 握手与 Hello/Welcome/多分片 JPEG/鼠标控制互通、原生 RNG 桥接 |
-| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（126/126）、`cargo fmt --all -- --check` 均通过 |
+| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（165/165）、`cargo fmt --all -- --check` 均通过 |
 
 ### 已在 Windows 本机真实回环验证
 
 - relay 监听 `127.0.0.1:18765`，host 采集到 `id=65537`、`3840×2160`、`scale_factor=1.5` 的显示器。
 - 控制端收到真实 `1280×720` JPEG 帧；基础回环为 `45215` 字节，relay 重启验收中为 `127051` 字节，保存的远端帧 PNG 均为 `1280×720`。
+- 局部帧真机验收（`2026-12-07`）：release relay + host + `aurora-smoke --hold 6` 回环，起手全帧 `116687` 字节；hold 阶段 6 秒内收到 36 个 `FrameRect` 局部帧（补丁多为 `128×128`~`512×384`，集中在光标活动区），每 24 个局部帧自动整帧重同步；输入屏障 0-3 ms，鼠标移动与 Ctrl+C 注入全部为真。
 - 输入往返屏障延迟记录为 `3 ms / 2 ms / 5 ms / 0 ms / 1 ms / 1 ms`。
 - 鼠标真实移动 `(1340,948) -> (410,316)`，`moved=true`；`ShiftLeft` 按下 `key_injected=true`，抬起 `key_released=true`。
 - 可打印组合键真实生效：`Ctrl+C` 的 `ctrl_c_down=true`、`ctrl_c_released=true`。
@@ -121,20 +123,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 - TURN/中继回退、跨公网 NAT 穿透验收（基础 STUN Binding 已兼容，不等于完整 STUN/TURN 服务）。
 - P2P 的跨公网真实 NAT/弱网验收；本机回环不能代表公网直连成功，对称 NAT 没有 TURN 时只能回退 relay。
 - 按来源 IP 统计的在线密码失败锁定；当前只能按连接、房间和来源 IP 对“加入尝试”限流，无法区分密码正确与否。
-- tile/变化区域差分；当前每帧发送整帧 JPEG。
 - macOS 屏幕录制/辅助功能授权的自动引导；Linux Wayland portal 适配。
 - 安装包、代码签名、公证、自动更新。
 
 ## 最近验证
 
-核对日期：`2026-12-05`，Windows 11 `10.0.26200`，Rust `1.97.1`。
+核对日期：`2026-12-07`，Windows 11 `10.0.26200`，Rust `1.97.1`。
 
 ```text
 cargo check --workspace --offline
   -> 通过；仅本机 LNK4044 链接器选项警告，0 个项目代码警告
 
 cargo test --workspace --offline
-  -> 全部通过：proto 22、file 11、relay 23、p2p 19、clipboard 1、host 17、client 30、web-core 3（126/126）
+  -> 全部通过：proto 25、file 11、net 14、relay 24、p2p 19、clipboard 1、host 30（lib 25 + main 5）、client 38、web-core 3（165/165）
 
 cargo fmt --all -- --check
   -> 通过
@@ -321,12 +322,12 @@ cargo run -p aurora-client --offline
 | 多客户端并存 | 已实测 | 桌面 + 浏览器 controller 可连接各自独立会话；同一 host 仍只允许 1 个 controller |
 | 画质/帧率手动设置 | 已实现 | 手动参数可用；没有基于队列/带宽的自适应算法 |
 | 在线密码失败锁定 | 部分实现 | 按房间 60 秒 10 次、按来源 IP 60 秒 60 次加入尝试限流，单 IP 活跃房间上限 8、10 分钟建房尝试上限 20；无法区分密码正确与否 |
-| tile/变化区域更新 | 未实现 | 每帧整帧 JPEG；接受 WebSocket/TCP 队头阻塞 |
+| tile/变化区域更新 | 已实现并实测 | 64×64 瓦片差分，脏矩形外接框超过画布 65% 时自动退化为整帧；每 24 个局部帧全帧重同步；局部补丁在控制端保留画布上合成、仅上传补丁区域 |
 | 剪贴板文本 | 已实现，待双机验收 | 双向 UTF-8、默认关闭、12 KiB 上限；图片剪贴板未实现 |
 | 文件传输 | 桌面客户端已实现并实测 | 双向，单文件 4 GiB、分片 60 KiB；单遍流式读取，`FileDigest` 传后校验 SHA-256，临时文件原子改名；host 接收目录默认 16 GiB 配额，所有接收端保留 512 MiB 空间；默认关闭；浏览器客户端不支持；仅走 relay 密文通道 |
 | 音频、录屏、托盘、自启、权限管理 | 未实现 | 见 [ROADMAP.md](docs/ROADMAP.md) |
 | macOS/Linux | 未实机验证 | 只有代码路径，不能宣称已支持 |
-| 安装包、签名、公证、自动更新 | 未实现 | 见 [ROADMAP.md](docs/ROADMAP.md) |
+| 安装包、签名、公证、自动更新 | 部分实现 | 多端产物矩阵与 CI 打包见 [PACKAGING.md](docs/PACKAGING.md)；代码签名/公证/自动更新仍未实现 |
 
 ## 安全要点
 
@@ -354,6 +355,14 @@ cargo run -p aurora-client --offline
 | Linux Wayland | 需 portal 适配 | 通常受限 | portal 未实现，未实机验证 |
 
 Windows 上锁屏、UAC 安全桌面和受保护视频可能无法采集或注入；管理员窗口可能需要匹配完整性级别。坐标语义是“采集帧内归一化 0..1”，host 再映射到 DPI 缩放后的逻辑桌面坐标；不要描述为物理像素。详见 [PLATFORM.md](docs/PLATFORM.md)。
+
+## 打包产物
+
+GitHub Actions `Release Build` 手工触发后产出：Windows x64 zip、macOS
+universal tar.gz、Linux x64/arm64/armv7 tar.gz、Android APK（arm64-v8a +
+armeabi-v7a，控制端）、Web PWA bundle（iOS Safari「添加到主屏幕」）与
+`ghcr.io` 双架构 relay 镜像。各产物的用法、安装方式与签名现状见
+[PACKAGING.md](docs/PACKAGING.md)。
 
 ## 目录结构
 

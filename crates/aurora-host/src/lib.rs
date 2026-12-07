@@ -1,4 +1,5 @@
 pub mod capture;
+mod dirty;
 pub mod input;
 mod video;
 
@@ -21,12 +22,13 @@ use aurora_net::{connect_evaluated, latest, relay_preferences, RelayChoice, Rela
 use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
     decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
-    normalize_code, now_ms, redact_code, ControlMessage, HostMessage, MessageWire, ProtoError,
-    QualityUpdate, RelayClientMessage, RelayServerMessage, SecureSession, FILE_DIGEST_PENDING,
-    MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
+    normalize_code, now_ms, redact_code, ControlMessage, FrameRectInfo, HostMessage, MessageWire,
+    ProtoError, QualityUpdate, RelayClientMessage, RelayServerMessage, SecureSession,
+    FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
 };
 use bytes::Bytes;
-use capture::{encode_jpeg, host_info, map_to_screen, CaptureCache, CaptureTarget};
+use capture::{downscale, encode_raw_jpeg, host_info, map_to_screen, CaptureCache, CaptureTarget};
+use dirty::{changed_region, rect_is_worth_encoding};
 use futures_util::{SinkExt, StreamExt};
 use input::InputInjector;
 use parking_lot::Mutex;
@@ -47,8 +49,13 @@ const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const RELAY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
 const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
-const STATIC_FRAME_REFRESH: Duration = Duration::from_secs(1);
 const HOST_CONTROL_QUEUE: usize = 32;
+/// Lower bound between input-driven immediate captures. Busier streams are
+/// rate-limited to this cadence so a hundred-Hz mouse cannot pin a full core.
+const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(25);
+/// A full keyframe is emitted at least once every this many partial updates
+/// so a controller canvas always converges even after a dropped patch.
+const KEYFRAME_MAX_PARTIALS: u32 = 24;
 
 #[derive(Clone)]
 pub struct HostConfig {
@@ -398,6 +405,24 @@ struct CapturedFrame {
     width: u32,
     height: u32,
     data: Vec<u8>,
+    capture_ms: u64,
+    encode_ms: u64,
+    /// `Some` marks a partial-region payload whose JPEG covers exactly the
+    /// rectangle inside a `frame_width` x `frame_height` canvas. `None` is a
+    /// full-frame payload.
+    rect: Option<FrameRectInfo>,
+}
+
+/// A captured frame handed from the capture stage to the encode stage.
+struct PendingEncode {
+    monitor_id: u32,
+    timestamp_ms: u64,
+    /// Delivery-resolution canvas already downscaled; the encode stage only
+    /// crops (for partial updates) and JPEG-encodes.
+    pixels: image::RgbaImage,
+    quality: QualityUpdate,
+    capture_ms: u64,
+    rect: Option<FrameRectInfo>,
 }
 
 enum P2pHostEvent {
@@ -427,6 +452,7 @@ struct HostP2p {
     frames_sent: u64,
     relay_frames_sent: u64,
     frames_dropped: u64,
+    rect_frames_sent: u64,
 }
 
 fn spawn_p2p_host(
@@ -521,7 +547,22 @@ async fn recv_p2p_event(events: &mut Option<mpsc::Receiver<P2pHostEvent>>) -> Op
     }
 }
 
-async fn fallback_host_p2p(link: &HostLink, p2p: &mut HostP2p, reason: &str) -> Result<()> {
+/// Requests an immediate capture after a controller input event, rate-limited
+/// so a high-frequency input stream cannot pin the capture pipeline.
+fn nudge_capture(nudge: &watch::Sender<()>, last: &mut Option<Instant>) {
+    let now = Instant::now();
+    if last.is_none_or(|at| now.saturating_duration_since(at) >= INPUT_CAPTURE_MIN_INTERVAL) {
+        *last = Some(now);
+        let _ = nudge.send_replace(());
+    }
+}
+
+async fn fallback_host_p2p(
+    link: &HostLink,
+    force_full: &watch::Sender<()>,
+    p2p: &mut HostP2p,
+    reason: &str,
+) -> Result<()> {
     if let Some(sender) = p2p.sender.take() {
         sender.task.abort();
     }
@@ -537,6 +578,9 @@ async fn fallback_host_p2p(link: &HostLink, p2p: &mut HostP2p, reason: &str) -> 
         reason: reason.to_string(),
     };
     link.send_host(status).await?;
+    // The controller canvas may be missing patches that were in flight when
+    // the path flipped. Ask the capture stage for a full keyframe.
+    let _ = force_full.send_replace(());
     warn!(
         generation = p2p.generation,
         reason, "P2P data path fell back to relay"
@@ -562,13 +606,29 @@ async fn stream_loop(
     };
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
     let (settings_tx, settings_rx) = watch::channel(state.quality.clone());
+    let (nudge_tx, nudge_rx) = watch::channel(());
+    let (force_tx, force_rx) = watch::channel(());
     let capture_initial = state.target.monitor.id;
+    let (pending_tx, pending_rx) = latest::channel::<PendingEncode>();
+    let encode_tx = capture_tx.clone();
     let capture_task = tokio::task::spawn_blocking(move || {
-        capture_worker(capture_initial, settings_rx, capture_tx);
+        capture_stage(
+            capture_initial,
+            settings_rx,
+            nudge_rx,
+            force_rx,
+            capture_tx,
+            pending_tx,
+        );
+    });
+    let encode_task = tokio::task::spawn_blocking(move || {
+        encode_stage(pending_rx, encode_tx);
     });
     let mut video = AdaptiveVideo::new(Instant::now());
     let mut seq = 0_u64;
+    let mut last_input_nudge: Option<Instant> = None;
     let mut last_capture_error: Option<Instant> = None;
+    let mut last_slow_warn: Option<Instant> = None;
     let mut last_control = Instant::now();
     let mut liveness = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -627,11 +687,48 @@ async fn stream_loop(
                         if frame.monitor_id != state.target.monitor.id {
                             continue;
                         }
+                        let now = Instant::now();
+                        let produce_slow = {
+                            let effective = video.settings(&state.quality);
+                            frame.capture_ms.max(frame.encode_ms).saturating_mul(u64::from(
+                                effective.target_fps.max(1),
+                            )) >= 1400
+                        };
+                        let capture_ms = frame.capture_ms;
+                        let encode_ms = frame.encode_ms;
+                        let frame_rect = frame.rect;
                         seq = seq.wrapping_add(1);
-                        let replaced = send_frame(link, &mut p2p, seq, frame).await?;
-                        if video.observe(replaced, Instant::now()) {
+                        let replaced =
+                            send_frame(link, &force_tx, &mut p2p, seq, frame).await?;
+                        if let Some(rect) = frame_rect {
+                            if !replaced {
+                                debug!(
+                                    seq,
+                                    x = rect.x,
+                                    y = rect.y,
+                                    width = rect.width,
+                                    height = rect.height,
+                                    "partial region frame sent"
+                                );
+                            }
+                        }
+                        let send_pressure = video.observe(replaced, now);
+                        let produce_pressure = video.observe_produce(produce_slow, now);
+                        if produce_slow
+                            && last_slow_warn
+                                .map(|at| at.elapsed() > Duration::from_secs(2))
+                                .unwrap_or(true)
+                        {
+                            warn!(
+                                capture_ms,
+                                encode_ms,
+                                "capture/encode pipeline cannot keep up with the target fps; reducing video settings"
+                            );
+                            last_slow_warn = Some(Instant::now());
+                        }
+                        if send_pressure || produce_pressure {
                             let quality = video.settings(&state.quality);
-                            debug!(quality = quality.quality, max_width = quality.max_width, fps = quality.target_fps, "adjusted video for send pressure");
+                            debug!(quality = quality.quality, max_width = quality.max_width, fps = quality.target_fps, capture_ms, encode_ms, replaced, "adjusted video for pipeline pressure");
                             settings_tx.send_replace(quality);
                         }
                     }
@@ -652,6 +749,7 @@ async fn stream_loop(
                     }
                     None => {
                         capture_task.abort();
+                        encode_task.abort();
                         return Err(anyhow!("屏幕采集线程已退出"));
                     }
                 }
@@ -710,7 +808,9 @@ async fn stream_loop(
                             p2p.last_ack = Some(Instant::now());
                         }
                     }
-                    ControlMessage::RequestKeyframe => settings_tx.send_modify(|_| {}),
+                    ControlMessage::RequestKeyframe => {
+                        let _ = force_tx.send_replace(());
+                    }
                     ControlMessage::SetQuality(update) => {
                         apply_quality(state, update);
                         let quality = video.settings(&state.quality);
@@ -737,6 +837,7 @@ async fn stream_loop(
                                     warn!(error = %err, "pointer injection failed");
                                 } else {
                                     debug!(monitor_id, x, y, px, py, "pointer injected");
+                                    nudge_capture(&nudge_tx, &mut last_input_nudge);
                                 }
                             } else {
                                 warn!(monitor_id, "pointer rejected: unknown monitor");
@@ -752,6 +853,7 @@ async fn stream_loop(
                                 warn!(error = %err, "button injection failed");
                             } else {
                                 info!(?button, ?action, "mouse button injected");
+                                nudge_capture(&nudge_tx, &mut last_input_nudge);
                             }
                         } else {
                             debug!("mouse button ignored: input disabled");
@@ -764,6 +866,7 @@ async fn stream_loop(
                                 warn!(error = %err, "wheel injection failed");
                             } else {
                                 info!(horizontal, vertical, "wheel injected");
+                                nudge_capture(&nudge_tx, &mut last_input_nudge);
                             }
                         } else {
                             debug!("wheel ignored: input disabled");
@@ -777,6 +880,7 @@ async fn stream_loop(
                             } else {
                                 let (kind, chars) = key_event_log_fields(&event);
                                 info!(kind, chars, "key injected");
+                                nudge_capture(&nudge_tx, &mut last_input_nudge);
                             }
                         } else {
                             debug!("key ignored: input disabled");
@@ -1028,7 +1132,10 @@ async fn stream_loop(
                                 reason: String::new(),
                             })
                         .await?;
-                        settings_tx.send_modify(|_| {});
+                        // The relay path may have missed patches while the
+                        // direct path was being established; resync the
+                        // controller canvas with a full keyframe.
+                        let _ = force_tx.send_replace(());
                         info!(generation, %local, %remote, "P2P data path active");
                     }
                     Some(P2pHostEvent::Stats(stats)) => {
@@ -1038,6 +1145,7 @@ async fn stream_loop(
                             p2p_frames_sent = p2p.frames_sent,
                             p2p_frames_dropped = p2p.frames_dropped,
                             relay_frames_sent = p2p.relay_frames_sent,
+                            rect_frames_sent = p2p.rect_frames_sent,
                             p2p_app_frames = stats.frames_sent,
                             p2p_app_bytes = stats.bytes_sent,
                             p2p_udp_datagrams_sent = stats.udp_datagrams_sent,
@@ -1046,15 +1154,15 @@ async fn stream_loop(
                         );
                     }
                     Some(P2pHostEvent::Failed(reason)) => {
-                        fallback_host_p2p(link, &mut p2p, &reason).await?;
+                        fallback_host_p2p(link, &force_tx, &mut p2p, &reason).await?;
                     }
                     Some(P2pHostEvent::Ended(reason)) => {
-                        fallback_host_p2p(link, &mut p2p, &reason).await?;
+                        fallback_host_p2p(link, &force_tx, &mut p2p, &reason).await?;
                     }
                     None => {
                         p2p_events = None;
                         if p2p.active || p2p.sender.is_some() {
-                            fallback_host_p2p(link, &mut p2p, "P2P 数据通道已关闭")
+                            fallback_host_p2p(link, &force_tx, &mut p2p, "P2P 数据通道已关闭")
                                 .await?;
                         }
                     }
@@ -1062,7 +1170,7 @@ async fn stream_loop(
             }
             _ = p2p_watchdog.tick() => {
                 if p2p.active && p2p_ack_expired(p2p.last_ack, Instant::now()) {
-                    fallback_host_p2p(link, &mut p2p, "P2P 数据通道 4 秒无确认")
+                    fallback_host_p2p(link, &force_tx, &mut p2p, "P2P 数据通道 4 秒无确认")
                         .await?;
                 }
             }
@@ -1159,10 +1267,32 @@ fn apply_quality(state: &mut SharedState, update: QualityUpdate) {
     }
 }
 
-fn capture_worker(
+/// Why the capture cadence was interrupted this round.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureWake {
+    Timer,
+    Input,
+    Keyframe,
+    Settings,
+}
+
+/// Capture stage: grabs monitor pixels on the target frame cadence and hands
+/// changed frames to the encode stage. A busy encoder is bypassed by
+/// replacing the pending frame, so the encoder always runs on the newest
+/// pixels and capture latency never compounds with encode latency.
+///
+/// Pixel-identical captures skip the downscale and the tile diff entirely.
+/// Changed frames are downscaled once to the delivery size and diffed on a
+/// tile grid against the last delivered canvas: a small dirty rectangle is
+/// shipped as a partial update while everything else stays on the
+/// controller's retained canvas. Full keyframes resync the whole canvas.
+fn capture_stage(
     initial_monitor_id: u32,
     mut settings: watch::Receiver<QualityUpdate>,
+    mut nudge: watch::Receiver<()>,
+    mut force_full: watch::Receiver<()>,
     events: mpsc::Sender<CaptureEvent>,
+    pending: latest::Sender<PendingEncode>,
 ) {
     let mut source = match CaptureCache::new() {
         Ok(source) => source,
@@ -1172,66 +1302,166 @@ fn capture_worker(
         }
     };
     let runtime = tokio::runtime::Handle::current();
-    let mut last_frame = None;
-    let mut force_frame = true;
-    while let Ok(permit) = runtime.block_on(events.reserve()) {
-        force_frame |= settings.has_changed().unwrap_or(false);
-        let quality = settings.borrow_and_update().clone();
-        let monitor_id = quality.monitor_id.unwrap_or(initial_monitor_id);
-        let started = Instant::now();
-        let timestamp_ms = now_ms();
-        let frame = source.capture_rgba(monitor_id).and_then(|pixels| {
-            let unchanged =
-                last_frame
-                    .as_ref()
-                    .is_some_and(|(previous, at): &(image::RgbaImage, Instant)| {
-                        started.duration_since(*at) < STATIC_FRAME_REFRESH && pixels == *previous
-                    });
-            if !force_frame && unchanged {
-                return Ok(None);
-            }
-            let (data, width, height) = encode_jpeg(
-                &pixels,
-                pixels.width(),
-                pixels.height(),
-                quality.max_width,
-                quality.quality,
-            )?;
-            last_frame = Some((pixels, started));
-            Ok(Some(CapturedFrame {
-                monitor_id,
-                timestamp_ms,
-                width,
-                height,
-                data,
-            }))
-        });
-        match frame {
-            Ok(Some(frame)) => permit.send(CaptureEvent::Frame(frame)),
-            Ok(None) => drop(permit),
-            Err(err) => permit.send(CaptureEvent::Error(err.to_string())),
+    let mut prev_raw: Option<(image::RgbaImage, Instant)> = None;
+    let mut prev_delivery: Option<image::RgbaImage> = None;
+    let mut monitor_id = initial_monitor_id;
+    let mut partials_since_full: u32 = 0;
+    let mut next_slot = Some(tokio::time::Instant::now());
+    loop {
+        let quality = (*settings.borrow_and_update()).clone();
+        let requested = quality.monitor_id.unwrap_or(initial_monitor_id);
+        if requested != monitor_id {
+            monitor_id = requested;
+            prev_raw = None;
+            prev_delivery = None;
+            partials_since_full = 0;
         }
         let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
-        let Some(refresh) = runtime.block_on(async {
+        let wake = runtime.block_on(async {
             tokio::select! {
                 biased;
-                changed = settings.changed() => changed.ok().map(|()| true),
-                _ = events.closed() => None,
-                _ = tokio::time::sleep_until((started + interval).into()) => Some(false),
+                changed = settings.changed() => {
+                    if changed.is_err() {
+                        // Sender dropped without session shutdown: park rather
+                        // than spin; events.closed() remains the exit path.
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                    let _ = settings.borrow_and_update();
+                    Some(CaptureWake::Settings)
+                }
+                changed = force_full.changed() => {
+                    if changed.is_err() {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                    let _ = force_full.borrow_and_update();
+                    Some(CaptureWake::Keyframe)
+                }
+                changed = nudge.changed() => {
+                    if changed.is_err() {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }
+                    let _ = nudge.borrow_and_update();
+                    Some(CaptureWake::Input)
+                }
+                _ = events.closed() => return None,
+                _ = async {
+                    match next_slot {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => Some(CaptureWake::Timer),
             }
-        }) else {
+        });
+        let Some(wake) = wake else {
             return;
         };
-        force_frame = refresh;
+        let tick_start = tokio::time::Instant::now();
+        next_slot = Some(tick_start + interval);
+        let started = Instant::now();
+        let timestamp_ms = now_ms();
+        let captured = source.capture_rgba(monitor_id);
+        let capture_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let pixels = match captured {
+            Ok(pixels) => pixels,
+            Err(err) => {
+                let _ = events.try_send(CaptureEvent::Error(err.to_string()));
+                continue;
+            }
+        };
+        // Identical full-resolution pixels can never produce a dirty tile, so
+        // idle screens skip the downscale and both diffs entirely.
+        let static_now = prev_raw
+            .as_ref()
+            .is_some_and(|(previous, _)| pixels == *previous);
+        let keyframe_requested = partials_since_full >= KEYFRAME_MAX_PARTIALS
+            || matches!(wake, CaptureWake::Keyframe | CaptureWake::Settings);
+        if static_now && !keyframe_requested {
+            let _ = prev_raw.insert((pixels, started));
+            continue;
+        }
+        let (delivery, delivery_width, delivery_height) = downscale(&pixels, quality.max_width);
+        let _ = prev_raw.insert((pixels, started));
+        let canvas_changed = prev_delivery.as_ref().is_none_or(|previous| {
+            previous.width() != delivery_width || previous.height() != delivery_height
+        });
+        let rect = if keyframe_requested || canvas_changed || prev_delivery.is_none() {
+            None
+        } else {
+            match changed_region(prev_delivery.as_ref(), &delivery) {
+                None => continue,
+                Some(dirty) => {
+                    rect_is_worth_encoding(delivery_width, delivery_height, dirty).then_some(dirty)
+                }
+            }
+        };
+        if pending
+            .replace(PendingEncode {
+                monitor_id,
+                timestamp_ms,
+                pixels: delivery.clone(),
+                quality: quality.clone(),
+                capture_ms,
+                rect,
+            })
+            .is_err()
+        {
+            return;
+        }
+        prev_delivery = Some(delivery);
+        partials_since_full = if rect.is_some() {
+            partials_since_full.saturating_add(1)
+        } else {
+            0
+        };
+    }
+}
+
+/// Encode stage: JPEG-encodes the newest pending capture and pushes it into
+/// the session loop while honoring its backpressure permit. Partial updates
+/// are cropped to their rectangle first, so the encoder only ever compresses
+/// the pixels the controller is missing.
+fn encode_stage(mut pending: latest::Receiver<PendingEncode>, events: mpsc::Sender<CaptureEvent>) {
+    let runtime = tokio::runtime::Handle::current();
+    while let Some(job) = runtime.block_on(pending.recv()) {
+        let started = Instant::now();
+        let cropped = job.rect.map(|rect| {
+            image::imageops::crop_imm(&job.pixels, rect.x, rect.y, rect.width, rect.height)
+                .to_image()
+        });
+        let pixels = cropped.as_ref().unwrap_or(&job.pixels);
+        let encoded = encode_raw_jpeg(pixels, job.quality.quality);
+        let encode_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let outcome = match encoded {
+            Ok(data) => Ok(CapturedFrame {
+                monitor_id: job.monitor_id,
+                timestamp_ms: job.timestamp_ms,
+                width: pixels.width(),
+                height: pixels.height(),
+                data,
+                capture_ms: job.capture_ms,
+                encode_ms,
+                rect: job.rect,
+            }),
+            Err(err) => Err(format!("JPEG 编码失败: {err}")),
+        };
+        match runtime.block_on(events.reserve()) {
+            Ok(permit) => match outcome {
+                Ok(frame) => permit.send(CaptureEvent::Frame(frame)),
+                Err(err) => permit.send(CaptureEvent::Error(err)),
+            },
+            Err(_) => return,
+        }
     }
 }
 
 async fn send_frame(
     link: &HostLink,
+    force_full: &watch::Sender<()>,
     p2p: &mut HostP2p,
     seq: u64,
     frame: CapturedFrame,
 ) -> Result<bool> {
+    let is_rect = frame.rect.is_some();
     if p2p.active {
         if let Some(sender) = p2p.sender.as_ref() {
             match sender
@@ -1241,19 +1471,25 @@ async fn send_frame(
                 Ok(replaced) => {
                     p2p.frames_sent = p2p.frames_sent.saturating_add(u64::from(!replaced));
                     p2p.frames_dropped = p2p.frames_dropped.saturating_add(u64::from(replaced));
+                    p2p.rect_frames_sent = p2p
+                        .rect_frames_sent
+                        .saturating_add(u64::from(is_rect && !replaced));
                     return Ok(replaced);
                 }
                 Err(_) => {
-                    fallback_host_p2p(link, p2p, "P2P 发送队列已关闭").await?;
+                    fallback_host_p2p(link, force_full, p2p, "P2P 发送队列已关闭").await?;
                 }
             }
         } else {
-            fallback_host_p2p(link, p2p, "P2P 发送任务已结束").await?;
+            fallback_host_p2p(link, force_full, p2p, "P2P 发送任务已结束").await?;
         }
     }
     let replaced = link.queue_frame(frame_chunks(seq, p2p.generation, &frame)?)?;
     p2p.frames_dropped = p2p.frames_dropped.saturating_add(u64::from(replaced));
     p2p.relay_frames_sent = p2p.relay_frames_sent.saturating_add(u64::from(!replaced));
+    p2p.rect_frames_sent = p2p
+        .rect_frames_sent
+        .saturating_add(u64::from(is_rect && !replaced));
     Ok(replaced)
 }
 
@@ -1270,18 +1506,38 @@ fn frame_chunks(seq: u64, generation: u32, frame: &CapturedFrame) -> Result<Vec<
     let mut chunks = Vec::new();
     while offset < data.len() {
         let end = (offset + MAX_FRAME_CHUNK).min(data.len());
-        chunks.push(HostMessage::FrameChunk {
-            seq,
-            generation,
-            monitor_id: frame.monitor_id,
-            codec: aurora_proto::Codec::Jpeg,
-            width: frame.width,
-            height: frame.height,
-            timestamp_ms: frame.timestamp_ms,
-            keyframe: true,
-            total_len: total,
-            offset: offset as u32,
-            data: data[offset..end].to_vec(),
+        let data = data[offset..end].to_vec();
+        chunks.push(match frame.rect {
+            None => HostMessage::FrameChunk {
+                seq,
+                generation,
+                monitor_id: frame.monitor_id,
+                codec: aurora_proto::Codec::Jpeg,
+                width: frame.width,
+                height: frame.height,
+                timestamp_ms: frame.timestamp_ms,
+                keyframe: true,
+                total_len: total,
+                offset: offset as u32,
+                data,
+            },
+            Some(rect) => HostMessage::FrameRect {
+                seq,
+                generation,
+                monitor_id: frame.monitor_id,
+                codec: aurora_proto::Codec::Jpeg,
+                frame_width: rect.frame_width,
+                frame_height: rect.frame_height,
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                timestamp_ms: frame.timestamp_ms,
+                keyframe: false,
+                total_len: total,
+                offset: offset as u32,
+                data,
+            },
         });
         offset = end;
     }
@@ -1724,6 +1980,9 @@ mod tests {
             width: 1280,
             height: 720,
             data: vec![0xAB; MAX_FRAME_CHUNK * 2 + 123],
+            capture_ms: 3,
+            encode_ms: 5,
+            rect: None,
         };
         let chunks = frame_chunks(42, 0, &frame).unwrap();
         assert_eq!(chunks.len(), 3);
@@ -1738,6 +1997,57 @@ mod tests {
             }
         }
         assert_eq!(assembled.unwrap().data, frame.data);
+    }
+
+    #[test]
+    fn partial_rect_frames_are_chunked_with_rect_metadata() {
+        let rect = aurora_proto::FrameRectInfo {
+            frame_width: 1280,
+            frame_height: 720,
+            x: 320,
+            y: 256,
+            width: 128,
+            height: 128,
+        };
+        let frame = CapturedFrame {
+            monitor_id: 4,
+            timestamp_ms: 654_321,
+            width: 128,
+            height: 128,
+            data: vec![0xCD; MAX_FRAME_CHUNK + 7],
+            capture_ms: 2,
+            encode_ms: 1,
+            rect: Some(rect),
+        };
+        let chunks = frame_chunks(9, 2, &frame).unwrap();
+        assert_eq!(chunks.len(), 2);
+        let mut assembler = aurora_proto::FrameAssembler::new();
+        let mut assembled = None;
+        for chunk in chunks {
+            let HostMessage::FrameRect {
+                timestamp_ms,
+                keyframe,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } = &chunk
+            else {
+                panic!("partial update used the whole-frame variant");
+            };
+            assert_eq!(*timestamp_ms, 654_321);
+            assert!(!keyframe);
+            assert_eq!((*x, *y, *width, *height), (320, 256, 128, 128));
+            if let Some(payload) = assembler.push(chunk, 0).unwrap() {
+                assembled = Some(payload);
+            }
+        }
+        let ready = assembled.unwrap();
+        assert_eq!(ready.data, frame.data);
+        assert_eq!(ready.width, 128);
+        assert_eq!(ready.height, 128);
+        assert_eq!(ready.rect, Some(rect));
     }
 
     #[test]

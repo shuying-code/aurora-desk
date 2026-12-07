@@ -24,8 +24,25 @@
   let currentMonitorId = 0;
   let expectedCode = "";
   let pendingFrame = null;
-  let framePumpRunning = false;
+  let decodeBusy = false;
+  let displayPending = null;
+  let screenRaf = 0;
+  let lastDrawAt = 0;
+  let lastHost = null;
+  let displayStep = 0;
   let screenContext = null;
+
+  // 移动端 / 触控状态
+  let viewZoom = 1;
+  const touchPointers = new Map();
+  let twoFinger = null;
+  let twoFingerUsed = false;
+  let longPressTimer = 0;
+  let longPressFired = false;
+  let lastTapAt = 0;
+  let lastTapPoint = null;
+  let touchSessionActive = false;
+  let touchSessionClear = 0;
 
   const state = {
     connected: false,
@@ -103,9 +120,11 @@
     state.connecting = false;
     state.connected = false;
     handshakeStage = "idle";
-    pendingFrame = null;
+    clearDisplayState();
     $("viewer").hidden = true;
     $("connect-panel").hidden = false;
+    $("kb-area").hidden = true;
+    setViewZoom(1);
     $("connect-button").disabled = false;
     $("connect-button").textContent = "建立加密连接";
     if (message) setHint(message, true);
@@ -121,6 +140,7 @@
     $("connect-panel").hidden = true;
     $("viewer").hidden = false;
     $("canvas-wrap").focus();
+    startScreenRender();
   }
 
   function showStatusOnline() {
@@ -276,30 +296,47 @@
     return { bitmap, bytes: bytes.length };
   }
 
-  function drawBitmap(bitmap, width, height) {
+  function drawBitmap(bitmap, event) {
+    const frameWidth = event.frame_width ?? event.width;
+    const frameHeight = event.frame_height ?? event.height;
+    const full = event.x === 0
+      && event.y === 0
+      && event.width === frameWidth
+      && event.height === frameHeight;
     const canvas = $("screen");
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width;
-      canvas.height = height;
+    if (canvas.width !== frameWidth || canvas.height !== frameHeight) {
+      // Resizing clears the canvas, so a patch without a matching base image
+      // would float over an empty backdrop; wait for the next full frame.
+      if (!full) return;
+      canvas.width = frameWidth;
+      canvas.height = frameHeight;
       screenContext = null;
     }
     if (!screenContext) {
       screenContext = canvas.getContext("2d", { alpha: false });
     }
     const context = screenContext;
-    context.drawImage(bitmap, 0, 0, width, height);
+    if (full) {
+      context.drawImage(bitmap, 0, 0, frameWidth, frameHeight);
+    } else {
+      context.drawImage(bitmap, event.x, event.y, event.width, event.height);
+    }
     bitmap.close();
     $("canvas-empty").hidden = true;
   }
 
-  async function pumpFrames() {
-    if (framePumpRunning) return;
-    framePumpRunning = true;
+  // Serial decode chain: only the newest raw frame survives in `pendingFrame`;
+  // the most recently decoded frame lands in `displayPending` (newest-wins,
+  // older pending bitmaps are closed immediately).
+  async function pumpDecode() {
+    if (decodeBusy) return;
+    decodeBusy = true;
     try {
-      while (pendingFrame && connected) {
+      while (connected) {
         const event = pendingFrame;
-        const frameSocket = socket;
+        if (!event) return;
         pendingFrame = null;
+        const frameSocket = socket;
         let decoded;
         try {
           decoded = await decodeJpeg(event.jpeg_base64);
@@ -310,27 +347,99 @@
           decoded.bitmap.close();
           continue;
         }
-        drawBitmap(decoded.bitmap, event.width, event.height);
-        currentMonitorId = event.monitor_id;
-        frameCount = event.frames;
-        state.frames = frameCount;
-        lastFrame = {
-          width: event.width,
-          height: event.height,
-          jpegBytes: decoded.bytes,
-          seq: event.seq,
-          monitorId: event.monitor_id,
-          timestamp: Date.now(),
-        };
-        state.lastFrameWidth = event.width;
-        state.lastFrameHeight = event.height;
-        state.lastFrameBytes = decoded.bytes;
-        $("frame-stats").textContent = `${frameCount} 帧`;
-        $("frame-meta").textContent = `${event.width}×${event.height} · ${decoded.bytes.toLocaleString()} B · seq ${event.seq}`;
+        if (displayPending) {
+          try {
+            displayPending.bitmap.close();
+          } catch (_) {}
+        }
+        displayPending = { bitmap: decoded.bitmap, event };
       }
     } finally {
-      framePumpRunning = false;
+      decodeBusy = false;
+      // A frame may have arrived between the loop exit and this flag reset.
+      if (connected && pendingFrame) pumpDecode();
     }
+  }
+
+  // Paced presentation: frames are drawn at the cadence the host captured
+  // them (bounded to [8, 200] ms per frame), so bursts from the network are
+  // smoothed instead of being blitted back-to-back. Late frames draw
+  // immediately, which keeps end-to-end latency bounded and lets the pacer
+  // resync after stalls. `displayStep` is an EMA of host timestamp deltas
+  // divided by sequence deltas, so clock skew between machines is irrelevant.
+  function startScreenRender() {
+    if (!screenRaf && connected) {
+      screenRaf = requestAnimationFrame(renderTick);
+    }
+  }
+
+  function nextDrawDue(now) {
+    if (lastDrawAt === 0) return 0;
+    const due = lastDrawAt + Math.max(displayStep, 8);
+    return Math.min(due, now + 250);
+  }
+
+  function updateDisplayStep(event) {
+    if (!Number.isFinite(event.timestamp_ms)) return;
+    if (!lastHost) {
+      lastHost = { seq: event.seq, ts: event.timestamp_ms };
+      return;
+    }
+    const seqDelta = event.seq - lastHost.seq;
+    if (seqDelta <= 0) return;
+    const tsDelta = event.timestamp_ms - lastHost.ts;
+    const step = Math.min(200, Math.max(8, tsDelta / Math.min(seqDelta, 4)));
+    displayStep = displayStep ? displayStep * 0.8 + step * 0.2 : step;
+    lastHost = { seq: event.seq, ts: event.timestamp_ms };
+  }
+
+  function renderTick() {
+    screenRaf = 0;
+    if (!connected) return;
+    const entry = displayPending;
+    if (entry) {
+      const now = performance.now();
+      const due = nextDrawDue(now);
+      if (now >= due) {
+        displayPending = null;
+        drawBitmap(entry.bitmap, entry.event);
+        currentMonitorId = entry.event.monitor_id;
+        frameCount = entry.event.frames;
+        state.frames = frameCount;
+        lastFrame = {
+          width: entry.event.width,
+          height: entry.event.height,
+          jpegBytes: entry.event.jpeg_bytes,
+          seq: entry.event.seq,
+          monitorId: entry.event.monitor_id,
+          timestamp: Date.now(),
+        };
+        state.lastFrameWidth = entry.event.frame_width ?? entry.event.width;
+        state.lastFrameHeight = entry.event.frame_height ?? entry.event.height;
+        state.lastFrameBytes = entry.event.jpeg_bytes;
+        updateDisplayStep(entry.event);
+        lastDrawAt = now;
+        $("frame-stats").textContent = `${frameCount} 帧`;
+        $("frame-meta").textContent = `${entry.event.frame_width ?? entry.event.width}×${entry.event.frame_height ?? entry.event.height} · ${entry.event.jpeg_bytes.toLocaleString()} B · seq ${entry.event.seq}`;
+      }
+    }
+    screenRaf = requestAnimationFrame(renderTick);
+  }
+
+  // Drops all in-flight frame state so a stale decoded frame can never be
+  // drawn after a disconnect or into a new session.
+  function clearDisplayState() {
+    pendingFrame = null;
+    decodeBusy = false;
+    if (displayPending) {
+      try {
+        displayPending.bitmap.close();
+      } catch (_) {}
+      displayPending = null;
+    }
+    lastDrawAt = 0;
+    lastHost = null;
+    displayStep = 0;
   }
 
   function handleHostPayload(base64) {
@@ -355,9 +464,8 @@
     }
     if (event.kind === "frame") {
       pendingFrame = event;
-      const frameSocket = socket;
-      pumpFrames().catch((error) => {
-        if (socket === frameSocket) failSession(error);
+      pumpDecode().catch((error) => {
+        if (connected) failSession(error);
       });
       return;
     }
@@ -437,7 +545,7 @@
     }
     connected = false;
     state.connected = false;
-    pendingFrame = null;
+    clearDisplayState();
     pendingPointer = null;
     pressedButtons.clear();
     if (pointerRaf) cancelAnimationFrame(pointerRaf);
@@ -578,10 +686,14 @@
   }
 
   function sendButton(event, button, action) {
+    sendButtonAt(event.clientX, event.clientY, button, action);
+  }
+
+  function sendButtonAt(clientX, clientY, button, action) {
     pendingPointer = null;
     if (pointerRaf) cancelAnimationFrame(pointerRaf);
     pointerRaf = 0;
-    const command = pointerCommand(event.clientX, event.clientY);
+    const command = pointerCommand(clientX, clientY);
     if (command) sendControl(command);
     sendControl({ type: "mouse_button", button, action });
   }
@@ -595,9 +707,13 @@
 
   function installInputHandlers() {
     const canvas = $("screen");
-    canvas.addEventListener("mousemove", queuePointerMove);
+    canvas.addEventListener("mousemove", (event) => {
+      if (isSyntheticMouse(event)) return;
+      queuePointerMove(event);
+    });
     canvas.addEventListener("mousedown", (event) => {
       if (!connected) return;
+      if (isSyntheticMouse(event)) return;
       event.preventDefault();
       $("canvas-wrap").focus();
       const button = mouseButtonName(event.button);
@@ -608,6 +724,7 @@
     });
     window.addEventListener("mouseup", (event) => {
       if (!connected) return;
+      if (isSyntheticMouse(event)) return;
       const button = mouseButtonName(event.button);
       if (pressedButtons.delete(button)) {
         event.preventDefault();
@@ -619,6 +736,7 @@
       "wheel",
       (event) => {
         if (!connected) return;
+        if (isSyntheticMouse(event)) return;
         event.preventDefault();
         sendControl({
           type: "wheel",
@@ -643,6 +761,251 @@
       if (!event.code) return;
       sendControl({ type: "key", action: "up", key: event.code });
     });
+    installTouchHandlers();
+  }
+
+  // ---- 移动端 / 触控 / 电视盒子 ----
+  function setViewZoom(zoom) {
+    viewZoom = Math.min(4, Math.max(0.5, zoom));
+    const canvas = $("screen");
+    canvas.style.transformOrigin = "0 0";
+    canvas.style.transform = `scale(${viewZoom})`;
+  }
+
+  function isCoarsePointer() {
+    return Boolean(
+      window.matchMedia && window.matchMedia("(pointer: coarse)").matches,
+    );
+  }
+
+  function isTvDevice() {
+    const ua = navigator.userAgent || "";
+    return /(TV|SmartTV|Tizen|Web0S|WebOS|VIDAA|PlayStation|Xbox|AFT[BMST])/i.test(
+      ua,
+    );
+  }
+
+  // 浏览器会在触摸后被合成鼠标事件（iOS/部分 Android 均如此），
+  // 用会话标记避免同一手势被发送两次。
+  function isSyntheticMouse(event) {
+    if (touchSessionActive) return true;
+    const capability = event.sourceCapabilities;
+    return Boolean(capability && capability.firesTouchEvents);
+  }
+
+  function scheduleTouchSessionClear() {
+    if (touchSessionClear) clearTimeout(touchSessionClear);
+    touchSessionClear = setTimeout(() => {
+      touchSessionActive = false;
+      touchSessionClear = 0;
+    }, 700);
+  }
+
+  function touchPinchBase() {
+    const ids = Array.from(touchPointers.keys());
+    const a = touchPointers.get(ids[0]);
+    const b = touchPointers.get(ids[1]);
+    return {
+      baseDist: Math.hypot(a.x - b.x, a.y - b.y),
+      baseMidX: (a.x + b.x) / 2,
+      baseMidY: (a.y + b.y) / 2,
+      baseZoom: viewZoom,
+    };
+  }
+
+  function startTouchLongPress() {
+    longPressFired = false;
+    longPressTimer = setTimeout(() => {
+      if (!connected || touchPointers.size !== 1) return;
+      const point = Array.from(touchPointers.values())[0];
+      if (point.moved) return;
+      longPressFired = true;
+      sendButtonAt(point.x, point.y, "right", "down");
+    }, 500);
+  }
+
+  function cancelTouchLongPress() {
+    if (longPressTimer) clearTimeout(longPressTimer);
+    longPressTimer = 0;
+  }
+
+  function touchTap(clientX, clientY) {
+    const now = Date.now();
+    const previous = lastTapPoint;
+    const close = Boolean(
+      previous &&
+        Math.abs(clientX - previous.x) < 28 &&
+        Math.abs(clientY - previous.y) < 28,
+    );
+    if (close && now - lastTapAt < 350) {
+      setViewZoom(1);
+      lastTapAt = 0;
+      lastTapPoint = null;
+      return;
+    }
+    lastTapAt = now;
+    lastTapPoint = { x: clientX, y: clientY };
+    sendButtonAt(clientX, clientY, "left", "down");
+    sendButtonAt(clientX, clientY, "left", "up");
+  }
+
+  function installTouchHandlers() {
+    if (!window.PointerEvent) return;
+    const wrap = $("canvas-wrap");
+
+    wrap.addEventListener(
+      "pointerdown",
+      (event) => {
+        if (event.pointerType !== "touch") return;
+        if (!connected) return;
+        event.preventDefault();
+        try {
+          wrap.setPointerCapture(event.pointerId);
+        } catch (_) {}
+        touchSessionActive = true;
+        if (touchSessionClear) {
+          clearTimeout(touchSessionClear);
+          touchSessionClear = 0;
+        }
+        touchPointers.set(event.pointerId, {
+          x: event.clientX,
+          y: event.clientY,
+          startX: event.clientX,
+          startY: event.clientY,
+          startAt: Date.now(),
+          moved: false,
+        });
+        if (touchPointers.size === 1) {
+          startTouchLongPress();
+        } else if (touchPointers.size === 2) {
+          cancelTouchLongPress();
+          twoFingerUsed = true;
+          twoFinger = touchPinchBase();
+        } else {
+          cancelTouchLongPress();
+          touchPointers.delete(event.pointerId);
+        }
+      },
+      { passive: false },
+    );
+
+    wrap.addEventListener("pointermove", (event) => {
+      if (event.pointerType !== "touch" || !connected) return;
+      const point = touchPointers.get(event.pointerId);
+      if (!point) return;
+      point.x = event.clientX;
+      point.y = event.clientY;
+      if (
+        Math.abs(event.clientX - point.startX) > 8 ||
+        Math.abs(event.clientY - point.startY) > 8
+      ) {
+        point.moved = true;
+      }
+      if (touchPointers.size === 1) {
+        if (point.moved) {
+          cancelTouchLongPress();
+          queuePointerMove(event);
+        }
+        return;
+      }
+      if (twoFinger && touchPointers.size === 2) {
+        cancelTouchLongPress();
+        const ids = Array.from(touchPointers.keys());
+        const a = touchPointers.get(ids[0]);
+        const b = touchPointers.get(ids[1]);
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        const midX = (a.x + b.x) / 2;
+        const midY = (a.y + b.y) / 2;
+        if (twoFinger.baseDist >= 8) {
+          setViewZoom(twoFinger.baseZoom * (dist / twoFinger.baseDist));
+        }
+        const panX = midX - twoFinger.baseMidX;
+        const panY = midY - twoFinger.baseMidY;
+        if (Math.abs(panX) >= 3 || Math.abs(panY) >= 3) {
+          twoFingerUsed = true;
+          sendControl({
+            type: "wheel",
+            horizontal: Math.round(panX * 1.1),
+            vertical: Math.round(panY * 1.1),
+          });
+          twoFinger.baseMidX = midX;
+          twoFinger.baseMidY = midY;
+        }
+      }
+    });
+
+    const finishTouch = (event, cancelled) => {
+      const point = touchPointers.get(event.pointerId);
+      touchPointers.delete(event.pointerId);
+      if (touchPointers.size < 2) twoFinger = null;
+      if (
+        point &&
+        connected &&
+        touchPointers.size === 0 &&
+        !twoFingerUsed
+      ) {
+        if (longPressFired) {
+          sendButtonAt(event.clientX, event.clientY, "right", "up");
+        } else if (
+          !point.moved &&
+          Date.now() - point.startAt < 500 &&
+          !cancelled
+        ) {
+          touchTap(event.clientX, event.clientY);
+        }
+      }
+      cancelTouchLongPress();
+      scheduleTouchSessionClear();
+    };
+
+    wrap.addEventListener("pointerup", (event) => {
+      if (event.pointerType === "touch") finishTouch(event, false);
+    });
+    wrap.addEventListener("pointercancel", (event) => {
+      if (event.pointerType === "touch") finishTouch(event, true);
+    });
+  }
+
+  function installSoftKeyboard() {
+    const area = $("kb-area");
+    const box = $("kb-box");
+    $("kb-button").addEventListener("click", () => {
+      area.hidden = !area.hidden;
+      if (!area.hidden) box.focus();
+    });
+    $("kb-send").addEventListener("click", () => {
+      const text = box.value;
+      box.value = "";
+      if (!text || !connected) return;
+      sendControl({
+        type: "text",
+        text: text.length > 4096 ? text.slice(0, 4096) : text,
+      });
+    });
+    box.addEventListener("keydown", (event) => event.stopPropagation());
+    box.addEventListener("keyup", (event) => event.stopPropagation());
+  }
+
+  function applyDeviceUi() {
+    const coarse = isCoarsePointer();
+    const tv = isTvDevice();
+    $("kb-button").hidden = !(coarse || tv);
+    if (!coarse && !tv) return;
+    const hint = $("touch-hint-text");
+    hint.textContent = tv
+      ? "遥控器模式：方向键移动指针、确定键点击；方向、数字与菜单键会直接发送到被控端。"
+      : "触摸操作：轻点＝左键 · 长按＝右键 · 双指滑动＝滚轮 · 双指捏合＝缩放 · 双击＝还原 1:1";
+    $("touch-hints").hidden = false;
+  }
+
+  function registerServiceWorker() {
+    if (!("serviceWorker" in navigator)) return;
+    const secure =
+      location.protocol === "https:" ||
+      location.hostname === "localhost" ||
+      location.hostname === "127.0.0.1";
+    if (!secure) return;
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
   }
 
   function browserSupportError() {
@@ -675,7 +1038,13 @@
   function boot() {
     $("connect-form").addEventListener("submit", connect);
     $("disconnect-button").addEventListener("click", disconnect);
+    $("zoom-in").addEventListener("click", () => setViewZoom(viewZoom * 1.2));
+    $("zoom-out").addEventListener("click", () => setViewZoom(viewZoom / 1.2));
+    $("zoom-reset").addEventListener("click", () => setViewZoom(1));
     installInputHandlers();
+    installSoftKeyboard();
+    registerServiceWorker();
+    applyDeviceUi();
     $("relay-input").value = "";
     setStatus("未连接", null);
     const unsupported = browserSupportError();

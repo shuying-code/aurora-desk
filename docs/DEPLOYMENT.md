@@ -196,7 +196,42 @@ GUI 在「设置」页填写 relay 地址、可选 P2P 服务地址（`IP:PORT`�
 - UDP rendezvous 没有 TLS；QUIC 自签证书也不是信任锚。真正的 P2P 身份认证与数据机密性依赖内层 Noise，relay 的 `wss://` 证书校验不能被关闭。
 - 跨公网真实 NAT/弱网尚未验收；部署时不要把本机回环 smoke 结果当作公网直连承诺。对称 NAT 没有 TURN 时只能回退 relay。
 
-## 9. 验收清单
+## 9. Docker 多架构部署（relay）
+
+仓库提供 `docker/Dockerfile`，构建产物是含内置 Web 控制台与 `/app` 的
+`aurora-relay` 镜像。CI release job 会推送双架构镜像
+`ghcr.io/<owner>/<repo>/aurora-relay:latest`（linux/amd64 + linux/arm64），
+并把 OCI 归档作为 artifact 一并发布；amd64 服务器与 arm64 NAS/盒子都能直接 pull。
+
+```bash
+docker run -d --name aurora-relay --restart unless-stopped \
+  -p 127.0.0.1:8765:8765 \
+  -e AURORA_MAX_ROOMS=512 \
+  -e AURORA_ADMIN_PASSWORD='<至少 12 位的管理员密码>' \
+  ghcr.io/<owner>/<repo>/aurora-relay:latest
+```
+
+- 镜像内 `AURORA_BIND` 默认 `0.0.0.0:8765`；示例只把端口绑定到宿主回环，
+  公网流量仍必须经过 Caddy/Nginx 的 `wss://` 反向代理。
+- 需要 P2P rendezvous 时再加 `-e AURORA_P2P_BIND=0.0.0.0:8766` 并放行
+  `-p <公网或私网接口>:8766:8766/udp`；不需要 P2P 就不要发布 UDP。
+- 镜像带 `/health` 健康检查、非 root 运行；升级时先在旧容器旁起新容器验证
+  `wss://` 后再切流量，relay 重启期间 host/client 会自动退避重连。
+- 可选 compose（与反向代理同网段）：
+
+```yaml
+services:
+  aurora-relay:
+    image: ghcr.io/<owner>/<repo>/aurora-relay:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      AURORA_MAX_ROOMS: "512"
+      AURORA_ADMIN_PASSWORD: "${AURORA_ADMIN_PASSWORD}"
+```
+
+## 10. 验收清单
 
 - [ ] 证书链、主机名与到期时间正确。
 - [ ] `wss://` 下 host 创建房间、controller 加入、Noise 握手成功。

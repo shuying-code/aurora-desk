@@ -673,8 +673,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_three_and_default_server_is_loopback() {
-        assert_eq!(PROTOCOL_VERSION, 3);
+    fn protocol_version_is_four_and_default_server_is_loopback() {
+        assert_eq!(PROTOCOL_VERSION, 4);
         assert_eq!(default_server(0), "127.0.0.1:8766".parse().unwrap());
     }
 

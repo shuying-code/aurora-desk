@@ -28,27 +28,40 @@ pub struct ClipboardBridge {
 
 impl ClipboardBridge {
     pub fn start(enabled: bool) -> Self {
-        if !enabled {
+        #[cfg(target_os = "android")]
+        {
+            // Android 上 arboard 无系统剪贴板后端，且本地权限模型不允许
+            // 后台轮询系统剪贴板。桥接保持"已禁用"状态：不派发、不接收。
+            let _ = enabled;
             return Self {
                 commands: None,
                 events: None,
             };
         }
-        let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_QUEUE);
-        let (event_tx, event_rx) = tokio_mpsc::channel(EVENT_QUEUE);
-        match thread::Builder::new()
-            .name("aurora-clipboard".into())
-            .spawn(move || clipboard_worker(command_rx, event_tx))
+        #[cfg(not(target_os = "android"))]
         {
-            Ok(_) => Self {
-                commands: Some(command_tx),
-                events: Some(event_rx),
-            },
-            Err(error) => {
-                warn!(%error, "clipboard thread failed to start");
-                Self {
+            if !enabled {
+                return Self {
                     commands: None,
                     events: None,
+                };
+            }
+            let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_QUEUE);
+            let (event_tx, event_rx) = tokio_mpsc::channel(EVENT_QUEUE);
+            match thread::Builder::new()
+                .name("aurora-clipboard".into())
+                .spawn(move || clipboard_worker(command_rx, event_tx))
+            {
+                Ok(_) => Self {
+                    commands: Some(command_tx),
+                    events: Some(event_rx),
+                },
+                Err(error) => {
+                    warn!(%error, "clipboard thread failed to start");
+                    Self {
+                        commands: None,
+                        events: None,
+                    }
                 }
             }
         }
@@ -83,6 +96,7 @@ impl ClipboardBridge {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn clipboard_worker(commands: mpsc::Receiver<Command>, events: tokio_mpsc::Sender<String>) {
     let mut clipboard = match arboard::Clipboard::new() {
         Ok(clipboard) => clipboard,

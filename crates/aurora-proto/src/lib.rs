@@ -10,7 +10,7 @@ use snow::{Builder, HandshakeState, TransportState};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// Upper bound for one bincode-encoded control message. File chunks use
 /// 60 KiB payloads, so the envelope needs a little more room than ordinary
 /// pointer/key messages while still fitting inside [`MAX_WIRE_PAYLOAD`].
@@ -289,6 +289,27 @@ pub enum HostMessage {
         generation: u32,
         monitor_id: u32,
         codec: Codec,
+        width: u32,
+        height: u32,
+        timestamp_ms: u64,
+        keyframe: bool,
+        total_len: u32,
+        offset: u32,
+        data: Vec<u8>,
+    },
+    /// Partial-region update: the JPEG payload covers only the `x/y/width`
+    /// `height` rectangle inside a `frame_width` x `frame_height` canvas. The
+    /// controller stitches the decoded patch over its retained canvas instead
+    /// of re-decoding the whole frame. Full frames still use [`Self::FrameChunk`].
+    FrameRect {
+        seq: u64,
+        generation: u32,
+        monitor_id: u32,
+        codec: Codec,
+        frame_width: u32,
+        frame_height: u32,
+        x: u32,
+        y: u32,
         width: u32,
         height: u32,
         timestamp_ms: u64,
@@ -763,11 +784,45 @@ pub struct AssembledFrame {
     pub seq: u64,
     pub monitor_id: u32,
     pub codec: Codec,
+    /// Decoded image width of the payload carried by this frame. For a full
+    /// frame this equals the canvas width; for a partial update it equals
+    /// `rect.width`.
     pub width: u32,
+    /// Decoded image height of the payload carried by this frame.
     pub height: u32,
     pub timestamp_ms: u64,
     pub keyframe: bool,
     pub data: Vec<u8>,
+    /// `None` selects a full-frame payload; `Some` selects a partial update
+    /// whose canvas bounds are `rect.frame_width` x `rect.frame_height`.
+    pub rect: Option<FrameRectInfo>,
+}
+
+impl AssembledFrame {
+    /// A payload that redefines the whole canvas, either because it is a full
+    /// frame or because a partial update happens to cover the entire canvas.
+    pub fn is_full_frame(&self) -> bool {
+        match self.rect {
+            None => true,
+            Some(rect) => {
+                rect.x == 0
+                    && rect.y == 0
+                    && rect.width == rect.frame_width
+                    && rect.height == rect.frame_height
+            }
+        }
+    }
+}
+
+/// Canvas bounds and placement of one partial-region frame payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRectInfo {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug)]
@@ -782,6 +837,7 @@ struct InflightFrame {
     next_offset: usize,
     data: Vec<u8>,
     started_ms: u64,
+    rect: Option<FrameRectInfo>,
 }
 
 impl InflightFrame {
@@ -794,6 +850,7 @@ impl InflightFrame {
         timestamp_ms: u64,
         keyframe: bool,
         total_len: usize,
+        rect: Option<FrameRectInfo>,
     ) -> bool {
         self.monitor_id == monitor_id
             && self.codec == codec
@@ -802,6 +859,7 @@ impl InflightFrame {
             && self.timestamp_ms == timestamp_ms
             && self.keyframe == keyframe
             && self.total_len == total_len
+            && self.rect == rect
     }
 }
 
@@ -820,9 +878,8 @@ impl FrameAssembler {
         message: HostMessage,
         now_ms: u64,
     ) -> Result<Option<AssembledFrame>, ProtoError> {
-        let HostMessage::FrameChunk {
+        let (
             seq,
-            generation: _,
             monitor_id,
             codec,
             width,
@@ -832,9 +889,85 @@ impl FrameAssembler {
             total_len,
             offset,
             data,
-        } = message
-        else {
-            return Err(ProtoError::Protocol("not a frame chunk".into()));
+            rect,
+        ) = match message {
+            HostMessage::FrameChunk {
+                seq,
+                generation: _,
+                monitor_id,
+                codec,
+                width,
+                height,
+                timestamp_ms,
+                keyframe,
+                total_len,
+                offset,
+                data,
+            } => (
+                seq,
+                monitor_id,
+                codec,
+                width,
+                height,
+                timestamp_ms,
+                keyframe,
+                total_len,
+                offset,
+                data,
+                None,
+            ),
+            HostMessage::FrameRect {
+                seq,
+                generation: _,
+                monitor_id,
+                codec,
+                frame_width,
+                frame_height,
+                x,
+                y,
+                width,
+                height,
+                timestamp_ms,
+                keyframe,
+                total_len,
+                offset,
+                data,
+            } => (
+                seq,
+                monitor_id,
+                codec,
+                width,
+                height,
+                timestamp_ms,
+                keyframe,
+                total_len,
+                offset,
+                data,
+                Some(FrameRectInfo {
+                    frame_width,
+                    frame_height,
+                    x,
+                    y,
+                    width,
+                    height,
+                }),
+            ),
+            _ => return Err(ProtoError::Protocol("not a frame payload".into())),
+        };
+        if let Some(rect) = rect {
+            if rect.frame_width == 0
+                || rect.frame_height == 0
+                || rect.width == 0
+                || rect.height == 0
+                || rect.x.saturating_add(rect.width) > rect.frame_width
+                || rect.y.saturating_add(rect.height) > rect.frame_height
+                || width != rect.width
+                || height != rect.height
+            {
+                return Err(ProtoError::Protocol(
+                    "frame rect out of canvas bounds".into(),
+                ));
+            }
         };
         let total_len = total_len as usize;
         if total_len == 0 || total_len > MAX_FRAME_BYTES || data.len() > MAX_FRAME_CHUNK {
@@ -878,6 +1011,7 @@ impl FrameAssembler {
                     // an 8 MiB frame must not reserve 8 MiB immediately.
                     data: Vec::with_capacity(data.len()),
                     started_ms: now_ms,
+                    rect,
                 },
             ));
         }
@@ -895,6 +1029,7 @@ impl FrameAssembler {
             timestamp_ms,
             keyframe,
             total_len,
+            rect,
         ) {
             return Err(ProtoError::Protocol("frame chunk metadata mismatch".into()));
         }
@@ -916,6 +1051,7 @@ impl FrameAssembler {
             timestamp_ms: frame.timestamp_ms,
             keyframe: frame.keyframe,
             data: frame.data,
+            rect: frame.rect,
         }))
     }
 
@@ -1403,6 +1539,99 @@ mod tests {
         assert_eq!(frame.data, b"abcdef");
         assert_eq!(frame.width, 1280);
         assert!(assembler.push(chunk(0, b"zzzzzzz"), 101).is_err());
+    }
+
+    #[test]
+    fn frame_assembler_reassembles_partial_rect_updates() {
+        let mut assembler = FrameAssembler::new();
+        let rect = |offset: u32, data: &[u8]| HostMessage::FrameRect {
+            seq: 11,
+            generation: 0,
+            monitor_id: 1,
+            codec: Codec::Jpeg,
+            frame_width: 1280,
+            frame_height: 720,
+            x: 320,
+            y: 240,
+            width: 128,
+            height: 128,
+            timestamp_ms: 43,
+            keyframe: false,
+            total_len: 6,
+            offset,
+            data: data.to_vec(),
+        };
+        assert!(assembler.push(rect(0, b"abc"), 100).unwrap().is_none());
+        let frame = assembler.push(rect(3, b"def"), 100).unwrap().unwrap();
+        assert_eq!(frame.data, b"abcdef");
+        assert_eq!(frame.width, 128);
+        assert_eq!(frame.height, 128);
+        let info = frame.rect.expect("partial update carries rect info");
+        assert_eq!(info.frame_width, 1280);
+        assert_eq!(info.frame_height, 720);
+        assert_eq!(
+            (info.x, info.y, info.width, info.height),
+            (320, 240, 128, 128)
+        );
+        assert!(!frame.is_full_frame());
+    }
+
+    #[test]
+    fn frame_assembler_rejects_rect_payloads_outside_the_canvas() {
+        let mut assembler = FrameAssembler::new();
+        for (x, y, width, height) in [
+            (1280, 0, 64, 64),
+            (0, 720, 64, 64),
+            (1260, 660, 64, 64),
+            (0, 0, 0, 64),
+            (0, 0, 64, 0),
+        ] {
+            let message = HostMessage::FrameRect {
+                seq: 5,
+                generation: 0,
+                monitor_id: 0,
+                codec: Codec::Jpeg,
+                frame_width: 1280,
+                frame_height: 720,
+                x,
+                y,
+                width,
+                height,
+                timestamp_ms: 0,
+                keyframe: false,
+                total_len: 2,
+                offset: 0,
+                data: vec![0],
+            };
+            assert!(
+                assembler.push(message, 0).is_err(),
+                "rect {x},{y} {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_assembler_treats_full_canvas_rect_as_full_frame() {
+        let mut assembler = FrameAssembler::new();
+        let message = HostMessage::FrameRect {
+            seq: 5,
+            generation: 0,
+            monitor_id: 0,
+            codec: Codec::Jpeg,
+            frame_width: 1280,
+            frame_height: 720,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            timestamp_ms: 0,
+            keyframe: false,
+            total_len: 1,
+            offset: 0,
+            data: vec![0x7E],
+        };
+        let frame = assembler.push(message, 0).unwrap().unwrap();
+        assert!(frame.is_full_frame());
     }
 
     #[test]

@@ -1,5 +1,15 @@
 name: Release Build
 
+# 多端发布矩阵：
+# - windows x64（zip）
+# - macos universal（tar.gz，lipo 合并 x86_64 + aarch64）
+# - linux x64 / arm64 / armv7（tar.gz；arm 用 qemu 容器原生构建，覆盖树莓派、
+#   刷了 Linux 的电视盒子 / NAS / SBC）
+# - android：aurora-client 打包为 controller 端 APK（arm64-v8a + armeabi-v7a，
+#   手机与 Android TV 盒子可安装）
+# - web：relay PWA/浏览器客户端 bundle（iOS Safari「添加到主屏幕」等）
+# - docker：aurora-relay 双架构镜像（linux/amd64 + linux/arm64）+ OCI 归档
+
 on:
   workflow_dispatch:
     inputs:
@@ -10,6 +20,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -72,45 +83,193 @@ jobs:
           name: aurora-macos
           path: dist/aurora-desk-macos-universal.tar.gz
 
-  linux:
+  linux-x64:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev \
-            libgbm-dev libxkbcommon-dev libgtk-3-dev libgl1-mesa-dev \
-            libx11-dev libxi-dev libxcursor-dev libxinerama-dev
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release binaries
-        run: |
-          cargo build --release -p aurora-host --bin aurora-host
-          cargo build --release -p aurora-relay --bin aurora-relay
-          cargo build --release -p aurora-client --bin aurora-client
-          cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
-      - name: Package
-        run: |
-          set -euo pipefail
-          pkg="dist/aurora-desk-linux-x64"
-          mkdir -p "$pkg"
-          cp target/release/aurora-client "$pkg/"
-          cp target/release/aurora-host "$pkg/"
-          cp target/release/aurora-relay "$pkg/"
-          cp target/release/aurora-p2p-server "$pkg/"
-          cp target/release/aurora-p2p-probe "$pkg/"
-          chmod +x "$pkg"/*
-          cp README.md "$pkg/"
-          cp -R docs "$pkg/docs"
-          tar -czf dist/aurora-desk-linux-x64.tar.gz -C dist aurora-desk-linux-x64
+      - name: Build and package (amd64)
+        run: bash scripts/ci-build-linux.sh aurora-desk-linux-x64
       - uses: actions/upload-artifact@v4
         with:
-          name: aurora-linux
+          name: aurora-linux-x64
           path: dist/aurora-desk-linux-x64.tar.gz
 
+  linux-arm64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Build and package (arm64, qemu container)
+        run: |
+          docker run --rm --platform linux/arm64 \
+            -v "$GITHUB_WORKSPACE:/app" -w /app \
+            rust:1.89-bookworm \
+            bash scripts/ci-build-linux.sh aurora-desk-linux-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-linux-arm64
+          path: dist/aurora-desk-linux-arm64.tar.gz
+
+  linux-armv7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Build and package (armv7, qemu container)
+        run: |
+          docker run --rm --platform linux/arm/v7 \
+            -v "$GITHUB_WORKSPACE:/app" -w /app \
+            rust:1.89-bookworm \
+            bash scripts/ci-build-linux.sh aurora-desk-linux-armv7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-linux-armv7
+          path: dist/aurora-desk-linux-armv7.tar.gz
+
+  android:
+    runs-on: ubuntu-latest
+    env:
+      # NDK r26 已在本机 scripts/build-android.ps1 + cargo-apk 0.10.0 验证可用。
+      ANDROID_NDK_VERSION: "26.1.10909125"
+      ANDROID_API_LEVEL: "34"
+      ANDROID_BUILD_TOOLS_VERSION: "34.0.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - name: Install Android SDK, build tools and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0 ndk;26.1.10909125"
+      - name: Configure NDK toolchain
+        run: |
+          # cargo-apk 自动探测 NDK；显式补全 CC/AR/linker 变量以兼容 cc-rs
+          # 构建 ring，min sdk 23 对应 android23 工具链（本机验证同款设置）。
+          NDK="$ANDROID_SDK_ROOT/ndk/$ANDROID_NDK_VERSION"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "ANDROID_NDK_HOME=$NDK"
+            echo "ANDROID_NDK_ROOT=$NDK"
+            echo "CC_aarch64_linux_android=$TOOLCHAIN/aarch64-linux-android23-clang"
+            echo "CC_armv7_linux_androideabi=$TOOLCHAIN/armv7a-linux-androideabi23-clang"
+            echo "AR_aarch64_linux_android=$TOOLCHAIN/llvm-ar"
+            echo "AR_armv7_linux_androideabi=$TOOLCHAIN/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/aarch64-linux-android23-clang"
+            echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$TOOLCHAIN/armv7a-linux-androideabi23-clang"
+          } >> "$GITHUB_ENV"
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --version 0.10.0
+      - name: Generate dev signing keystore
+        run: |
+          # android/aurora-desk.jks 被 *.jks gitignore 排除，CI 每次重新生成；
+          # 正式发布必须替换为私有 release keystore（见 docs/PACKAGING.md）。
+          keytool -genkeypair -v \
+            -keystore crates/aurora-client/android/aurora-desk.jks \
+            -alias aurora -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass aurora-desk-dev -keypass aurora-desk-dev \
+            -dname "CN=Aurora Desk CI"
+      - name: Build viewer APK (arm64-v8a)
+        run: cargo apk build --release --lib -p aurora-client --target aarch64-linux-android
+      - name: Build viewer APK (armeabi-v7a)
+        run: cargo apk build --release --lib -p aurora-client --target armv7-linux-androideabi
+      - name: Collect and checksum APKs
+        run: |
+          set -euo pipefail
+          mkdir -p dist/android
+          cp target/aarch64-linux-android/release/apk/aurora-desk-viewer.apk \
+            dist/android/aurora-desk-viewer-arm64.apk
+          cp target/armv7-linux-androideabi/release/apk/aurora-desk-viewer.apk \
+            dist/android/aurora-desk-viewer-armeabi-v7a.apk
+          sha256sum dist/android/*.apk > dist/android/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-android
+          path: dist/android
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build WASM core
+        run: |
+          cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
+          cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm \
+            crates/aurora-relay/assets/aurora_core.wasm
+      - name: Package PWA bundle
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          (cd crates/aurora-relay && zip -qr ../../dist/aurora-web-mobile.zip assets)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-web
+          path: dist/aurora-web-mobile.zip
+
+  docker:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}/aurora-relay
+          tags: |
+            type=raw,value=${{ inputs.tag }}
+            type=raw,value=latest
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=oci,dest=/tmp/aurora-relay-image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-docker
+          path: /tmp/aurora-relay-image.tar
+
   release:
-    needs: [ windows, macos, linux ]
+    needs:
+      [
+        windows,
+        macos,
+        linux-x64,
+        linux-arm64,
+        linux-armv7,
+        android,
+        web,
+        docker,
+      ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -120,10 +279,12 @@ jobs:
       - name: Generate checksums
         run: |
           cd assets
-          sha256sum * > SHA256SUMS.txt
+          sha256sum $(find . -type f | sort) > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
           name: ${{ inputs.tag }}
           generate_release_notes: true
-          files: assets/*
+          files: |
+            assets/*
+            assets/**/*

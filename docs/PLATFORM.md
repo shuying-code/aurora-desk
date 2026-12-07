@@ -17,9 +17,20 @@
 | macOS 12+ | `xcap`，需「屏幕录制」授权 | `enigo`，需「辅助功能」授权 | 代码路径存在 | 未实机验证 |
 | Linux X11 | `xcap` 代码路径 | `enigo` 代码路径 | 代码路径存在 | 未实机验证 |
 | Linux Wayland | 需 portal，当前未适配 | 通常受限 | 代码路径存在 | 未实机验证 |
-| 浏览器（Chromium / Firefox） | 不采集本机屏幕 | 页面事件经 relay 发给 host 的 `enigo` | `/app` Web | Windows 本机已实测 Chromium 与 Firefox；Safari 未实测 |
+| 浏览器（Chromium / Firefox / Safari) | 不采集本机屏幕 | 页面事件经 relay 发给 host 的 `enigo`；移动端触摸/软键盘 | `/app` Web，可安装 PWA | Chromium 与 Firefox 已实测；iOS Safari/Android Chrome 安装与触摸未实机验收 |
+| Android（手机 / Android TV） | 不支持（被控页隐藏） | 触摸经 egui/winit 走客户端协议 | `aurora-client` APK（arm64-v8a + armeabi-v7a） | 已交叉编译、签名并验证 APK；未真机安装验收 |
+| iOS / iPadOS | 不支持原生 App | 走 Safari 的 `/app` | Web PWA「添加到主屏幕」 | 代码与打包就绪；未实机验收 |
+| Linux ARM（SBC / 刷 Linux 的电视盒子、NAS） | `xcap` 代码路径 | `enigo` 代码路径 | headless host / relay | 有 aarch64/armv7 打包产物；未实机验收 |
 
 `xcap 0.9.11`、`enigo 0.6.1`、`arboard 3.7.0`、`snow 0.10.0` 已在当前锁文件中解析并编译。依赖能编译不等于对应平台采集/注入可用。
+
+多端控制方向的两条现实路线：
+
+- **原生客户端**：`aurora-client` 是控制端（查看并操作被控设备）。Android 手机与 Android TV
+  盒子安装 APK 后即可控制任何被控设备；被控端（采集+注入）目前只在桌面 OS 上提供，Android/iOS
+  原生被控需要平台专属权限接口（MediaProjection / 屏幕录制），未实现。
+- **Web/PWA**：relay 同源托管的 `/app` 已支持可安装 PWA、触摸拖动/长按右键/双指滚轮/捏合缩放
+  与软键盘面板。iOS/iPadOS（Safari）与任何带浏览器的电视盒子是当前唯一可用的客户端形态。
 
 ## Windows 10/11
 
@@ -64,7 +75,7 @@ cargo test --workspace --offline
 cargo fmt --all -- --check
 ```
 
-本次结果：workspace 测试 126/126 全部通过、`cargo fmt --all -- --check` 通过。
+本次结果：workspace 测试 165/165 全部通过、`cargo fmt --all -- --check` 通过。
 
 ## 浏览器（客户端与控制台）
 

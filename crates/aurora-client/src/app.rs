@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "android"))]
 use aurora_host::{HostConfig, HostSession, HostStatus};
 use aurora_proto::{
     generate_password, generate_session_code, KeyEvent, MouseButton, MouseEventKind, QualityUpdate,
@@ -30,6 +31,7 @@ use crate::ui::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Connect,
+    #[cfg(not(target_os = "android"))]
     Share,
     Settings,
 }
@@ -37,6 +39,10 @@ enum Page {
 struct RemoteView {
     texture: Option<egui::TextureHandle>,
     size: [usize; 2],
+    /// Composed RGBA canvas the texture mirrors. Partial updates are blitted
+    /// in here before only their region is re-uploaded to the GPU.
+    canvas: Vec<u8>,
+    canvas_size: Option<[usize; 2]>,
     last_seq: u64,
     last_frame_at: Option<Instant>,
     jpeg_bytes: usize,
@@ -78,6 +84,8 @@ impl Default for RemoteView {
         Self {
             texture: None,
             size: [0, 0],
+            canvas: Vec::new(),
+            canvas_size: None,
             last_seq: 0,
             last_frame_at: None,
             jpeg_bytes: 0,
@@ -88,6 +96,43 @@ impl Default for RemoteView {
             displayed_monitor: None,
             remote_monitors: Vec::new(),
         }
+    }
+}
+
+/// Copies a decoded patch (RGBA8, patch_width x patch_height) into a retained
+/// canvas at the patch's canvas-space offset. Out-of-bounds or undersized
+/// patches are rejected instead of corrupting the canvas.
+fn blit_rgba(
+    canvas: &mut [u8],
+    canvas_size: [usize; 2],
+    x: u32,
+    y: u32,
+    patch_width: u32,
+    patch_height: u32,
+    patch: &[u8],
+) {
+    let [canvas_width, canvas_height] = canvas_size;
+    let (x, y) = (x as usize, y as usize);
+    let (patch_width, patch_height) = (patch_width as usize, patch_height as usize);
+    let row_bytes = patch_width.saturating_mul(4);
+    if patch_width == 0
+        || patch_height == 0
+        || patch.len() < row_bytes.saturating_mul(patch_height)
+        || x.saturating_add(patch_width) > canvas_width
+        || y.saturating_add(patch_height) > canvas_height
+    {
+        log::warn!(
+            "remote patch out of canvas bounds; dropped \
+             (canvas {}x{} patch at {x},{y} size {patch_width}x{patch_height})",
+            canvas_width,
+            canvas_height,
+        );
+        return;
+    }
+    for row in 0..patch_height {
+        let source = row * row_bytes;
+        let target = (y + row) * canvas_width * 4 + x * 4;
+        canvas[target..target + row_bytes].copy_from_slice(&patch[source..source + row_bytes]);
     }
 }
 
@@ -111,7 +156,9 @@ pub struct AuroraApp {
     share_password: String,
     share_running: bool,
     share_message: String,
+    #[cfg(not(target_os = "android"))]
     host_session: Option<HostSession>,
+    #[cfg(not(target_os = "android"))]
     host_status: Option<HostStatus>,
     mask_secrets: bool,
     notices: Vec<NoticeView>,
@@ -173,7 +220,9 @@ impl AuroraApp {
             share_password: generate_password(),
             share_running: false,
             share_message: "启动后，把会话码和密码发给对方。".into(),
+            #[cfg(not(target_os = "android"))]
             host_session: None,
+            #[cfg(not(target_os = "android"))]
             host_status: None,
             mask_secrets: std::env::var_os("AURORA_MASK_SECRETS").is_some(),
             notices: Vec::new(),
@@ -210,6 +259,7 @@ impl AuroraApp {
         app
     }
 
+    #[cfg(not(target_os = "android"))]
     fn poll_host(&mut self) {
         let Some(session) = self.host_session.as_ref() else {
             return;
@@ -230,6 +280,7 @@ impl AuroraApp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn start_host(&mut self) {
         let config = HostConfig {
             relay_url: self.settings.relay_url.clone(),
@@ -273,6 +324,7 @@ impl AuroraApp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn stop_host(&mut self) {
         if let Some(session) = self.host_session.take() {
             session.abort();
@@ -496,20 +548,50 @@ impl AuroraApp {
             if !crate::session::accepts_frame(self.remote.last_seq, frame.seq) {
                 return;
             }
-            let jpeg = Bytes::from(std::mem::take(&mut frame.jpeg));
             self.remote.last_seq = frame.seq;
             self.remote.displayed_monitor = Some(frame.monitor_id);
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [frame.width as usize, frame.height as usize],
-                &frame.rgba,
-            );
-            self.remote.size = [frame.width as usize, frame.height as usize];
+            let canvas_size = [frame.frame_width as usize, frame.frame_height as usize];
+            self.remote.size = canvas_size;
             self.remote.jpeg_bytes = frame.jpeg_bytes;
-            if let Some(texture) = self.remote.texture.as_mut() {
-                texture.set(image, egui::TextureOptions::LINEAR);
-            } else {
-                self.remote.texture =
-                    Some(ctx.load_texture("remote-frame", image, egui::TextureOptions::LINEAR));
+            let full = frame.is_full();
+            let jpeg = full.then(|| Bytes::from(std::mem::take(&mut frame.jpeg)));
+            let needs_base = self.remote.canvas_size != Some(canvas_size);
+            if full || !needs_base {
+                if full || needs_base {
+                    self.remote.canvas.clear();
+                    self.remote.canvas.extend_from_slice(&frame.rgba);
+                    self.remote.canvas_size = Some(canvas_size);
+                    let image =
+                        egui::ColorImage::from_rgba_unmultiplied(canvas_size, &self.remote.canvas);
+                    if let Some(texture) = self.remote.texture.as_mut() {
+                        texture.set(image, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.remote.texture = Some(ctx.load_texture(
+                            "remote-frame",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                } else if let Some(texture) = self.remote.texture.as_mut() {
+                    blit_rgba(
+                        &mut self.remote.canvas,
+                        canvas_size,
+                        frame.x,
+                        frame.y,
+                        frame.width,
+                        frame.height,
+                        &frame.rgba,
+                    );
+                    let patch = egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba,
+                    );
+                    texture.set_partial(
+                        [frame.x as usize, frame.y as usize],
+                        patch,
+                        egui::TextureOptions::LINEAR,
+                    );
+                }
             }
             if let Some(previous) = self.remote.last_frame_at {
                 let delta = frame.received_at.duration_since(previous).as_secs_f32();
@@ -521,13 +603,15 @@ impl AuroraApp {
             self.remote.bandwidth_kbps =
                 self.remote.jpeg_bytes as f32 * 8.0 * self.remote.fps_estimate / 1000.0;
             self.remote.last_frame_at = Some(frame.received_at);
-            self.background_runtime.publish_frame(FramePacket {
-                session_id: frame.session_id,
-                seq: frame.seq,
-                width: frame.width,
-                height: frame.height,
-                jpeg,
-            });
+            if full {
+                self.background_runtime.publish_frame(FramePacket {
+                    session_id: frame.session_id,
+                    seq: frame.seq,
+                    width: frame.frame_width,
+                    height: frame.frame_height,
+                    jpeg: jpeg.expect("full frames keep their jpeg payload"),
+                });
+            }
         }
     }
 
@@ -879,6 +963,7 @@ impl AuroraApp {
         self.settings.clamp();
         self.settings.save();
         self.disconnect();
+        #[cfg(not(target_os = "android"))]
         self.stop_host();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -938,17 +1023,22 @@ impl AuroraApp {
             UiCommand::ToggleWindow => self.toggle_native_window(ctx),
             UiCommand::Quit => self.request_quit(ctx),
             UiCommand::SaveSettings { settings } => self.apply_browser_settings(settings),
-            UiCommand::ShareStart => {
+            UiCommand::ShareStart =>
+            {
+                #[cfg(not(target_os = "android"))]
                 if !self.share_running {
                     self.start_host();
                 }
             }
-            UiCommand::ShareStop => {
+            UiCommand::ShareStop =>
+            {
+                #[cfg(not(target_os = "android"))]
                 if self.share_running {
                     self.stop_host();
                 }
             }
             UiCommand::ShareRegenerate => {
+                #[cfg(not(target_os = "android"))]
                 if self.share_running {
                     self.stop_host();
                 }
@@ -1053,6 +1143,7 @@ impl AuroraApp {
             }
             _ => (String::new(), String::new(), None),
         };
+        #[cfg(not(target_os = "android"))]
         let (share_status, share_peer) = match &self.host_status {
             Some(HostStatus::Starting) => ("starting", String::new()),
             Some(HostStatus::WaitingPeer { .. }) => ("waiting_peer", String::new()),
@@ -1062,6 +1153,8 @@ impl AuroraApp {
             None if self.share_running => ("starting", String::new()),
             None => ("stopped", String::new()),
         };
+        #[cfg(target_os = "android")]
+        let (share_status, share_peer) = ("unsupported", String::new());
         let monitors = self
             .remote
             .remote_monitors
@@ -1250,6 +1343,7 @@ impl AuroraApp {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (page, icon, label) in [
                     (Page::Connect, icons::Icon::Link, "连接远程"),
+                    #[cfg(not(target_os = "android"))]
                     (Page::Share, icons::Icon::Broadcast, "允许被控"),
                     (Page::Settings, icons::Icon::Sliders, "设置"),
                 ] {
@@ -1758,6 +1852,7 @@ impl AuroraApp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn share_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(2.0);
         widgets::section_label(ui, "HOST SESSION · 本机共享");
@@ -3283,6 +3378,7 @@ impl AuroraApp {
     }
 
     #[allow(dead_code)]
+    #[cfg(not(target_os = "android"))]
     fn share_page_legacy(&mut self, ui: &mut egui::Ui) {
         ui.add_space(12.0);
         ui.label(RichText::new("允许远程控制").size(28.0).strong());
@@ -3629,6 +3725,7 @@ impl eframe::App for AuroraApp {
             UiSkin::FrostGlass => self.frost_background.paint(ctx, self.settings.ui_material),
         }
         self.drain_events(ctx);
+        #[cfg(not(target_os = "android"))]
         self.poll_host();
         if let Some(dirty) = self.settings_dirty_since {
             if dirty.elapsed() > Duration::from_millis(700) {
@@ -3672,12 +3769,14 @@ impl eframe::App for AuroraApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.page {
                             Page::Connect => self.connect_page(ui, ctx),
+                            #[cfg(not(target_os = "android"))]
                             Page::Share => self.share_page(ui),
                             Page::Settings => self.settings_page(ui),
                         });
                 } else {
                     match self.page {
                         Page::Connect => self.connect_page(ui, ctx),
+                        #[cfg(not(target_os = "android"))]
                         Page::Share => self.share_page(ui),
                         Page::Settings => self.settings_page(ui),
                     }
@@ -3713,6 +3812,7 @@ impl eframe::App for AuroraApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.disconnect();
+        #[cfg(not(target_os = "android"))]
         self.stop_host();
         self.settings.save();
     }
@@ -3771,6 +3871,7 @@ fn ui_command_name(command: &UiCommand) -> &'static str {
 
 fn initial_page() -> Page {
     match std::env::var("AURORA_START_PAGE").as_deref() {
+        #[cfg(not(target_os = "android"))]
         Ok("share") => Page::Share,
         Ok("settings") => Page::Settings,
         _ => Page::Connect,
@@ -3879,6 +3980,7 @@ fn compact_endpoint(value: &str) -> String {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn code_groups(code: &str) -> Vec<String> {
     let parts: Vec<&str> = code.split('-').filter(|part| !part.is_empty()).collect();
     if parts.len() == 3 {
@@ -3900,6 +4002,7 @@ fn code_groups(code: &str) -> Vec<String> {
     groups
 }
 
+#[cfg(not(target_os = "android"))]
 fn paint_path_visual(ui: &mut egui::Ui, active: bool) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::hover());

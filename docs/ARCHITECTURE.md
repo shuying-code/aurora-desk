@@ -8,12 +8,12 @@
 | --- | --- | --- | --- |
 | `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、代际去重、路径净化、常量 | 已实现，22 个测试 |
 | `aurora-file` | library | 文件接收/发送状态机：安全文件名、临时文件、长度与 SHA-256 校验、原子改名、共享目录扫描、单遍摘要与磁盘配额 | 已实现，11 个测试；relay 回环双向文件 smoke 通过 |
-| `aurora-relay` | binary | WebSocket 房间、密文转发、按字节/按房间/按来源 IP 限流、背压、房间清理；管理员登录、受保护在线成员快照、浏览器远控入口；可选内嵌 UDP rendezvous | 已实现，23 个测试，含真实 WebSocket、管理员 Cookie/限流/登录态、在线成员与 Secure Cookie、`/health` P2P 字段、同源 HTML/CSS/JS/WASM 资源与公开状态泄漏检查 |
+| `aurora-relay` | binary | WebSocket 房间、密文转发、按字节/按房间/按来源 IP 限流、背压、房间清理；管理员登录、受保护在线成员快照、浏览器远控入口；可选内嵌 UDP rendezvous | 已实现，24 个测试，含真实 WebSocket、管理员 Cookie/限流/登录态、在线成员与 Secure Cookie、`/health` P2P 字段、同源 HTML/CSS/JS/WASM/PWA 资源与公开状态泄漏检查 |
 | `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-server` / `aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
 | `aurora-clipboard` | library | 独立阻塞线程上的文本剪贴板桥接 | 已实现，1 个测试；待双机实机验收 |
-| `aurora-host` | library + binary | xcap 采集、JPEG、输入注入、HostSession、P2P 帧发送与 relay 回退、CLI | 已实现，17 个测试；Windows 真实回环验证 |
-| `aurora-client` | library + GUI + smoke | controller session、P2P 帧接收与回退、egui 三页 GUI、`aurora-smoke` | 已实现，30 个测试；GUI 与真实 P2P 帧验证 |
-| `aurora-web-core` | library（wasm32） | 复用 `aurora-proto` 的 Noise/Argon2id/bincode/FrameGate/FrameAssembler，导出裸 C ABI 供 `/app` 的 JS 调用 | 已实现，3 个测试；原生测试与 WASM 固定向量一致，Edge/Firefox 真实客户端均收到 JPEG 帧 |
+| `aurora-host` | library + binary | xcap 采集、SIMD 下载（`fast_image_resize`）、瓦片脏矩形检测、局部帧 JPEG 编码、输入注入、HostSession、P2P 帧发送与 relay 回退、CLI | 已实现，30 个测试（lib 25 + main 5）；Windows 真实回环验证 |
+| `aurora-client` | library + GUI + smoke | controller session、整帧/局部帧接收、画布合成与局部纹理上传、zune-jpeg 快速解码、P2P 回退、egui 三页 GUI、`aurora-smoke`；Android APK 控制端 | 已实现，38 个测试；GUI 与真实 P2P 帧验证 |
+| `aurora-web-core` | library（wasm32） | 复用 `aurora-proto` 的 Noise/Argon2id/bincode/FrameGate/FrameAssembler（含 FrameRect 局部帧），导出裸 C ABI 供 `/app` 的 JS 调用 | 已实现，3 个测试；原生测试与 WASM 固定向量一致，Edge/Firefox 真实客户端均收到 JPEG 帧 |
 
 依赖方向：
 
@@ -57,7 +57,8 @@ flowchart LR
 
 - `HostSession::start_on` 在调用方 runtime 上启动 host 任务，GUI 可直接复用。
 - 网络任务负责 relay JSON、Noise、控制消息和帧分片发送。
-- 采集在独立阻塞线程中运行，通过容量为 2 的有界 `mpsc` channel 把 JPEG 事件交给网络任务。
+- 采集与编码两级流水线（独立阻塞线程）：采集线程做静屏快检、投递分辨率缩放与 64×64 瓦片脏矩形检测，编码线程只裁切/编码变化矩形或整帧；两级之间用 `latest` 通道替换最新待编码帧，队列满时丢弃旧帧形成背压。
+- 键鼠注入成功后通过 `watch` nudge 立即唤醒采集（25 ms 节流），交互延迟不再受帧间隔上限约束；`RequestKeyframe` 与 P2P 路径切换则强制整帧重同步。
 - 质量/显示器设置通过 `watch` channel 下发到采集线程。
 - 输入注入串行处理；测试验证使用真实 Windows 输入状态，而不是仅记录事件。
 - 等待 controller 时每 30 秒发送 relay 保活 ping；连接失败后最多重试 5 次，退避上限 30 秒。
@@ -69,6 +70,7 @@ flowchart LR
 
 - GUI 线程运行 `eframe/egui`。
 - 网络、Noise、帧重组与 JPEG 解码在 Tokio runtime 中运行。
+- 桌面 GUI 保留远端整幅 RGBA 画布：局部帧只解码补丁、blit 进画布并用 `TextureHandle::set_partial` 上传补丁区域；全帧才整体重建纹理。
 - controller 通过有界 channel 接收命令、发送事件。
 - 输入在 GUI 画面区域捕获，转换为归一化坐标和 `ControlMessage`。
 - `aurora-smoke` 复用 `ControllerSession`，但用命令行参数连接并验证真实帧/输入，不启动 GUI。
@@ -83,7 +85,7 @@ flowchart LR
 - relay 设置 `AURORA_P2P_BIND` 时会在同一进程启动该服务；`/health` 增加 `p2p.enabled/rooms/max_rooms/probes/rejected/rate_limited`。未设置时行为与原 relay 一致。
 - 打洞成功后，`aurora-p2p::data` 把同一个已打洞 UDP socket 直接交给 Quinn（不重新绑定端口），建立一条 QUIC 双向流；屏幕帧分片经 QUIC 可靠有序流发送。QUIC 负责重传、拥塞控制、路径 MTU 发现和 keep-alive，应用层不再手写 UDP 重传协议。
 - 每一条 P2P 应用消息仍在 QUIC 之上再套一层 Noise transport：使用 `Noise_XXpsk3` 以相同密码/会话码完成双向认证，握手 prologue 为 `aurora-p2p-data/v1/` + `session_id`。`session_id` 由会话码、client token、host token 经 SHA-256 派生，两个 token 只通过 relay 的 Noise 会话交换，因此旧会话、旁路 UDP 注入或错误 session id 都不能通过 P2P Noise 握手。
-- P2P 只承载 host→controller 的 `FrameChunk` 与 `P2pHeartbeat`；控制消息（键鼠、画质、剪贴板等）始终走 relay 的可靠有序 Noise 通道。relay 控制面不会因为 P2P 建立而关闭。
+- P2P 只承载 host→controller 的 `FrameChunk`/`FrameRect` 与 `P2pHeartbeat`；控制消息（键鼠、画质、剪贴板等）始终走 relay 的可靠有序 Noise 通道。relay 控制面不会因为 P2P 建立而关闭。
 - QUIC 使用仓库内置的静态自签 TLS 证书（`crates/aurora-p2p/certs/`，私钥会随 `include_bytes!` 编译进库）。该证书**不是信任锚**，客户端明确跳过证书链/主机名校验；真正的身份认证、消息机密性和完整性来自内层 Noise。不要把 P2P 描述为“证书校验通过”或“PKI 认证”。
 - `accept_host` 只接受来源地址与 rendezvous peer 一致的 QUIC 连接；来源不匹配的连接会被忽略并继续等待，避免先到的扫描连接造成拒绝服务。
 
@@ -133,12 +135,12 @@ sequenceDiagram
     C->>H: Hello
     H->>C: Welcome
     C->>H: SetQuality + RequestKeyframe
-    H->>C: FrameChunk(0..n) over relay
+    H->>C: FrameChunk / FrameRect (0..n) over relay
     C->>H: P2pRequest (relay Noise)
     H->>P: rendezvous / punch
     C->>P: rendezvous / punch
     H<<->>C: QUIC over punched UDP + inner Noise
-    H->>C: FrameChunk(generation>0) over P2P
+    H->>C: FrameChunk / FrameRect (generation>0) over P2P
     C->>H: P2pAck (relay Noise)
     C->>H: PointerMove / Key / MouseButton (relay Noise)
 ```
@@ -163,17 +165,16 @@ sequenceDiagram
 - 按 `max_width` 等比例缩放，JPEG 默认质量 72。
 - `2026-12-04` 本轮验证显示器 `3840×2160`、`scale_factor=1.5`；常规回环输出 `1280×720`，P2P smoke 输出 `1600×900`。
 - 采集在线程中运行，使用有界 channel；队列满时阻塞采集线程形成背压，避免无限内存增长。
+- `2026-12-07` 起输出为变化区域差分：64×64 瓦片外接矩形经 `FrameRect` 更新（面积 >65% 退化整帧，每 24 个局部帧全帧重同步），静止画面零视频流量；同轮回环实测光标活动期间补丁多为 `128×128`~`512×384`。
 
 未实现：
 
-- 自适应码率/分辨率/帧率；当前只有手动 `SetQuality`。
-- tile 或变化区域差分；当前每帧整帧 JPEG。
 - 多屏实机验收（只有 1 台显示器）。
 
 ## 5. 帧分片与重组
 
 - host 为每帧分配递增 `seq`。
-- JPEG 按 `MAX_FRAME_CHUNK = 60 KiB` 切片，每片是一条 `HostMessage::FrameChunk`。
+- JPEG 按 `MAX_FRAME_CHUNK = 60 KiB` 切片；整帧每片是一条 `HostMessage::FrameChunk`，局部更新每片是一条 `HostMessage::FrameRect`（携带画布尺寸与补丁矩形）。
 - 每片带 `generation`：`0` 表示纯 relay；P2P 激活或每次回退后递增。relay 与 P2P 共用同一序号空间。
 - relay 路径上，每片经 relay Noise 加密后作为一条 `payload`；P2P 路径上，每片先 bincode 编码，再经 P2P Noise transport 加密，然后写入 QUIC 双向流。
 - controller 使用 `FrameAssembler` 重组；拒绝乱序、越界，最多保留 4 个 inflight 帧。

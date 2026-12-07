@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 aurora-proto = { path = "../aurora-proto" }
-arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 tokio.workspace = true
 tracing.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }

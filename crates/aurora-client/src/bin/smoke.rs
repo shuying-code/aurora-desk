@@ -23,10 +23,20 @@ fn cursor_position() -> Result<(i32, i32), String> {
     Ok((point.x, point.y))
 }
 
+#[cfg(not(windows))]
+fn cursor_position() -> Result<(i32, i32), String> {
+    Ok((0, 0))
+}
+
 #[cfg(windows)]
 fn key_is_down(vk: i32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     ((unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000) != 0
+}
+
+#[cfg(not(windows))]
+fn key_is_down(_vk: i32) -> bool {
+    false
 }
 
 #[derive(Debug)]
@@ -45,6 +55,7 @@ struct Args {
     upload: Option<PathBuf>,
     download: Option<String>,
     download_dir: PathBuf,
+    hold: Option<Duration>,
 }
 
 impl Args {
@@ -65,6 +76,7 @@ impl Args {
         let mut require_p2p = std::env::var_os("AURORA_REQUIRE_P2P").is_some();
         let mut upload = None;
         let mut download = None;
+        let mut hold = None;
         let mut download_dir = std::env::var_os("AURORA_DOWNLOAD_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(aurora_file::default_download_dir);
@@ -96,6 +108,12 @@ impl Args {
                 "--upload" => upload = Some(PathBuf::from(value("--upload")?)),
                 "--download" => download = Some(value("--download")?),
                 "--download-dir" => download_dir = PathBuf::from(value("--download-dir")?),
+                "--hold" => {
+                    let secs = value("--hold")?
+                        .parse::<u64>()
+                        .map_err(|_| "--hold 必须是秒数".to_string())?;
+                    hold = Some(Duration::from_secs(secs.min(300)));
+                }
                 "--timeout" => {
                     let secs = value("--timeout")?
                         .parse::<u64>()
@@ -146,6 +164,7 @@ impl Args {
             upload,
             download,
             download_dir,
+            hold,
         })
     }
 }
@@ -477,6 +496,61 @@ async fn run() -> Result<(), String> {
             hex::encode(actual_sha),
             path.display()
         );
+    }
+
+    if let Some(hold) = args.hold {
+        // Interactive observation window: jiggle the pointer around the
+        // screen center while the session stays alive. This exercises the
+        // host's input-driven capture and, on recent hosts, the
+        // partial-region frame path that only ships the dirty tiles.
+        let monitor_id = frame.monitor_id;
+        let hold_deadline = Instant::now() + hold;
+        let mut step = 0_f64;
+        let mut observed = Vec::new();
+        while Instant::now() < hold_deadline {
+            step += 1.0;
+            session
+                .commands
+                .send(ControllerCommand::PointerMove {
+                    monitor_id,
+                    x: (0.50 + (step * 0.9).sin() * 0.04).clamp(0.0, 1.0),
+                    y: (0.50 + (step * 0.7).cos() * 0.04).clamp(0.0, 1.0),
+                })
+                .await
+                .map_err(|_| "hold 阶段发送鼠标移动失败".to_string())?;
+            while let Ok(event) = session.events.try_recv() {
+                match event {
+                    ControllerEvent::Status(ControllerStatus::Stopped(reason))
+                    | ControllerEvent::Status(ControllerStatus::AuthFailed(reason)) => {
+                        return Err(format!("hold 阶段会话终止: {reason}"));
+                    }
+                    ControllerEvent::Frame(remote) => {
+                        // Buffer instead of printing: console output would
+                        // repaint the shared screen and poison the
+                        // partial-region measurements with real dirt.
+                        observed.push((
+                            remote.seq,
+                            remote.frame_width,
+                            remote.frame_height,
+                            remote.x,
+                            remote.y,
+                            remote.width,
+                            remote.height,
+                            remote.is_full(),
+                        ));
+                        let _ = remote;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(160)).await;
+        }
+        for (seq, fw, fh, x, y, w, h, full) in observed {
+            println!(
+                "hold frame seq={seq} canvas={fw}x{fh} patch=({x},{y}) {w}x{h} {}",
+                if full { "full" } else { "partial" }
+            );
+        }
     }
 
     session.stop();

@@ -12,19 +12,23 @@ path = "src/main.rs"
 name = "aurora-smoke"
 path = "src/bin/smoke.rs"
 
+[lib]
+name = "aurora_client"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 aurora-clipboard = { path = "../aurora-clipboard" }
 aurora-file = { path = "../aurora-file" }
 aurora-net = { path = "../aurora-net" }
 aurora-p2p = { path = "../aurora-p2p" }
 aurora-proto = { path = "../aurora-proto" }
-aurora-host = { path = "../aurora-host" }
 anyhow.workspace = true
 async-trait = "0.1"
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
-eframe.workspace = true
+eframe = { workspace = true, features = ["android-native-activity"] }
 egui.workspace = true
 env_logger.workspace = true
 futures-util.workspace = true
@@ -39,6 +43,13 @@ sha2.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 zeroize.workspace = true
+zune-jpeg = "0.4.14"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+aurora-host = { path = "../aurora-host" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -54,4 +65,28 @@ windows-sys = { version = "0.59", features = [
 [features]
 default = []
 screenshot = ["eframe/__screenshot"]
+
+[package.metadata.android]
+apk_name = "aurora-desk-viewer"
+build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
+resources = "android/res"
+package = "io.auroradesk.viewer"
+
+[package.metadata.android.sdk]
+min_sdk_version = 23
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Aurora Desk"
+icon = "@mipmap/ic_launcher"
+
+[package.metadata.android.application.activity]
+config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|layoutDirection|locale|touchscreen|colorMode"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[package.metadata.android.signing.release]
+path = "android/aurora-desk.jks"
+keystore_password = "aurora-desk-dev"
 

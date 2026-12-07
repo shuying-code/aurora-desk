@@ -21,6 +21,7 @@ bytes.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 enigo.workspace = true
 env_logger.workspace = true
+fast_image_resize = "6"
 futures-util.workspace = true
 image.workspace = true
 log.workspace = true

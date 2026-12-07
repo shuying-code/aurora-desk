@@ -46,9 +46,12 @@ const MAX_PAYLOAD_BYTES: usize = MAX_WIRE_PAYLOAD + 16;
 const RATE_BYTES_PER_SECOND: f64 = 16.0 * 1024.0 * 1024.0;
 const RATE_BYTE_BURST: f64 = 24.0 * 1024.0 * 1024.0;
 // Keep relay buffering bounded so a slow client cannot accumulate hundreds of
-// encrypted frame chunks in memory. Backpressure is preferable to queueing
-// seconds of stale screen data.
-const OUTBOUND_QUEUE: usize = 3;
+// encrypted frame chunks in memory. A short queue (~0.8s of video at 20 fps
+// worst-case, never exceeding 16 x ~65 KiB per peer) absorbs transient TCP
+// stalls as brief, recoverable latency instead of relay-forced frame drops;
+// beyond this limit the sender's socket stops being read, so backpressure
+// still applies instead of queueing seconds of stale screen data.
+const OUTBOUND_QUEUE: usize = 16;
 const JOIN_ATTEMPTS_WINDOW: Duration = Duration::from_secs(60);
 const JOIN_ATTEMPTS_LIMIT: usize = 10;
 // Per-source-IP abuse controls. A single public NAT can legitimately host a
@@ -161,6 +164,8 @@ struct AppState {
     trust_proxy: bool,
     p2p: Option<RendezvousServer>,
     admin: AdminAuth,
+    rate_limit_bps: f64,
+    rate_burst_bytes: f64,
     /// Extra browser origins allowed to open `/ws`. Empty keeps the secure
     /// same-origin default for `/app`; native clients send no Origin header.
     allowed_origins: Vec<String>,
@@ -169,7 +174,15 @@ struct AppState {
 impl AppState {
     #[cfg(test)]
     fn new(max_rooms: usize) -> Self {
-        Self::build(max_rooms, false, None, AdminAuth::disabled(), Vec::new())
+        Self::build(
+            max_rooms,
+            false,
+            None,
+            AdminAuth::disabled(),
+            Vec::new(),
+            RATE_BYTES_PER_SECOND,
+            RATE_BYTE_BURST,
+        )
     }
 
     #[cfg(test)]
@@ -188,12 +201,22 @@ impl AppState {
             p2p,
             admin,
             allowed_origins_from_env(),
+            env_positive_number("AURORA_RELAY_RATE_LIMIT_BPS").unwrap_or(RATE_BYTES_PER_SECOND),
+            env_positive_number("AURORA_RELAY_RATE_BURST_BYTES").unwrap_or(RATE_BYTE_BURST),
         )
     }
 
     #[cfg(test)]
     fn with_admin(max_rooms: usize, admin: AdminAuth) -> Self {
-        Self::build(max_rooms, false, None, admin, Vec::new())
+        Self::build(
+            max_rooms,
+            false,
+            None,
+            admin,
+            Vec::new(),
+            RATE_BYTES_PER_SECOND,
+            RATE_BYTE_BURST,
+        )
     }
 
     fn build(
@@ -202,6 +225,8 @@ impl AppState {
         p2p: Option<RendezvousServer>,
         admin: AdminAuth,
         allowed_origins: Vec<String>,
+        rate_limit_bps: f64,
+        rate_burst_bytes: f64,
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(RelayState::new(max_rooms))),
@@ -209,8 +234,26 @@ impl AppState {
             p2p,
             admin,
             allowed_origins,
+            rate_limit_bps,
+            rate_burst_bytes,
         }
     }
+}
+
+/// Parses a strictly positive finite number from an environment variable;
+/// `None` keeps the built-in default. A present-but-invalid value is reported
+/// by the caller so operators notice configuration mistakes.
+fn env_positive_number(name: &str) -> Option<f64> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+fn env_set_nonempty(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
 #[tokio::main]
@@ -238,6 +281,16 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(MAX_ROOMS_DEFAULT);
+    if env_set_nonempty("AURORA_RELAY_RATE_LIMIT_BPS")
+        && env_positive_number("AURORA_RELAY_RATE_LIMIT_BPS").is_none()
+    {
+        warn!("AURORA_RELAY_RATE_LIMIT_BPS is set but not a positive number of bytes per second; using the default");
+    }
+    if env_set_nonempty("AURORA_RELAY_RATE_BURST_BYTES")
+        && env_positive_number("AURORA_RELAY_RATE_BURST_BYTES").is_none()
+    {
+        warn!("AURORA_RELAY_RATE_BURST_BYTES is set but not a positive number of bytes; using the default");
+    }
     let admin = load_admin_auth()?;
     if admin.is_enabled() {
         info!("administrator console authentication enabled");
@@ -327,6 +380,10 @@ fn router(state: AppState) -> Router {
         .route("/api/admin/logout", post(admin_logout))
         .route("/api/admin/overview", get(admin_overview))
         .route("/assets/{name}", get(asset))
+        .route("/assets/icons/{name}", get(icon))
+        .route("/manifest.webmanifest", get(web_manifest))
+        .route("/sw.js", get(service_worker))
+        .route("/favicon.ico", get(favicon))
         .route("/health", get(health))
         .route("/ws", get(ws_handler))
         .layer(DefaultBodyLimit::max(8 * 1024))
@@ -355,6 +412,12 @@ const APP_HTML: &str = include_str!("../assets/app.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const APP_CSS: &str = include_str!("../assets/app.css");
 const WEB_CORE_WASM: &[u8] = include_bytes!("../assets/aurora_core.wasm");
+const APP_MANIFEST: &str = include_str!("../assets/manifest.webmanifest");
+const SERVICE_WORKER_JS: &str = include_str!("../assets/sw.js");
+const ICON_192: &[u8] = include_bytes!("../assets/icons/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../assets/icons/icon-512.png");
+const ICON_MASKABLE_512: &[u8] = include_bytes!("../assets/icons/icon-maskable-512.png");
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../assets/icons/apple-touch-icon-180.png");
 
 async fn admin_page() -> Response {
     html_response(ADMIN_HTML)
@@ -416,6 +479,47 @@ async fn asset(
         HeaderValue::from_static("no-cache, no-store, must-revalidate"),
     );
     Ok((headers, body).into_response())
+}
+
+async fn web_manifest() -> Response {
+    static_response(
+        "application/manifest+json; charset=utf-8",
+        APP_MANIFEST.as_bytes(),
+    )
+}
+
+async fn service_worker() -> Response {
+    static_response(
+        "text/javascript; charset=utf-8",
+        SERVICE_WORKER_JS.as_bytes(),
+    )
+}
+
+async fn favicon() -> Response {
+    static_response("image/png", ICON_192)
+}
+
+async fn icon(
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Result<Response, StatusCode> {
+    let body: &'static [u8] = match name.as_str() {
+        "icon-192.png" => ICON_192,
+        "icon-512.png" => ICON_512,
+        "icon-maskable-512.png" => ICON_MASKABLE_512,
+        "apple-touch-icon-180.png" => APPLE_TOUCH_ICON,
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    Ok(static_response("image/png", body))
+}
+
+fn static_response(content_type: &'static str, body: &'static [u8]) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+    );
+    (headers, body).into_response()
 }
 
 #[derive(Serialize)]
@@ -1178,7 +1282,7 @@ async fn run_peer(
     tx: &mpsc::Sender<PeerOutbound>,
     receiver: &mut futures_util::stream::SplitStream<WebSocket>,
 ) -> anyhow::Result<()> {
-    let mut limiter = RateLimiter::new(RATE_BYTE_BURST, RATE_BYTES_PER_SECOND);
+    let mut limiter = RateLimiter::new(state.rate_burst_bytes, state.rate_limit_bps);
     loop {
         let message = match next_peer_message(receiver, Duration::from_secs(120)).await {
             Ok(message) => message,
@@ -2095,6 +2199,91 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn pwa_manifest_service_worker_and_icons_are_served_same_origin() {
+        let (addr, server) = spawn_http_server(AppState::new(4)).await;
+
+        let manifest = reqwest::get(format!("http://{addr}/manifest.webmanifest"))
+            .await
+            .unwrap();
+        assert_eq!(manifest.status(), StatusCode::OK);
+        assert!(manifest
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("application/manifest+json"));
+        let manifest: serde_json::Value = manifest.json().await.unwrap();
+        assert_eq!(manifest["name"], "Aurora Desk");
+        assert_eq!(manifest["start_url"], "/app");
+        assert_eq!(manifest["display"], "standalone");
+        let icons = manifest["icons"].as_array().expect("icons is an array");
+        assert!(icons.len() >= 2);
+        assert!(icons.iter().any(|entry| entry["purpose"] == "maskable"));
+
+        let worker = reqwest::get(format!("http://{addr}/sw.js")).await.unwrap();
+        assert_eq!(worker.status(), StatusCode::OK);
+        assert!(worker
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .starts_with("text/javascript"));
+        let worker = worker.text().await.unwrap();
+        assert!(worker.contains("aurora-web-v1"));
+        assert!(worker.contains("/app"));
+        assert!(worker.contains("/assets/aurora_core.wasm"));
+
+        for name in [
+            "icon-192.png",
+            "icon-512.png",
+            "icon-maskable-512.png",
+            "apple-touch-icon-180.png",
+        ] {
+            let response = reqwest::get(format!("http://{addr}/assets/icons/{name}"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "icon {name}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("image/png"),
+                "content type for icon {name}",
+            );
+            let bytes = response.bytes().await.unwrap();
+            assert_eq!(&bytes[..4], b"\x89PNG", "PNG magic for icon {name}");
+        }
+
+        let unknown = reqwest::get(format!("http://{addr}/assets/icons/unknown.png"))
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        let favicon = reqwest::get(format!("http://{addr}/favicon.ico"))
+            .await
+            .unwrap();
+        assert_eq!(favicon.status(), StatusCode::OK);
+        assert_eq!(
+            favicon
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("image/png"),
+        );
+
+        let app = reqwest::get(format!("http://{addr}/app")).await.unwrap();
+        let html = app.text().await.unwrap();
+        assert!(html.contains("manifest.webmanifest"));
+        assert!(html.contains("apple-mobile-web-app-capable"));
+        assert!(html.contains("apple-touch-icon"));
+        assert!(html.contains("kb-button"));
+        assert!(html.contains("touch-hints"));
+
+        server.abort();
+    }
+
     #[test]
     fn browser_websocket_origins_are_same_origin_unless_allowlisted() {
         let mut headers = HeaderMap::new();
@@ -2354,7 +2543,15 @@ mod tests {
     #[tokio::test]
     async fn admin_cookie_is_marked_secure_only_for_trusted_https_proxy() {
         let admin = AdminAuth::enabled("operator".into(), "correct horse battery staple".into());
-        let state = AppState::build(4, true, None, admin, Vec::new());
+        let state = AppState::build(
+            4,
+            true,
+            None,
+            admin,
+            Vec::new(),
+            RATE_BYTES_PER_SECOND,
+            RATE_BYTE_BURST,
+        );
         let (addr, server) = spawn_http_server(state).await;
         let client = reqwest::Client::new();
         let response = client

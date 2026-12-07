@@ -3,12 +3,19 @@ use std::time::{Duration, Instant};
 use aurora_proto::QualityUpdate;
 
 const PRESSURE_WINDOW: Duration = Duration::from_secs(1);
-const RECOVERY_INTERVAL: Duration = Duration::from_secs(6);
+/// Two slow capture/encode ticks reported within this window trigger one
+/// quality step down.
+const PRODUCE_WINDOW: Duration = Duration::from_secs(2);
+/// Any adaptation step is spaced by this minimum interval so the send-pressure
+/// and produce-pressure paths cannot double-escalate at the same moment.
+const CHANGE_STEP: Duration = Duration::from_millis(500);
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_LEVEL: u8 = 3;
 
 pub(crate) struct AdaptiveVideo {
     level: u8,
     last_replaced: Option<Instant>,
+    last_slow: Option<Instant>,
     last_change: Instant,
 }
 
@@ -17,6 +24,7 @@ impl AdaptiveVideo {
         Self {
             level: 0,
             last_replaced: None,
+            last_slow: None,
             last_change: now,
         }
     }
@@ -27,7 +35,7 @@ impl AdaptiveVideo {
         if replaced {
             let previous = self.last_replaced.replace(now);
             if self.level < MAX_LEVEL
-                && now.duration_since(self.last_change) >= PRESSURE_WINDOW
+                && now.duration_since(self.last_change) >= CHANGE_STEP
                 && previous.is_some_and(|at| now.duration_since(at) <= PRESSURE_WINDOW)
             {
                 self.level += 1;
@@ -36,6 +44,39 @@ impl AdaptiveVideo {
             }
         } else if self.level > 0
             && now.duration_since(self.last_change) >= RECOVERY_INTERVAL
+            && self
+                .last_replaced
+                .is_none_or(|at| now.duration_since(at) >= RECOVERY_INTERVAL)
+            && self
+                .last_slow
+                .is_none_or(|at| now.duration_since(at) >= RECOVERY_INTERVAL)
+        {
+            self.level -= 1;
+            self.last_change = now;
+            return true;
+        }
+        false
+    }
+
+    /// Two slow produce ticks close together indicate that capture and/or
+    /// JPEG encoding cannot keep up with the target frame rate. Recovery is
+    /// shared with [`Self::observe`]: sustained headroom on every signal.
+    pub(crate) fn observe_produce(&mut self, slow: bool, now: Instant) -> bool {
+        if slow {
+            let previous = self.last_slow.replace(now);
+            if self.level < MAX_LEVEL
+                && now.duration_since(self.last_change) >= CHANGE_STEP
+                && previous.is_some_and(|at| now.duration_since(at) <= PRODUCE_WINDOW)
+            {
+                self.level += 1;
+                self.last_change = now;
+                return true;
+            }
+        } else if self.level > 0
+            && now.duration_since(self.last_change) >= RECOVERY_INTERVAL
+            && self
+                .last_slow
+                .is_none_or(|at| now.duration_since(at) >= RECOVERY_INTERVAL)
             && self
                 .last_replaced
                 .is_none_or(|at| now.duration_since(at) >= RECOVERY_INTERVAL)
@@ -79,8 +120,26 @@ mod tests {
         assert!(reduced.target_fps < preferred.target_fps);
         assert!(reduced.quality < preferred.quality);
         assert_eq!(reduced.monitor_id, preferred.monitor_id);
-        assert!(!video.observe(false, start + Duration::from_secs(7)));
-        assert!(video.observe(false, start + Duration::from_secs(8)));
+        assert!(!video.observe(false, start + Duration::from_millis(5500)));
+        assert!(video.observe(false, start + Duration::from_millis(7000)));
+        assert_eq!(video.settings(&preferred), preferred);
+    }
+
+    #[test]
+    fn sustained_slow_produce_reduces_video_and_fast_produce_recovers() {
+        let start = Instant::now();
+        let mut video = AdaptiveVideo::new(start);
+        let preferred = QualityUpdate {
+            monitor_id: Some(2),
+            ..QualityUpdate::default()
+        };
+        assert!(!video.observe_produce(true, start + Duration::from_secs(1)));
+        assert!(video.observe_produce(true, start + Duration::from_millis(1500)));
+        let reduced = video.settings(&preferred);
+        assert!(reduced.max_width < preferred.max_width);
+        assert!(reduced.target_fps < preferred.target_fps);
+        assert!(reduced.quality < preferred.quality);
+        assert!(video.observe_produce(false, start + Duration::from_millis(7000)));
         assert_eq!(video.settings(&preferred), preferred);
     }
 }
