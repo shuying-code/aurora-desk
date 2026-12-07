@@ -8,8 +8,13 @@ set -euo pipefail
 pkg="${1:-aurora-desk-linux-$(uname -m)}"
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends \
+# GitHub 托管 runner 上的普通用户对 apt 锁无写权限，需要 sudo；qemu 容器内是 root
+APT="apt-get"
+if [ "$(id -u)" -ne 0 ]; then
+    APT="sudo apt-get"
+fi
+$APT update
+$APT install -y --no-install-recommends \
     ca-certificates \
     pkg-config \
     libxcb1-dev \
