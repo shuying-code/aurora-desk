@@ -4,19 +4,16 @@ use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, time};
 use tokio_tungstenite::{
     client_async_tls_with_config,
     tungstenite::{
-        client::IntoClientRequest,
-        handshake::client::{Request, Response},
-        protocol::WebSocketConfig,
-        Message,
+        client::IntoClientRequest, handshake::client::Request, protocol::WebSocketConfig, Message,
     },
     MaybeTlsStream, WebSocketStream,
 };
@@ -30,12 +27,12 @@ const TIE_WINDOW_MS: u64 = 8;
 const STICKY_MARGIN_MS: u64 = 30;
 /// ... and by at least this relative margin.
 const STICKY_MARGIN_PCT: u64 = 35;
-/// Per-attempt wall clock shared by one family's sequential candidates.
+/// Bound a TCP attempt and reserve time for any remaining candidate addresses.
 const PER_ADDR_WINDOW: Duration = Duration::from_secs(2);
-/// Budget reserved for the two RTT pings after the connect race.
+/// Maximum wait for a WebSocket pong.
 const PING_BUDGET: Duration = Duration::from_millis(1_300);
-/// Race window for the two families inside the overall connect budget.
-const RACE_BUDGET_CAP: Duration = Duration::from_secs(6);
+/// Time to collect the other family's RTT after a verified route is ready.
+const COMPARISON_WINDOW: Duration = Duration::from_secs(1);
 /// How long a measured family preference stays valid.
 const MEMO_TTL: Duration = Duration::from_secs(600);
 /// Minimum time between two preference flips (anti-flap cooldown).
@@ -187,31 +184,32 @@ impl RelayEndpoint {
         config: Option<WebSocketConfig>,
         budget: Duration,
     ) -> Option<u64> {
-        let request = self.request(None).ok()?;
-        let addrs = resolve_family(&self.host, self.port, family).await?;
-        for addr in addrs {
-            if let Some((mut ws, _)) =
-                connect_addr(request.clone(), config.clone(), addr, budget).await
-            {
-                if let Some(rtt) = measure_ping(&mut ws, budget).await {
-                    let _ = ws.close(None).await;
-                    return Some(rtt);
-                }
-            }
-        }
-        None
+        let deadline = time::Instant::now() + budget;
+        let addrs = time::timeout_at(deadline, tokio::net::lookup_host((&*self.host, self.port)))
+            .await
+            .ok()?
+            .ok()?;
+        let addrs = addrs.filter(|addr| IpFamily::of(*addr) == family);
+        self.probe_addresses(addrs, config, deadline).await
     }
-}
 
-#[inline]
-async fn resolve_family(host: &str, port: u16, family: IpFamily) -> Option<Vec<SocketAddr>> {
-    let mut found = Vec::new();
-    for item in tokio::net::lookup_host((host, port)).await.ok()? {
-        if IpFamily::of(item) == family {
-            found.push(item);
-        }
+    /// Measure the relay at the exact address currently used by a session.
+    pub async fn probe_address(&self, addr: SocketAddr, budget: Duration) -> Option<u64> {
+        self.probe_addresses([addr], None, time::Instant::now() + budget)
+            .await
     }
-    (!found.is_empty()).then_some(found)
+
+    async fn probe_addresses(
+        &self,
+        addrs: impl IntoIterator<Item = SocketAddr>,
+        config: Option<WebSocketConfig>,
+        deadline: time::Instant,
+    ) -> Option<u64> {
+        let request = self.request(None).ok()?;
+        let mut connection = connect_family(config, request, addrs, deadline).await?;
+        let _ = time::timeout_at(deadline, connection.ws.close(None)).await;
+        connection.rtt_ms
+    }
 }
 
 /// Process-wide, per-relay memory of the family that measured smoother. It
@@ -224,8 +222,8 @@ pub struct StickyPreferences {
 #[derive(Clone, Copy)]
 struct Entry {
     family: IpFamily,
-    measured_at: SystemTime,
-    flipped_at: Option<SystemTime>,
+    measured_at: Instant,
+    flipped_at: Option<Instant>,
 }
 
 impl StickyPreferences {
@@ -238,17 +236,12 @@ impl StickyPreferences {
     fn peek(&self, key: &str) -> Option<IpFamily> {
         let lock = self.entries.lock().ok()?;
         let entry = lock.get(key)?;
-        entry
-            .measured_at
-            .elapsed()
-            .ok()
-            .filter(|age| *age < MEMO_TTL)
-            .map(|_| entry.family)
+        (entry.measured_at.elapsed() < MEMO_TTL).then_some(entry.family)
     }
 
     pub fn prefer(&self, key: &str, family: IpFamily) {
         if let Ok(mut lock) = self.entries.lock() {
-            let now = SystemTime::now();
+            let now = Instant::now();
             lock.insert(
                 key.to_string(),
                 Entry {
@@ -272,16 +265,12 @@ impl StickyPreferences {
         let Some(flipped_at) = entry.flipped_at else {
             return true;
         };
-        flipped_at
-            .elapsed()
-            .ok()
-            .map(|age| age >= SWITCH_COOLDOWN)
-            .unwrap_or(true)
+        flipped_at.elapsed() >= SWITCH_COOLDOWN
     }
 
     fn remember(&self, key: &str, family: IpFamily) {
         if let Ok(mut lock) = self.entries.lock() {
-            let now = SystemTime::now();
+            let now = Instant::now();
             let flipped_at = match lock.get(key) {
                 Some(entry) if entry.family == family => entry.flipped_at,
                 Some(_) => Some(now),
@@ -319,9 +308,8 @@ pub fn relay_preferences() -> &'static StickyPreferences {
     GLOBAL_PREFERENCES.get_or_init(StickyPreferences::new)
 }
 
-/// Connect to the relay, racing both address families, then keep whichever
-/// combination of connect time and application-level ping round-trip looks
-/// smoother. Address literals and single-family hosts skip the race.
+/// Connect to the relay and compare WebSocket ping RTTs when both families are
+/// available. Preserve a usable connection if the other family misses the deadline.
 pub async fn connect_evaluated(
     endpoint: &RelayEndpoint,
     config: Option<WebSocketConfig>,
@@ -329,144 +317,133 @@ pub async fn connect_evaluated(
     budget: Duration,
     sticky: Option<&StickyPreferences>,
 ) -> Result<(Ws, RelayChoice)> {
+    connect_with_preference(endpoint, config, request, budget, sticky, None).await
+}
+
+/// Recheck a session's preferred family on reconnect and use it if it answers
+/// a WebSocket ping. Otherwise use the best connection found by the probes.
+pub async fn connect_with_preference(
+    endpoint: &RelayEndpoint,
+    config: Option<WebSocketConfig>,
+    request: Request,
+    budget: Duration,
+    sticky: Option<&StickyPreferences>,
+    preferred: Option<IpFamily>,
+) -> Result<(Ws, RelayChoice)> {
     let key = endpoint.key();
     let previous = sticky.and_then(|memo| memo.peek(&key));
+    let deadline = time::Instant::now() + budget;
 
-    // A literal IP cannot switch families; connect it directly. Loopback
-    // defaults such as ws://127.0.0.1 never pay evaluation overhead.
     if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, endpoint.port);
-        let (mut ws, _) = connect_addr(request, config, addr, budget)
+        let connection = connect_family(config, request, vec![addr], deadline)
             .await
             .ok_or_else(|| anyhow!("无法连接中继 {addr}"))?;
-        let rtt = measure_ping(&mut ws, budget).await;
         let family = IpFamily::of(addr);
         return Ok((
-            ws,
-            RelayChoice::single(family, addr, rtt, format!("{} 字面量地址", family.as_str())),
+            connection.ws,
+            RelayChoice::single(
+                family,
+                addr,
+                connection.rtt_ms,
+                format!("{} 字面量地址", family.as_str()),
+            ),
         ));
     }
 
-    let (v6, v4) = tokio::join!(
-        resolve_family(&endpoint.host, endpoint.port, IpFamily::V6),
-        resolve_family(&endpoint.host, endpoint.port, IpFamily::V4),
-    );
-
-    // Only one family exists (or resolves): nothing to evaluate, just dial.
-    let race_budget = budget.min(RACE_BUDGET_CAP);
-    match (v6.is_none(), v4.is_none()) {
-        (false, true) => {
-            return connect_single(endpoint, config, request, IpFamily::V6, budget).await
-        }
-        (true, false) => {
-            return connect_single(endpoint, config, request, IpFamily::V4, budget).await
-        }
-        (true, true) => bail!("中继 {} 解析不到任何地址", endpoint.host),
-        (false, false) => {}
+    let addrs = time::timeout_at(
+        deadline,
+        tokio::net::lookup_host((&*endpoint.host, endpoint.port)),
+    )
+    .await
+    .context("解析中继地址超时")?
+    .with_context(|| format!("无法解析中继 {}", endpoint.host))?;
+    let (v6, v4): (Vec<_>, Vec<_>) = addrs.partition(SocketAddr::is_ipv6);
+    if v6.is_empty() && v4.is_empty() {
+        bail!("中继 {} 解析不到任何地址", endpoint.host);
     }
-
-    // Both families resolve: race them, then measure the ping on each side
-    // that completes.
-    let race = async {
-        let v6_task = connect_family(
-            config.clone(),
-            request.clone(),
-            v6.expect("v6"),
-            race_budget,
-        );
-        let v4_task = connect_family(config, request, v4.expect("v4"), race_budget);
-        tokio::join!(v6_task, v4_task)
+    let dual_stack = !v6.is_empty() && !v4.is_empty();
+    let v6 = connect_family(config.clone(), request.clone(), v6, deadline);
+    let v4 = connect_family(config, request, v4, deadline);
+    tokio::pin!(v6, v4);
+    let (first_family, first, pending) = tokio::select! {
+        first = &mut v6 => (IpFamily::V6, first, v4),
+        first = &mut v4 => (IpFamily::V4, first, v6),
     };
-
-    let ((v6_conn, v6_rtt), (v4_conn, v4_rtt)) = tokio::time::timeout(race_budget, race)
-        .await
-        .map_err(|_| anyhow!("双栈连接评估超时"))?;
-
-    let decided = pick_family(previous, v6_rtt, v4_rtt);
-    let winner = match decided.0 {
-        IpFamily::V6 => v6_conn,
-        IpFamily::V4 => v4_conn,
+    let second = if first.as_ref().is_some_and(|conn| conn.rtt_ms.is_some()) {
+        let wait = if preferred == Some(first_family.other()) {
+            PER_ADDR_WINDOW + PING_BUDGET
+        } else {
+            COMPARISON_WINDOW
+        };
+        time::timeout(wait, pending).await.ok().flatten()
+    } else {
+        pending.await
     };
-    let remote = match &winner {
-        Some((_, addr)) => *addr,
-        None => bail!(
-            "无法连接中继 {}：IPv6({}) IPv4({})",
-            endpoint.host,
-            v6_rtt.map_or_else(|| "不可达".into(), |ms| format!("{ms}ms")),
-            v4_rtt.map_or_else(|| "不可达".into(), |ms| format!("{ms}ms")),
-        ),
+    let (v6, v4) = match first_family {
+        IpFamily::V6 => (first, second),
+        IpFamily::V4 => (second, first),
     };
+    let (family, rtt_ms, alternative_rtt_ms, reason) = match (&v6, &v4) {
+        (Some(v6), Some(v4)) => pick_family(previous, v6.rtt_ms, v4.rtt_ms, preferred),
+        (Some(v6), None) => (IpFamily::V6, v6.rtt_ms, None, "使用可用的 IPv6 线路".into()),
+        (None, Some(v4)) => (IpFamily::V4, v4.rtt_ms, None, "使用可用的 IPv4 线路".into()),
+        (None, None) => bail!("无法连接中继 {}", endpoint.host),
+    };
+    let winner = match family {
+        IpFamily::V6 => v6,
+        IpFamily::V4 => v4,
+    };
+    let winner = winner.expect("selected a connected family");
 
-    if let Some(memo) = sticky {
-        memo.remember(&key, decided.0);
+    if let Some(memo) = sticky.filter(|_| dual_stack && rtt_ms.is_some()) {
+        memo.remember(&key, family);
     }
-    let (family, rtt, alt_rtt, reason) = decided;
-    let (ws, _) = winner.expect("winner checked");
     Ok((
-        ws,
+        winner.ws,
         RelayChoice {
             family,
-            remote,
-            rtt_ms: rtt,
-            alternative_rtt_ms: alt_rtt,
+            remote: winner.addr,
+            rtt_ms,
+            alternative_rtt_ms,
             reason,
         },
     ))
 }
 
-async fn connect_single(
-    endpoint: &RelayEndpoint,
-    config: Option<WebSocketConfig>,
-    request: Request,
-    family: IpFamily,
-    budget: Duration,
-) -> Result<(Ws, RelayChoice)> {
-    let addrs = resolve_family(&endpoint.host, endpoint.port, family)
-        .await
-        .ok_or_else(|| anyhow!("中继 {} 解析不到 {} 地址", endpoint.host, family.as_str()))?;
-    let mut last_error = None;
-    for addr in addrs {
-        match connect_addr(request.clone(), config.clone(), addr, budget).await {
-            Some((mut ws, _)) => {
-                let rtt = measure_ping(&mut ws, budget).await;
-                return Ok((
-                    ws,
-                    RelayChoice::single(
-                        family,
-                        addr,
-                        rtt,
-                        format!("仅 {} 地址可用", family.as_str()),
-                    ),
-                ));
-            }
-            None => last_error = Some(addr),
-        }
-    }
-    bail!(
-        "无法连接中继 {}（{}，最后尝试 {}）",
-        endpoint.host,
-        family.as_str(),
-        last_error.map_or_else(|| "无地址".into(), |addr| addr.to_string())
-    )
+struct FamilyConnection {
+    ws: Ws,
+    addr: SocketAddr,
+    rtt_ms: Option<u64>,
 }
 
-/// Try every address of one family, sequentially, until the WebSocket
-/// handshake completes. Returns the stream and the measured ping RTT.
 async fn connect_family(
     config: Option<WebSocketConfig>,
     request: Request,
-    addrs: Vec<SocketAddr>,
-    budget: Duration,
-) -> (Option<(Ws, SocketAddr)>, Option<u64>) {
-    for addr in addrs {
-        let Some((mut ws, _)) = connect_addr(request.clone(), config.clone(), addr, budget).await
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    deadline: time::Instant,
+) -> Option<FamilyConnection> {
+    let mut unmeasured = None;
+    let mut addrs = addrs.into_iter().peekable();
+    while let Some(addr) = addrs.next() {
+        let addr_deadline = if addrs.peek().is_some() {
+            deadline.min(time::Instant::now() + PER_ADDR_WINDOW)
+        } else {
+            deadline
+        };
+        let Some(mut ws) = connect_addr(request.clone(), config.clone(), addr, addr_deadline).await
         else {
             continue;
         };
-        let rtt = measure_ping(&mut ws, budget).await;
-        return (Some((ws, addr)), rtt);
+        if let Ok(rtt_ms) = measure_ping(&mut ws, addr_deadline).await {
+            let connection = FamilyConnection { ws, addr, rtt_ms };
+            if rtt_ms.is_some() {
+                return Some(connection);
+            }
+            unmeasured.get_or_insert(connection);
+        }
     }
-    (None, None)
+    unmeasured
 }
 
 /// Dial one concrete address and finish TCP + TLS + WebSocket handshakes.
@@ -474,10 +451,13 @@ async fn connect_addr(
     request: Request,
     config: Option<WebSocketConfig>,
     addr: SocketAddr,
-    budget: Duration,
-) -> Option<(Ws, Response)> {
+    deadline: time::Instant,
+) -> Option<Ws> {
+    if time::Instant::now() >= deadline {
+        return None;
+    }
     let connect = async {
-        let tcp = tokio::time::timeout(PER_ADDR_WINDOW, TcpStream::connect(addr))
+        let tcp = time::timeout(PER_ADDR_WINDOW, TcpStream::connect(addr))
             .await
             .ok()?
             .ok()?;
@@ -485,59 +465,63 @@ async fn connect_addr(
         client_async_tls_with_config(request, tcp, config, None)
             .await
             .ok()
+            .map(|(ws, _)| ws)
     };
-    tokio::time::timeout(budget, connect).await.ok().flatten()
+    time::timeout_at(deadline, connect).await.ok().flatten()
 }
 
 /// Application-level RTT: one WebSocket ping round-trip answered by the peer
 /// stack before any room join.
-async fn measure_ping(ws: &mut Ws, budget: Duration) -> Option<u64> {
+async fn measure_ping(ws: &mut Ws, deadline: time::Instant) -> Result<Option<u64>> {
     let token = vec![0x4Au8];
-    if ws.send(Message::Ping(token.clone().into())).await.is_err() {
-        return None;
-    }
-    let started = Instant::now();
+    let deadline = deadline.min(time::Instant::now() + PING_BUDGET);
     let probe = async {
+        let started = Instant::now();
+        ws.send(Message::Ping(token.clone().into())).await?;
         loop {
             match ws.next().await {
                 Some(Ok(Message::Pong(payload))) if payload.as_ref() == token.as_slice() => {
-                    return Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                    return Ok(Some(started.elapsed().as_millis() as u64));
                 }
                 Some(Ok(Message::Ping(payload))) => {
-                    let _ = ws.send(Message::Pong(payload)).await;
+                    ws.send(Message::Pong(payload)).await?;
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(Message::Close(_))) | None => {
+                    bail!("中继在 Ping 返回前关闭连接");
+                }
+                Some(Err(error)) => return Err(error.into()),
                 Some(Ok(_)) => {}
             }
         }
     };
-    tokio::time::timeout(budget.min(PING_BUDGET), probe)
-        .await
-        .ok()
-        .flatten()
+    time::timeout_at(deadline, probe).await.unwrap_or(Ok(None))
 }
 
-/// Pure decision: which family wins, with the human-readable reason. Close
-/// measurements prefer IPv6, then stick to the previously used family.
+/// Pure decision: prefer a verified route, honor a requested switch and keep
+/// the previous family when measurements are close. A fresh tie favors IPv6.
 pub(crate) fn pick_family(
     previous: Option<IpFamily>,
     v6: Option<u64>,
     v4: Option<u64>,
+    preferred: Option<IpFamily>,
 ) -> (IpFamily, Option<u64>, Option<u64>, String) {
     let (family, rtt, alt, reason) = match (v6, v4) {
-        (Some(a), None) => (
-            IpFamily::V6,
-            Some(a),
-            None,
-            "IPv4 线路不可达，使用 IPv6".into(),
-        ),
-        (None, Some(b)) => (
-            IpFamily::V4,
-            Some(b),
-            None,
-            "IPv6 线路不可达，使用 IPv4".into(),
-        ),
+        (Some(a), None) => (IpFamily::V6, Some(a), None, "仅 IPv6 测得延迟".into()),
+        (None, Some(b)) => (IpFamily::V4, Some(b), None, "仅 IPv4 测得延迟".into()),
         (Some(a), Some(b)) => {
+            let rtts = |family| match family {
+                IpFamily::V6 => (Some(a), Some(b)),
+                IpFamily::V4 => (Some(b), Some(a)),
+            };
+            if let Some(family) = preferred {
+                let (rtt, alt) = rtts(family);
+                return (
+                    family,
+                    rtt,
+                    alt,
+                    format!("重连时切换至 {}", family.as_str()),
+                );
+            }
             let fast = if a <= b { IpFamily::V6 } else { IpFamily::V4 };
             let (fast_ms, slow_ms) = (a.min(b), a.max(b));
             let diff = slow_ms.saturating_sub(fast_ms);
@@ -545,27 +529,22 @@ pub(crate) fn pick_family(
                 .saturating_mul(100)
                 .checked_div(slow_ms.max(1))
                 .unwrap_or(0);
-            if let Some(previous) = previous {
-                if previous != fast && diff < STICKY_MARGIN_MS && rel < STICKY_MARGIN_PCT {
-                    let (r, alt) = if previous == IpFamily::V6 {
-                        (Some(a), Some(b))
-                    } else {
-                        (Some(b), Some(a))
-                    };
-                    return (
-                        previous,
-                        r,
-                        alt,
-                        format!(
-                            "与上次使用的 {} 差距不大（{}ms vs {}ms），保持不变",
-                            previous.as_str(),
-                            a,
-                            b
-                        ),
-                    );
-                }
+            let close = diff <= TIE_WINDOW_MS || rel <= 10;
+            if let Some(previous) =
+                previous.filter(|_| close || (diff < STICKY_MARGIN_MS && rel < STICKY_MARGIN_PCT))
+            {
+                let (rtt, alt) = rtts(previous);
+                return (
+                    previous,
+                    rtt,
+                    alt,
+                    format!(
+                        "双栈延迟接近（IPv6 {a}ms，IPv4 {b}ms），继续使用 {}",
+                        previous.as_str()
+                    ),
+                );
             }
-            if diff <= TIE_WINDOW_MS || rel <= 10 {
+            if close {
                 (
                     IpFamily::V6,
                     Some(a),
@@ -585,7 +564,12 @@ pub(crate) fn pick_family(
                 )
             }
         }
-        (None, None) => (IpFamily::V6, None, None, "双栈均不可达".into()),
+        (None, None) => (
+            previous.unwrap_or(IpFamily::V6),
+            None,
+            None,
+            "双栈已连接，未测得延迟".into(),
+        ),
     };
     (family, rtt, alt, reason)
 }
@@ -604,42 +588,44 @@ mod tests {
 
     #[test]
     fn prefers_ipv6_when_both_families_are_close() {
-        let (family, _, _, _) = pick_family(None, Some(12), Some(13));
+        let (family, _, _, _) = pick_family(None, Some(12), Some(13), None);
         assert_eq!(family, IpFamily::V6);
-        let (family, _, _, _) = pick_family(None, Some(20), Some(19));
+        let (family, _, _, _) = pick_family(None, Some(20), Some(19), None);
         assert_eq!(family, IpFamily::V6);
     }
 
     #[test]
     fn picks_the_clearly_faster_family() {
-        let (family, rtt, alt, _) = pick_family(None, Some(80), Some(20));
+        let (family, rtt, alt, _) = pick_family(None, Some(80), Some(20), None);
         assert_eq!(family, IpFamily::V4);
         assert_eq!(rtt, Some(20));
         assert_eq!(alt, Some(80));
-        let (family, _, _, _) = pick_family(None, Some(20), Some(95));
+        let (family, _, _, _) = pick_family(None, Some(20), Some(95), None);
         assert_eq!(family, IpFamily::V6);
     }
 
     #[test]
     fn single_reachable_family_wins_immediately() {
-        let (family, _, _, reason) = pick_family(None, None, Some(35));
+        let (family, _, _, reason) = pick_family(None, None, Some(35), Some(IpFamily::V6));
         assert_eq!(family, IpFamily::V4);
-        assert!(reason.contains("IPv6 线路不可达"));
-        let (family, _, _, _) = pick_family(None, Some(35), None);
+        assert_eq!(reason, "仅 IPv4 测得延迟");
+        let (family, _, _, _) = pick_family(None, Some(35), None, Some(IpFamily::V4));
         assert_eq!(family, IpFamily::V6);
     }
 
     #[test]
     fn sticks_with_previous_family_within_margins() {
-        let (family, _, _, _) = pick_family(Some(IpFamily::V4), Some(50), Some(60));
+        let (family, _, _, _) = pick_family(Some(IpFamily::V4), Some(50), Some(60), None);
         assert_eq!(family, IpFamily::V4);
-        let (family, _, _, _) = pick_family(Some(IpFamily::V6), Some(29), Some(50));
+        let (family, _, _, _) = pick_family(Some(IpFamily::V6), Some(29), Some(50), None);
         assert_eq!(family, IpFamily::V6);
+        let (family, _, _, _) = pick_family(Some(IpFamily::V4), Some(4), Some(2), None);
+        assert_eq!(family, IpFamily::V4);
     }
 
     #[test]
     fn follows_a_large_improvement_in_the_other_family() {
-        let (family, _, _, _) = pick_family(Some(IpFamily::V4), Some(30), Some(120));
+        let (family, _, _, _) = pick_family(Some(IpFamily::V4), Some(30), Some(120), None);
         assert_eq!(family, IpFamily::V6);
     }
 
@@ -686,18 +672,106 @@ mod tests {
         let url = format!("ws://localhost:{}/ws", server.port);
         let (request, endpoint) = RelayEndpoint::from_url(&url).unwrap();
         let memo = StickyPreferences::new();
-        let (mut ws, choice) = connect_evaluated(
+        let (mut ws, choice) = connect_with_preference(
             &endpoint,
             None,
             request,
             Duration::from_secs(8),
             Some(&memo),
+            Some(IpFamily::V6),
         )
         .await
         .unwrap();
         assert_eq!(choice.family, IpFamily::V4);
         assert!(choice.reason.contains('4'));
         let _ = ws.close(None).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn evaluated_connect_keeps_v4_when_v6_does_not_answer_ping() {
+        let server = EchoServer::spawn("127.0.0.1".parse().unwrap(), 0).await;
+        let addrs = tokio::net::lookup_host(("localhost", server.port))
+            .await
+            .unwrap();
+        let Some(v6_addr) = addrs.into_iter().find(SocketAddr::is_ipv6) else {
+            server.abort();
+            return;
+        };
+        let listener = tokio::net::TcpListener::bind(v6_addr).await.unwrap();
+        let slow_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let url = format!("ws://localhost:{}/ws", server.port);
+        let (request, endpoint) = RelayEndpoint::from_url(&url).unwrap();
+        let (mut ws, choice) = time::timeout(
+            COMPARISON_WINDOW + Duration::from_secs(1),
+            connect_evaluated(&endpoint, None, request, Duration::from_secs(6), None),
+        )
+        .await
+        .expect("a silent IPv6 route must not delay the verified IPv4 route")
+        .unwrap();
+        assert_eq!(choice.family, IpFamily::V4);
+        assert!(choice.rtt_ms.is_some());
+        assert_eq!(choice.alternative_rtt_ms, None);
+        ws.send(Message::text("still connected")).await.unwrap();
+        assert_eq!(
+            ws.next().await.unwrap().unwrap().to_text().unwrap(),
+            "still connected"
+        );
+        slow_server.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn evaluated_connect_does_not_wait_for_a_stalled_ipv6_upgrade() {
+        let server = EchoServer::spawn("127.0.0.1".parse().unwrap(), 0).await;
+        let addrs = tokio::net::lookup_host(("localhost", server.port))
+            .await
+            .unwrap();
+        let Some(v6_addr) = addrs.into_iter().find(SocketAddr::is_ipv6) else {
+            server.abort();
+            return;
+        };
+        // Leave the listener open so TCP connects while the upgrade stalls.
+        let _stalled = tokio::net::TcpListener::bind(v6_addr).await.unwrap();
+        let (request, endpoint) =
+            RelayEndpoint::from_url(&format!("ws://localhost:{}/ws", server.port)).unwrap();
+
+        let (_, choice) = time::timeout(
+            COMPARISON_WINDOW + Duration::from_secs(1),
+            connect_evaluated(&endpoint, None, request, Duration::from_secs(6), None),
+        )
+        .await
+        .expect("the verified IPv4 route must be returned before the upgrade deadline")
+        .unwrap();
+
+        assert_eq!(choice.family, IpFamily::V4);
+        assert!(choice.rtt_ms.is_some());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_websocket_upgrade_leaves_time_for_the_next_address() {
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = EchoServer::spawn("127.0.0.1".parse().unwrap(), 0).await;
+        let healthy = SocketAddr::from(([127, 0, 0, 1], server.port));
+        let (request, _) = RelayEndpoint::from_url(&format!("ws://{healthy}/ws")).unwrap();
+        let deadline = time::Instant::now() + PER_ADDR_WINDOW + Duration::from_secs(2);
+
+        let connection = connect_family(
+            None,
+            request,
+            [stalled.local_addr().unwrap(), healthy],
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(connection.addr, healthy);
+        assert!(connection.rtt_ms.is_some());
         server.abort();
     }
 
@@ -733,6 +807,21 @@ mod tests {
                 IpFamily::V6,
                 "tie must prefer IPv6: {choice:?}"
             );
+            let (request, _) = RelayEndpoint::from_url(&url).unwrap();
+            let (mut preferred_ws, preferred_choice) = connect_with_preference(
+                &endpoint,
+                None,
+                request,
+                Duration::from_secs(8),
+                Some(&memo),
+                Some(IpFamily::V4),
+            )
+            .await
+            .unwrap();
+            assert_eq!(preferred_choice.family, IpFamily::V4);
+            assert!(preferred_choice.rtt_ms.is_some());
+            assert!(preferred_choice.alternative_rtt_ms.is_some());
+            let _ = preferred_ws.close(None).await;
         }
         assert_eq!(choice.remote.port(), server4.port);
         let _ = ws.close(None).await;

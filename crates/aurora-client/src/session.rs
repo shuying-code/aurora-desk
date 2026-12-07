@@ -3,6 +3,7 @@ use std::{
     fmt,
     net::SocketAddr,
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -23,10 +24,9 @@ use image::ImageFormat;
 use rand::Rng;
 use tokio::sync::{mpsc, watch};
 
-use crate::transport::{connect_relay, join_room, RelayWire};
+use crate::transport::{connect_relay_with_preference, join_room, RelayWire};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 32;
 const RECONNECT_BASE: Duration = Duration::from_secs(1);
@@ -42,6 +42,7 @@ const FILE_UPLOAD_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 const ROUTE_PROBE_INTERVAL: Duration = Duration::from_secs(45);
 const ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const ROUTE_SWITCH_VOTES: u32 = 2;
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 /// Upload transfer ids live in the high half so they can never collide with
 /// host-offered download ids (which start at 1).
 const FILE_UPLOAD_ID_BASE: u32 = 0x8000_0000;
@@ -123,6 +124,7 @@ pub enum ControllerStatus {
     WaitingPeer,
     Authenticating,
     Connected {
+        session_id: u64,
         host: String,
         os: String,
         monitors: Vec<aurora_proto::MonitorInfo>,
@@ -154,6 +156,13 @@ impl ControllerStatus {
         matches!(self, Self::Connected { .. })
     }
 
+    pub(crate) fn session_id(&self) -> Option<u64> {
+        match self {
+            Self::Connected { session_id, .. } => Some(*session_id),
+            _ => None,
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::AuthFailed(_) | Self::Stopped(_))
     }
@@ -161,6 +170,7 @@ impl ControllerStatus {
 
 #[derive(Debug, Clone)]
 pub struct RemoteFrame {
+    pub session_id: u64,
     pub seq: u64,
     pub monitor_id: u32,
     pub width: u32,
@@ -318,17 +328,23 @@ fn heartbeat_expired(last_inbound: Instant, now: Instant, timeout: Duration) -> 
     now.saturating_duration_since(last_inbound) > timeout
 }
 
+#[derive(Default)]
+struct ReconnectState {
+    attempt: u32,
+    preferred: Option<IpFamily>,
+}
+
 async fn run_controller(
     mut config: ControllerConfig,
     mut commands: mpsc::Receiver<ControllerCommand>,
     events: mpsc::Sender<ControllerEvent>,
 ) {
-    let mut attempt = 0_u32;
+    let mut reconnect = ReconnectState::default();
     loop {
-        if attempt == 0 {
+        if reconnect.attempt == 0 {
             emit_status(&events, ControllerStatus::Connecting);
         }
-        match connect_once(&config, &mut commands, &events).await {
+        let reason = match connect_once(&config, &mut commands, &events, &mut reconnect).await {
             Ok(()) => {
                 emit_status(&events, ControllerStatus::Stopped("远程会话已结束".into()));
                 return;
@@ -341,25 +357,23 @@ async fn run_controller(
                 emit_status(&events, ControllerStatus::Stopped("已断开远程会话".into()));
                 return;
             }
-            Err(Failure::Network(reason)) => {
-                if !config.auto_reconnect {
-                    emit_status(&events, ControllerStatus::Stopped(reason));
-                    return;
-                }
-                attempt = attempt.saturating_add(1);
-                emit_status(
-                    &events,
-                    ControllerStatus::Reconnecting {
-                        attempt,
-                        reason: reason.clone(),
-                    },
-                );
-                let delay = RECONNECT_BASE
-                    .saturating_mul(1 << attempt.min(4))
-                    .min(RECONNECT_MAX);
-                tokio::time::sleep(delay).await;
+            Err(Failure::Network(reason)) => reason,
+            Err(Failure::RouteSwitch { family, reason }) => {
+                reconnect.preferred = Some(family);
+                reason
             }
+        };
+        if !config.auto_reconnect {
+            emit_status(&events, ControllerStatus::Stopped(reason));
+            return;
         }
+        reconnect.attempt = reconnect.attempt.saturating_add(1);
+        let attempt = reconnect.attempt;
+        emit_status(&events, ControllerStatus::Reconnecting { attempt, reason });
+        let delay = RECONNECT_BASE
+            .saturating_mul(1 << attempt.min(4))
+            .min(RECONNECT_MAX);
+        tokio::time::sleep(delay).await;
         while let Ok(command) = commands.try_recv() {
             match command {
                 ControllerCommand::Stop => {
@@ -379,6 +393,7 @@ async fn run_controller(
 
 enum Failure {
     Network(String),
+    RouteSwitch { family: IpFamily, reason: String },
     Auth(String),
     Stopped,
 }
@@ -389,10 +404,20 @@ impl From<anyhow::Error> for Failure {
     }
 }
 
+impl Failure {
+    fn on_relay_loss(fallback: Option<IpFamily>, reason: String) -> Self {
+        match fallback {
+            Some(family) => Self::RouteSwitch { family, reason },
+            None => Self::Network(reason),
+        }
+    }
+}
+
 async fn connect_once(
     config: &ControllerConfig,
     commands: &mut mpsc::Receiver<ControllerCommand>,
     events: &mpsc::Sender<ControllerEvent>,
+    reconnect: &mut ReconnectState,
 ) -> Result<(), Failure> {
     let code =
         normalize_code(&config.code).map_err(|_| Failure::Auth("会话码格式不正确".into()))?;
@@ -403,10 +428,9 @@ async fn connect_once(
         .map_err(|err| Failure::Network(err.to_string()))?;
 
     let (mut ws, route, endpoint) =
-        tokio::time::timeout(CONNECT_TIMEOUT, connect_relay(&config.relay_url))
-            .await
-            .map_err(|_| Failure::Network("连接中继超时".into()))?
-            .map_err(|err| Failure::Network(err.to_string()))?;
+        connect_relay_with_preference(&config.relay_url, reconnect.preferred).await?;
+    reconnect.preferred = reconnect.preferred.filter(|&family| family == route.family);
+    let fallback = (!endpoint.is_ip_literal()).then_some(route.family.other());
     join_room(&mut ws, &code)
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
@@ -418,7 +442,13 @@ async fn connect_once(
     )
     .await
     .map_err(|_| Failure::Auth("加密握手超时".into()))?
-    .map_err(|_| Failure::Auth("密码错误或对端未响应".into()))?;
+    .map_err(|err| {
+        if wire.connection_failed() {
+            Failure::on_relay_loss(fallback, err.to_string())
+        } else {
+            Failure::Auth("密码错误或对端未响应".into())
+        }
+    })?;
 
     let hello = ControlMessage::Hello {
         version: aurora_proto::PROTOCOL_VERSION,
@@ -433,19 +463,29 @@ async fn connect_once(
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
     validate_welcome(welcome_version, &welcome_code, &code).map_err(Failure::Auth)?;
-    emit_status(
-        events,
-        ControllerStatus::Connected {
+    *reconnect = ReconnectState::default();
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    events
+        .send(ControllerEvent::Status(ControllerStatus::Connected {
+            session_id,
             host: welcome.device_name.clone(),
             os: welcome.os.clone(),
             monitors: welcome.monitors.clone(),
-        },
-    );
+        }))
+        .await
+        .map_err(|_| Failure::Stopped)?;
 
-    connected_loop(
-        config, session, wire, commands, events, p2p_server, &code, route, endpoint,
+    match connected_loop(
+        config, session, &mut wire, commands, events, p2p_server, &code, route, endpoint,
+        session_id,
     )
     .await
+    {
+        Err(Failure::Network(reason)) if wire.connection_failed() => {
+            Err(Failure::on_relay_loss(fallback, reason))
+        }
+        result => result,
+    }
 }
 
 fn validate_welcome(
@@ -514,11 +554,6 @@ struct FrameDecodeJob {
     received_at: Instant,
 }
 
-struct RouteProbe {
-    family: IpFamily,
-    rtt_ms: u64,
-}
-
 fn emit_route(events: &mpsc::Sender<ControllerEvent>, route: &RelayChoice) {
     let _ = events.try_send(ControllerEvent::Route(RouteInfo {
         family: route.family.as_str().to_string(),
@@ -528,6 +563,12 @@ fn emit_route(events: &mpsc::Sender<ControllerEvent>, route: &RelayChoice) {
         alt_rtt_ms: route.alternative_rtt_ms,
         reason: route.reason.clone(),
     }));
+}
+
+fn route_improvement(active: Option<u64>, alternative: Option<u64>) -> Option<(u64, u64)> {
+    let (active, alternative) = (active?, alternative?);
+    let improvement = active.saturating_sub(alternative);
+    (improvement >= 25 && improvement * 100 >= active * 30).then_some((active, alternative))
 }
 
 struct ClientP2p {
@@ -694,46 +735,38 @@ fn spawn_p2p_client(
 async fn connected_loop(
     config: &ControllerConfig,
     mut session: SecureSession,
-    mut wire: RelayWire,
+    wire: &mut RelayWire,
     commands: &mut mpsc::Receiver<ControllerCommand>,
     events: &mpsc::Sender<ControllerEvent>,
     p2p_server: Option<SocketAddr>,
     code: &str,
-    route: RelayChoice,
+    mut route: RelayChoice,
     endpoint: RelayEndpoint,
+    session_id: u64,
 ) -> Result<(), Failure> {
     emit_route(events, &route);
-    let current_family = route.family;
+    let can_switch_family = !endpoint.is_ip_literal();
     let alt_family = route.family.other();
-    let mut active_heartbeat_rtt: Option<u64> = None;
     let mut switch_votes = 0_u32;
     let relay_key = endpoint.key();
 
-    // Background monitor: probe the unused family so future reconnects (and
-    // the switch decision below) follow the smoother path.
-    let (probe_tx, mut probe_rx) = mpsc::channel::<RouteProbe>(4);
-    {
-        let probe_endpoint = endpoint.clone();
-        tokio::spawn(async move {
+    // Both probes measure client-to-relay RTT. The session owns the task so it
+    // also stops when the session is dropped during a probe or a timer wait.
+    let (probe_tx, mut probe_rx) = mpsc::channel(1);
+    let mut route_monitor = tokio::task::JoinSet::new();
+    if can_switch_family {
+        let active_addr = route.remote;
+        route_monitor.spawn(async move {
             let mut ticker = tokio::time::interval(ROUTE_PROBE_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
-                let Some(rtt_ms) = probe_endpoint
-                    .probe(alt_family, None, ROUTE_PROBE_TIMEOUT)
-                    .await
-                else {
-                    continue;
-                };
-                if probe_tx
-                    .send(RouteProbe {
-                        family: alt_family,
-                        rtt_ms,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
+                let measurements = tokio::join!(
+                    endpoint.probe_address(active_addr, ROUTE_PROBE_TIMEOUT),
+                    endpoint.probe(alt_family, None, ROUTE_PROBE_TIMEOUT),
+                );
+                if probe_tx.send(measurements).await.is_err() {
+                    return;
                 }
             }
         });
@@ -745,19 +778,15 @@ async fn connected_loop(
         target_fps: config.target_fps,
         monitor_id: None,
     };
-    send_control(
-        &mut session,
-        &mut wire,
-        &ControlMessage::SetQuality(initial),
-    )
-    .await
-    .map_err(|err| Failure::Network(err.to_string()))?;
-    send_control(&mut session, &mut wire, &ControlMessage::RequestKeyframe)
+    send_control(&mut session, wire, &ControlMessage::SetQuality(initial))
+        .await
+        .map_err(|err| Failure::Network(err.to_string()))?;
+    send_control(&mut session, wire, &ControlMessage::RequestKeyframe)
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
 
     let (decode_tx, decode_rx) = watch::channel(None::<FrameDecodeJob>);
-    tokio::spawn(run_frame_decoder(decode_rx, events.clone()));
+    tokio::spawn(run_frame_decoder(decode_rx, events.clone(), session_id));
     let mut assembler = FrameAssembler::new();
     let mut gate = FrameGate::new();
     let mut p2p = ClientP2p::default();
@@ -769,7 +798,7 @@ async fn connected_loop(
         p2p.client_token = Some(client_token);
         send_control(
             &mut session,
-            &mut wire,
+            wire,
             &ControlMessage::P2pRequest { client_token },
         )
         .await
@@ -798,6 +827,9 @@ async fn connected_loop(
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        if wire.connection_failed() {
+            return Err(Failure::Network("中继连接已中断".into()));
+        }
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else {
@@ -805,7 +837,7 @@ async fn connected_loop(
                 };
                 match command {
                     ControllerCommand::Stop => {
-                        let _ = send_control(&mut session, &mut wire, &ControlMessage::Bye).await;
+                        let _ = send_control(&mut session, wire, &ControlMessage::Bye).await;
                         let _ = aurora_proto::RelayClientMessage::Leave;
                         if let Some(task) = p2p.task.take() {
                             task.abort();
@@ -814,35 +846,35 @@ async fn connected_loop(
                     }
                     ControllerCommand::PointerMove { monitor_id, x, y } => {
                         let message = ControlMessage::PointerMove { monitor_id, x, y };
-                        send_control(&mut session, &mut wire, &message).await
+                        send_control(&mut session, wire, &message).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::MouseButton { button, action } => {
                         let message = ControlMessage::MouseButton { button, action };
-                        send_control(&mut session, &mut wire, &message).await
+                        send_control(&mut session, wire, &message).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::Wheel { horizontal, vertical } => {
                         let message = ControlMessage::Wheel { horizontal, vertical };
-                        send_control(&mut session, &mut wire, &message).await
+                        send_control(&mut session, wire, &message).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::Key(key) => {
-                        send_control(&mut session, &mut wire, &ControlMessage::Key(key)).await
+                        send_control(&mut session, wire, &ControlMessage::Key(key)).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::SetQuality(update) => {
-                        send_control(&mut session, &mut wire, &ControlMessage::SetQuality(update)).await
+                        send_control(&mut session, wire, &ControlMessage::SetQuality(update)).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::RequestKeyframe => {
-                        send_control(&mut session, &mut wire, &ControlMessage::RequestKeyframe).await
+                        send_control(&mut session, wire, &ControlMessage::RequestKeyframe).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::ClipboardText(text) => {
                         if text.len() <= aurora_proto::MAX_TEXT_CLIPBOARD {
                             let message = ControlMessage::ClipboardText { text };
-                            send_control(&mut session, &mut wire, &message).await
+                            send_control(&mut session, wire, &message).await
                                 .map_err(|err| Failure::Network(err.to_string()))?;
                         }
                     }
@@ -870,7 +902,7 @@ async fn connected_loop(
                                         size: offer.size,
                                         sha256: offer.sha256.unwrap_or(FILE_DIGEST_PENDING),
                                     };
-                                    send_control(&mut session, &mut wire, &message)
+                                    send_control(&mut session, wire, &message)
                                         .await
                                         .map_err(|err| Failure::Network(err.to_string()))?;
                                     let _ = events.try_send(ControllerEvent::FileProgress {
@@ -907,7 +939,7 @@ async fn connected_loop(
                             if config.download_dir.is_none() {
                                 let _ = send_control(
                                     &mut session,
-                                    &mut wire,
+                                    wire,
                                     &ControlMessage::FileCancel { transfer_id },
                                 )
                                 .await;
@@ -927,7 +959,7 @@ async fn connected_loop(
                                 Ok(transfer) => {
                                     send_control(
                                         &mut session,
-                                        &mut wire,
+                                        wire,
                                         &ControlMessage::FileAccept { transfer_id },
                                     )
                                     .await
@@ -944,7 +976,7 @@ async fn connected_loop(
                                 Err(err) => {
                                     let _ = send_control(
                                         &mut session,
-                                        &mut wire,
+                                        wire,
                                         &ControlMessage::FileCancel { transfer_id },
                                     )
                                     .await;
@@ -971,7 +1003,7 @@ async fn connected_loop(
                             transfer.cancel();
                             let _ = send_control(
                                 &mut session,
-                                &mut wire,
+                                wire,
                                 &ControlMessage::FileCancel { transfer_id },
                             )
                             .await;
@@ -989,7 +1021,7 @@ async fn connected_loop(
                                 pending_upload = None;
                                 let _ = send_control(
                                     &mut session,
-                                    &mut wire,
+                                    wire,
                                     &ControlMessage::FileCancel { transfer_id },
                                 )
                                 .await;
@@ -1011,7 +1043,7 @@ async fn connected_loop(
                             let name = file.offer().name.clone();
                             let _ = send_control(
                                 &mut session,
-                                &mut wire,
+                                wire,
                                 &ControlMessage::FileCancel { transfer_id },
                             )
                             .await;
@@ -1039,7 +1071,7 @@ async fn connected_loop(
                         if !handled {
                             let _ = send_control(
                                 &mut session,
-                                &mut wire,
+                                wire,
                                 &ControlMessage::FileCancel { transfer_id },
                             )
                             .await;
@@ -1049,7 +1081,7 @@ async fn connected_loop(
                         ping_seq += 1;
                         last_ping = Some((ping_seq, Instant::now()));
                         let message = ControlMessage::Ping { sequence: ping_seq };
-                        send_control(&mut session, &mut wire, &message).await
+                        send_control(&mut session, wire, &message).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                 }
@@ -1144,10 +1176,7 @@ async fn connected_loop(
                     HostMessage::Pong { sequence } => {
                         if let Some((seq, started)) = last_ping {
                             if seq == sequence {
-                                let rtt_us = started.elapsed();
-                                let rtt_ms =
-                                    rtt_us.as_millis().min(u32::MAX as u128) as u32;
-                                active_heartbeat_rtt = Some(rtt_ms as u64);
+                                let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
                                 let _ =
                                     events.try_send(ControllerEvent::Latency(rtt_ms));
                             }
@@ -1189,7 +1218,7 @@ async fn connected_loop(
                         if config.download_dir.is_none() {
                             let _ = send_control(
                                 &mut session,
-                                &mut wire,
+                                wire,
                                 &ControlMessage::FileCancel { transfer_id },
                             )
                             .await;
@@ -1253,7 +1282,7 @@ async fn connected_loop(
                                     incoming_download = None;
                                     let _ = send_control(
                                         &mut session,
-                                        &mut wire,
+                                        wire,
                                         &ControlMessage::FileCancel { transfer_id },
                                     )
                                     .await;
@@ -1337,7 +1366,7 @@ async fn connected_loop(
                                 incoming_download = None;
                                 let _ = send_control(
                                     &mut session,
-                                    &mut wire,
+                                    wire,
                                     &ControlMessage::FileCancel { transfer_id },
                                 )
                                 .await;
@@ -1459,7 +1488,7 @@ async fn connected_loop(
                                 // on static screens.
                                 let _ = send_control(
                                     &mut session,
-                                    &mut wire,
+                                    wire,
                                     &ControlMessage::P2pAck { generation, seq },
                                 )
                                 .await;
@@ -1471,7 +1500,7 @@ async fn connected_loop(
                             p2p.last_activity = Instant::now();
                             let _ = send_control(
                                 &mut session,
-                                &mut wire,
+                                wire,
                                 &ControlMessage::P2pAck { generation, seq },
                             )
                             .await;
@@ -1505,61 +1534,50 @@ async fn connected_loop(
                     }
                 }
             }
-            probe = probe_rx.recv() => {
-                let Some(probe) = probe else { continue };
-                if probe.family == current_family {
-                    continue;
-                }
-                emit_route(events, &RelayChoice {
-                    family: current_family,
-                    remote: route.remote,
-                    rtt_ms: active_heartbeat_rtt,
-                    alternative_rtt_ms: Some(probe.rtt_ms),
-                    reason: route.reason.clone(),
-                });
-                let Some(active) = active_heartbeat_rtt else { continue };
-                let clear_win = probe.rtt_ms < active
-                    && active.saturating_sub(probe.rtt_ms) >= 25
-                    && active.saturating_sub(probe.rtt_ms) * 100 >= active * 30;
-                let rescues_bad_path =
-                    active >= 200 && probe.rtt_ms.saturating_mul(100) < active * 60;
+            Some((active, alternative)) = probe_rx.recv() => {
+                route.rtt_ms = active;
+                route.alternative_rtt_ms = alternative;
+                emit_route(events, &route);
                 let transfers_idle = pending_upload.is_none()
                     && active_upload.is_none()
+                    && upload_ack.is_none()
                     && incoming_download.is_none();
-                if (clear_win || rescues_bad_path) && !p2p.active && transfers_idle {
-                    switch_votes = switch_votes.saturating_add(1);
-                } else {
+                let Some((active, alternative)) = route_improvement(active, alternative)
+                    .filter(|_| !p2p.active && transfers_idle)
+                else {
                     switch_votes = 0;
-                }
+                    continue;
+                };
+                switch_votes = switch_votes.saturating_add(1);
                 if switch_votes >= ROUTE_SWITCH_VOTES && config.auto_reconnect
                     && relay_preferences().switches_allowed(&relay_key)
                 {
-                    relay_preferences().prefer(&relay_key, probe.family);
                     let _ = events.try_send(ControllerEvent::Notice(
                         NoticeLevel::Info,
                         format!(
                             "检测到 {} 线路更流畅（{}ms vs {}ms），正在切换",
-                            probe.family.as_str(),
-                            probe.rtt_ms,
+                            alt_family.as_str(),
+                            alternative,
                             active,
                         ),
                     ));
-                    return Err(Failure::Network(format!(
-                        "切换至更流畅的 {} 线路",
-                        probe.family.as_str()
-                    )));
+                    return Err(Failure::RouteSwitch {
+                        family: alt_family,
+                        reason: format!("切换至更流畅的 {} 线路", alt_family.as_str()),
+                    });
                 }
             }
             _ = heartbeat.tick() => {
                 if heartbeat_expired(last_inbound, Instant::now(), HEARTBEAT_TIMEOUT) {
-                    return Err(Failure::Network(
+                    return Err(Failure::on_relay_loss(
+                        can_switch_family.then_some(alt_family),
                         "心跳超时：30 秒未收到被控端消息".into(),
                     ));
                 }
                 ping_seq += 1;
                 last_ping = Some((ping_seq, Instant::now()));
                 let message = ControlMessage::Ping { sequence: ping_seq };
-                send_control(&mut session, &mut wire, &message).await
+                send_control(&mut session, wire, &message).await
                     .map_err(|err| Failure::Network(err.to_string()))?;
             }
             _ = sweep.tick() => {
@@ -1571,7 +1589,7 @@ async fn connected_loop(
                         pending_upload = None;
                         let _ = send_control(
                             &mut session,
-                            &mut wire,
+                            wire,
                             &ControlMessage::FileCancel { transfer_id },
                         )
                         .await;
@@ -1623,7 +1641,7 @@ async fn connected_loop(
                             let transferred = offset.saturating_add(data.len() as u64);
                             if let Err(err) = send_control(
                                 &mut session,
-                                &mut wire,
+                                wire,
                                 &ControlMessage::FileChunk {
                                     transfer_id: offer.transfer_id,
                                     offset,
@@ -1656,7 +1674,7 @@ async fn connected_loop(
                             };
                             if let Err(err) = send_control(
                                 &mut session,
-                                &mut wire,
+                                wire,
                                 &ControlMessage::FileDigest {
                                     transfer_id: offer.transfer_id,
                                     sha256: digest,
@@ -1669,7 +1687,7 @@ async fn connected_loop(
                             }
                             match send_control(
                                 &mut session,
-                                &mut wire,
+                                wire,
                                 &ControlMessage::FileComplete {
                                     transfer_id: offer.transfer_id,
                                 },
@@ -1696,7 +1714,7 @@ async fn connected_loop(
                 if let Some(error) = failed {
                     let _ = send_control(
                         &mut session,
-                        &mut wire,
+                        wire,
                         &ControlMessage::FileCancel {
                             transfer_id: offer.transfer_id,
                         },
@@ -1716,7 +1734,7 @@ async fn connected_loop(
                 match clipboard_event {
                     Some(text) => {
                         let message = ControlMessage::ClipboardText { text };
-                        send_control(&mut session, &mut wire, &message).await
+                        send_control(&mut session, wire, &message).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     None => clipboard.shutdown(),
@@ -1777,6 +1795,7 @@ fn send_control<'a>(
 async fn run_frame_decoder(
     mut jobs: watch::Receiver<Option<FrameDecodeJob>>,
     events: mpsc::Sender<ControllerEvent>,
+    session_id: u64,
 ) {
     loop {
         if jobs.changed().await.is_err() {
@@ -1785,7 +1804,8 @@ async fn run_frame_decoder(
         let Some(job) = jobs.borrow_and_update().clone() else {
             continue;
         };
-        let decoded = match tokio::task::spawn_blocking(move || decode_frame(job)).await {
+        let decoded = match tokio::task::spawn_blocking(move || decode_frame(job, session_id)).await
+        {
             Ok(Ok(frame)) => frame,
             Ok(Err(error)) => {
                 let _ = events.try_send(ControllerEvent::Notice(
@@ -1807,7 +1827,7 @@ async fn run_frame_decoder(
     }
 }
 
-fn decode_frame(job: FrameDecodeJob) -> Result<RemoteFrame, String> {
+fn decode_frame(job: FrameDecodeJob, session_id: u64) -> Result<RemoteFrame, String> {
     let FrameDecodeJob {
         frame,
         via_p2p,
@@ -1821,6 +1841,7 @@ fn decode_frame(job: FrameDecodeJob) -> Result<RemoteFrame, String> {
     let rgba = image.to_rgba8();
     let jpeg_bytes = frame.data.len();
     Ok(RemoteFrame {
+        session_id,
         seq: frame.seq,
         monitor_id: frame.monitor_id,
         width: rgba.width(),
@@ -1863,6 +1884,7 @@ mod tests {
         assert!(!ControllerStatus::Connecting.is_terminal());
         assert!(ControllerStatus::AuthFailed("x".into()).is_terminal());
         assert!(ControllerStatus::Connected {
+            session_id: 1,
             host: "pc".into(),
             os: "windows".into(),
             monitors: Vec::new()
@@ -1874,6 +1896,16 @@ mod tests {
     fn reconnected_session_accepts_frame_sequence_restart() {
         assert!(!accepts_frame(1200, 1));
         assert!(accepts_frame(0, 1));
+    }
+
+    #[test]
+    fn route_switch_requires_a_clear_win_between_two_relay_measurements() {
+        assert_eq!(route_improvement(Some(140), Some(55)), Some((140, 55)));
+        assert_eq!(route_improvement(Some(140), Some(103)), None);
+        assert_eq!(route_improvement(Some(30), Some(6)), None);
+        assert_eq!(route_improvement(Some(55), Some(140)), None);
+        assert_eq!(route_improvement(None, Some(10)), None);
+        assert_eq!(route_improvement(Some(140), None), None);
     }
 
     #[test]

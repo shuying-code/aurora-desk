@@ -94,6 +94,7 @@ pub struct MonitorSnapshot {
 pub struct ControllerSnapshot {
     pub status: String,
     pub live: bool,
+    pub session_id: Option<u64>,
     pub host: String,
     pub os: String,
     pub relay_family: Option<String>,
@@ -151,6 +152,7 @@ pub struct UiSnapshot {
 
 #[derive(Debug, Clone)]
 pub struct FramePacket {
+    pub session_id: u64,
     pub seq: u64,
     pub width: u32,
     pub height: u32,
@@ -309,6 +311,14 @@ impl BackgroundRuntime {
             .expect("background runtime poisoned")
             .shared
             .publish_frame(frame);
+    }
+
+    pub fn clear_frame(&self) {
+        self.inner
+            .lock()
+            .expect("background runtime poisoned")
+            .shared
+            .clear_frame();
     }
 
     pub fn take_commands(&self) -> VecDeque<UiCommand> {

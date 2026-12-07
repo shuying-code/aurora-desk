@@ -9,7 +9,7 @@
     settingsBuilt: false,
     settingsDirty: false,
     lastNoticeId: 0,
-    wasLive: false,
+    frameSession: null,
     lastFrameSeq: 0,
     frameBusy: false,
     frameTimer: 0,
@@ -175,16 +175,23 @@
   }
 
   function applySnapshot(snapshot) {
+    const wasLive = isLive();
     state.snapshot = snapshot;
     const controller = snapshot.controller || {};
     const share = snapshot.share || {};
     const ui = snapshot.ui || {};
 
-    if (controller.live && !state.wasLive) {
+    const frameSession = controller.live ? controller.session_id : null;
+    if (frameSession !== state.frameSession) {
+      state.frameSession = frameSession;
       state.lastFrameSeq = 0;
+      const canvas = $("screen");
+      canvas.getContext("2d", { alpha: false }).clearRect(0, 0, canvas.width, canvas.height);
+      $("canvas-empty").hidden = false;
+    }
+    if (controller.live && !wasLive) {
       setPage("connect");
     }
-    state.wasLive = Boolean(controller.live);
 
     renderConnection(controller);
     renderViewer(controller);
@@ -679,16 +686,22 @@
   }
 
   async function frameLoop() {
-    if (!state.quitting && isLive() && !state.frameBusy) {
+    const session = state.frameSession;
+    if (!state.quitting && session != null && !state.frameBusy) {
       state.frameBusy = true;
       try {
-        const response = await api(`/api/frame?after=${state.lastFrameSeq}`);
-        if (response.status === 200) {
-          const seq = Number(response.headers.get("x-frame-seq") || 0);
+        const response = await api(`/api/frame?session_id=${session}&after=${state.lastFrameSeq}`);
+        if (response.status === 200 && response.headers.get("x-frame-session-id") === String(session)) {
+          const seq = response.headers.get("x-frame-seq");
           const blob = await response.blob();
           const bitmap = await createImageBitmap(blob);
-          drawFrame(bitmap, seq, blob.size);
-          bitmap.close?.();
+          try {
+            if (session === state.frameSession && !state.quitting) {
+              drawFrame(bitmap, seq, blob.size);
+            }
+          } finally {
+            bitmap.close();
+          }
         }
       } catch (_) {
         // Snapshot polling already reports a dead backend; frame loss is transient.

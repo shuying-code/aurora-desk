@@ -309,7 +309,7 @@ cargo run -p aurora-client --offline
 | 管理员 Web 控制台与浏览器接管 | Windows 已实测 | `/admin` 管理员登录、在线 host/controller 快照、会话码/IP/时长、`/api/admin/*` 受保护接口；可从页面直接进入 `/app` 完成真实 Noise 远控 |
 | 浏览器 controller | Windows 已实测 | 同源 `/app`，WASM 内完成 Noise/Argon2id/bincode；收到真实 JPEG，键鼠真实注入；仅 relay 数据面 |
 | 本地浏览器工作台与后台运行 | Windows 已实测 | 默认 `127.0.0.1:17865`；浏览器直连、召唤/隐藏客户端、全局快捷键、明确退出；关闭窗口只隐藏到后台 |
-| IPv6/IPv4 自适应中继线路 | Windows 已实测 | 客户端与被控端解析中继域名后并发评估 IPv6/IPv4：分别完成 TCP+TLS+WS 握手并测 Ping RTT，综合选择更流畅的一侧，接近时优先 IPv6；会话内定时探测备用线路，明显更快时自动切换；无 IPv6 时自动仅用 IPv4 |
+| IPv6/IPv4 自适应中继线路 | Windows 已实测 | 主控端和被控端并发探测中继域名的 IPv4/IPv6，按连通性和 WebSocket 延迟选线。延迟接近时沿用已选线路，首次优先 IPv6。开启断线重连后，主控端可在备用线路连续明显更快时自动重连切换；单一 IP 地址直接走对应协议。 |
 | UDP rendezvous / NAT 打洞探测 | Windows 本机已实测 | 独立 `aurora-p2p-server` 或 relay 内嵌；真实双进程 `punch_ok`，跨公网 NAT 未验收 |
 | P2P 屏幕数据面 | Windows 本机已实测 | 打洞后 QUIC + Noise 承载屏幕帧，失败/5 秒无数据自动回退 relay；跨公网 NAT/弱网未验收 |
 | 被控端屏幕采集与 JPEG | Windows 已实测 | `xcap` 真实采集；采集在线程 + 有界 channel 中运行 |

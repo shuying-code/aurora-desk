@@ -115,6 +115,7 @@
     viewerVisible = true;
     state.connecting = false;
     pendingFrame = null;
+    lastPongAt = Date.now();
     showStatusOnline();
     $("connect-panel").hidden = true;
     $("viewer").hidden = false;
@@ -296,23 +297,21 @@
     try {
       while (pendingFrame && connected) {
         const event = pendingFrame;
+        const frameSocket = socket;
         pendingFrame = null;
-        // A newer frame arrived while this one was waiting. Do not spend CPU
-        // decoding a frame that is already stale.
-        if (pendingFrame) continue;
         let decoded;
         try {
           decoded = await decodeJpeg(event.jpeg_base64);
         } catch (_) {
           continue;
         }
-        frameCount = event.frames;
-        state.frames = frameCount;
-        if (pendingFrame || !connected) {
+        if (socket !== frameSocket || pendingFrame || !connected) {
           decoded.bitmap.close();
           continue;
         }
         drawBitmap(decoded.bitmap, event.width, event.height);
+        frameCount = event.frames;
+        state.frames = frameCount;
         lastFrame = {
           width: event.width,
           height: event.height,
@@ -329,13 +328,10 @@
       }
     } finally {
       framePumpRunning = false;
-      if (pendingFrame && connected) {
-        setTimeout(pumpFrames, 0);
-      }
     }
   }
 
-  async function handleHostPayload(base64) {
+  function handleHostPayload(base64) {
     const event = call1("aurora_open_host", base64);
     if (event.kind === "welcome") {
       if (event.version !== 3) {
@@ -364,7 +360,10 @@
     }
     if (event.kind === "frame") {
       pendingFrame = event;
-      pumpFrames().catch((error) => failSession(error));
+      const frameSocket = socket;
+      pumpFrames().catch((error) => {
+        if (socket === frameSocket) failSession(error);
+      });
       return;
     }
     if (event.kind === "pong") {
@@ -384,12 +383,8 @@
 
   function handleRelayMessage(message) {
     switch (message.type) {
-      case "joined":
-        handshakeStage = "awaiting_msg2";
-        setStatus("正在建立端到端加密…", null);
-        break;
       case "payload":
-        handleEncrypted(message.data).catch((error) => failSession(error));
+        handleEncrypted(message.data);
         break;
       case "error":
         failSession(new Error(`中继拒绝: ${formatRelayError(message.error)}`));
@@ -405,7 +400,7 @@
     }
   }
 
-  async function handleEncrypted(base64) {
+  function handleEncrypted(base64) {
     if (handshakeStage === "awaiting_msg2") {
       const result = call1("aurora_handshake2", base64);
       sendPayload(result.msg3);
@@ -416,7 +411,7 @@
     }
     if (handshakeStage === "awaiting_welcome" || handshakeStage === "ready") {
       if (handshakeStage === "awaiting_welcome") handshakeStage = "ready";
-      await handleHostPayload(base64);
+      handleHostPayload(base64);
       return;
     }
     throw new Error("收到意外的加密数据");
@@ -438,15 +433,19 @@
   }
 
   function closeSocket() {
-    if (socket) {
+    const connection = socket;
+    socket = null;
+    if (connection) {
       try {
-        socket.close();
+        connection.close();
       } catch (_) {}
-      socket = null;
     }
     connected = false;
     state.connected = false;
     pendingFrame = null;
+    lastPointer = null;
+    if (pointerRaf) cancelAnimationFrame(pointerRaf);
+    pointerRaf = 0;
     clearInterval(pingTimer);
     pingTimer = 0;
     lastPongAt = Date.now();
@@ -477,13 +476,20 @@
       $("password-input").value = "";
       const url = relayWebSocketUrl(relay);
       setStatus("正在连接中继…", null);
-      socket = new WebSocket(url);
-      socket.binaryType = "arraybuffer";
-      socket.addEventListener("open", () => {
+      const connection = new WebSocket(url);
+      socket = connection;
+      connection.binaryType = "arraybuffer";
+      connection.addEventListener("open", () => {
+        if (socket !== connection) return;
         setStatus("已连接中继，等待房间…", null);
-        sendJson({ type: "join", code });
+        try {
+          sendJson({ type: "join", code });
+        } catch (error) {
+          failSession(error);
+        }
       });
-      socket.addEventListener("message", (event) => {
+      connection.addEventListener("message", (event) => {
+        if (socket !== connection) return;
         try {
           if (typeof event.data !== "string") {
             const bytes = new Uint8Array(event.data);
@@ -491,7 +497,7 @@
             for (let offset = 0; offset < bytes.length; offset += 0x8000) {
               binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
             }
-            handleEncrypted(btoa(binary)).catch((error) => failSession(error));
+            handleEncrypted(btoa(binary));
             return;
           }
           const message = JSON.parse(event.data);
@@ -507,15 +513,17 @@
           failSession(error);
         }
       });
-      socket.addEventListener("error", () => failSession(new Error("无法连接 relay WebSocket")));
-      socket.addEventListener("close", () => {
-        if (connected) {
-          setStatus("连接已断开", "offline");
-          showConnect("连接已断开，请重新连接");
-        }
+      connection.addEventListener("error", () => {
+        if (socket === connection) failSession(new Error("无法连接 relay WebSocket"));
+      });
+      connection.addEventListener("close", () => {
+        if (socket !== connection) return;
+        setStatus(connected ? "连接已断开" : "中继在连接完成前关闭", "offline");
+        closeSocket();
+        showConnect("连接已断开，请重新连接");
       });
       pingTimer = setInterval(() => {
-        if (!connected) return;
+        if (socket !== connection || !connected) return;
         pingSequence += 1;
         try {
           const ping = call1Number("aurora_ping", pingSequence);

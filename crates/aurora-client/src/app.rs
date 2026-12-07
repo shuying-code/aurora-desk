@@ -89,15 +89,6 @@ impl Default for RemoteView {
     }
 }
 
-impl RemoteView {
-    fn begin_session(&mut self) {
-        self.last_seq = 0;
-        self.last_frame_at = None;
-        self.fps_estimate = 0.0;
-        self.bandwidth_kbps = 0.0;
-    }
-}
-
 pub struct AuroraApp {
     runtime: tokio::runtime::Handle,
     page: Page,
@@ -337,6 +328,7 @@ impl AuroraApp {
         if let Some(mut session) = self.session.take() {
             session.stop();
         }
+        self.background_runtime.clear_frame();
         self.password_input.zeroize();
         self.transport = None;
         self.route = None;
@@ -358,8 +350,12 @@ impl AuroraApp {
         for event in events {
             match event {
                 ControllerEvent::Status(status) => {
+                    if status.session_id() != self.status.session_id() {
+                        latest_frame = None;
+                        self.background_runtime.clear_frame();
+                    }
                     if let ControllerStatus::Connected { monitors, .. } = &status {
-                        self.remote.begin_session();
+                        self.remote = RemoteView::default();
                         self.route = None;
                         self.pending_pointer = None;
                         self.last_modifiers = egui::Modifiers::default();
@@ -371,10 +367,11 @@ impl AuroraApp {
                     self.status = status;
                 }
                 ControllerEvent::Frame(frame) => {
-                    if latest_frame
-                        .as_ref()
-                        .map(|current: &crate::session::RemoteFrame| frame.seq > current.seq)
-                        .unwrap_or(true)
+                    if self.status.session_id() == Some(frame.session_id)
+                        && latest_frame
+                            .as_ref()
+                            .map(|current: &crate::session::RemoteFrame| frame.seq > current.seq)
+                            .unwrap_or(true)
                     {
                         latest_frame = Some(frame);
                     }
@@ -512,6 +509,7 @@ impl AuroraApp {
                 self.remote.jpeg_bytes as f32 * 8.0 * self.remote.fps_estimate / 1000.0;
             self.remote.last_frame_at = Some(frame.received_at);
             self.background_runtime.publish_frame(FramePacket {
+                session_id: frame.session_id,
                 seq: frame.seq,
                 width: frame.width,
                 height: frame.height,
@@ -1078,6 +1076,7 @@ impl AuroraApp {
         let controller = ControllerSnapshot {
             status: self.status.label(),
             live: self.status.is_live(),
+            session_id: self.status.session_id(),
             host,
             os,
             relay_family: route.map(|route| route.family.clone()),

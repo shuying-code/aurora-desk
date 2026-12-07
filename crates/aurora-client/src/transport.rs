@@ -1,5 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
-use aurora_net::{connect_evaluated, relay_preferences, RelayChoice, RelayEndpoint};
+use aurora_net::{
+    connect_with_preference, relay_preferences, IpFamily, RelayChoice, RelayEndpoint,
+};
 use aurora_proto::{RelayClientMessage, RelayServerMessage, DEFAULT_PORT, MAX_WS_MESSAGE};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -8,9 +10,8 @@ use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Budget for one evaluated connect (DNS + dual race + two pings). The caller
-/// still wraps the whole call in its own timeout.
 const CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(11);
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 pub fn websocket_url(input: &str) -> Result<String> {
     let trimmed = input.trim();
@@ -34,6 +35,13 @@ pub fn websocket_url(input: &str) -> Result<String> {
 }
 
 pub async fn connect_relay(input: &str) -> Result<(Ws, RelayChoice, RelayEndpoint)> {
+    connect_relay_with_preference(input, None).await
+}
+
+pub(crate) async fn connect_relay_with_preference(
+    input: &str,
+    preferred: Option<IpFamily>,
+) -> Result<(Ws, RelayChoice, RelayEndpoint)> {
     let url = websocket_url(input)?;
     let (mut request, endpoint) =
         RelayEndpoint::from_url(&url).with_context(|| format!("无效的中继地址: {url}"))?;
@@ -47,12 +55,13 @@ pub async fn connect_relay(input: &str) -> Result<(Ws, RelayChoice, RelayEndpoin
         .read_buffer_size(256 * 1024)
         .write_buffer_size(64 * 1024)
         .max_write_buffer_size(2 * 1024 * 1024);
-    let (ws, choice) = connect_evaluated(
+    let (ws, choice) = connect_with_preference(
         &endpoint,
         Some(config),
         request,
         CONNECT_BUDGET,
         Some(relay_preferences()),
+        preferred,
     )
     .await
     .with_context(|| format!("无法连接中继 {url}"))?;
@@ -85,7 +94,9 @@ pub async fn recv_relay(ws: &mut Ws) -> Result<RelayServerMessage> {
                 });
             }
             Message::Ping(data) => {
-                ws.send(Message::Pong(data)).await?;
+                tokio::time::timeout(SEND_TIMEOUT, ws.send(Message::Pong(data)))
+                    .await
+                    .context("回复中继心跳超时")??;
             }
             Message::Pong(_) => {}
             Message::Close(frame) => {
@@ -118,20 +129,40 @@ pub async fn send_payload(ws: &mut Ws, data: Vec<u8>) -> Result<()> {
 
 pub struct RelayWire {
     pub ws: Ws,
+    connection_failed: bool,
 }
 
 impl RelayWire {
     pub fn new(ws: Ws) -> Self {
-        Self { ws }
+        Self {
+            ws,
+            connection_failed: false,
+        }
+    }
+
+    pub(crate) fn connection_failed(&self) -> bool {
+        self.connection_failed
     }
 
     pub async fn send_payload(&mut self, data: Vec<u8>) -> Result<()> {
-        send_payload(&mut self.ws, data).await
+        if self.connection_failed {
+            bail!("中继写入已中断");
+        }
+        let result = tokio::time::timeout(SEND_TIMEOUT, send_payload(&mut self.ws, data))
+            .await
+            .context("发送中继消息超时")
+            .and_then(|sent| sent);
+        // A failed send may have consumed a Noise nonce or queued part of a frame.
+        self.connection_failed = result.is_err();
+        result
     }
 
     pub async fn recv_payload(&mut self) -> Result<Vec<u8>> {
         loop {
-            match recv_relay(&mut self.ws).await? {
+            let event = recv_relay(&mut self.ws).await.inspect_err(|_| {
+                self.connection_failed = true;
+            })?;
+            match event {
                 RelayServerMessage::Payload { data } => return Ok(data),
                 RelayServerMessage::Error { error } => {
                     bail!("中继拒绝: {error:?}");
@@ -151,13 +182,12 @@ impl RelayWire {
 }
 
 pub async fn join_room(ws: &mut Ws, code: &str) -> Result<()> {
-    send_relay(
-        ws,
-        &RelayClientMessage::Join {
-            code: code.to_string(),
-        },
-    )
-    .await?;
+    let join = RelayClientMessage::Join {
+        code: code.to_string(),
+    };
+    tokio::time::timeout(SEND_TIMEOUT, send_relay(ws, &join))
+        .await
+        .context("发送加入会话请求超时")??;
     let timeout = tokio::time::timeout(std::time::Duration::from_secs(10), recv_relay(ws));
     match timeout.await {
         Ok(Ok(RelayServerMessage::Joined { .. })) => Ok(()),

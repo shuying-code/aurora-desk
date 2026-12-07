@@ -41,6 +41,8 @@ pub const RECONNECT_BASE: Duration = Duration::from_secs(1);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
 const CONTROL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
 const CONTROL_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
+const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const RELAY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
 const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -244,7 +246,7 @@ async fn host_task(
         if attempt == 0 {
             set_status(&status, HostStatus::Starting);
         }
-        match serve_once(&config, &code, password.as_str(), &status).await {
+        match serve_once(&config, &code, password.as_str(), &status, &mut attempt).await {
             Ok(()) => {
                 set_status(&status, HostStatus::Stopped);
                 return;
@@ -271,6 +273,7 @@ async fn serve_once(
     code: &str,
     password: &str,
     status: &watch::Sender<HostStatus>,
+    attempt: &mut u32,
 ) -> Result<()> {
     let (mut host_info, targets) = tokio::task::spawn_blocking({
         let device_name = config.device_name.clone();
@@ -336,6 +339,7 @@ async fn serve_once(
         },
     )
     .await?;
+    *attempt = 0;
     set_status(
         status,
         HostStatus::Connected {
@@ -1336,18 +1340,14 @@ async fn connect(url: &str) -> Result<(Ws, RelayChoice)> {
         .read_buffer_size(256 * 1024)
         .write_buffer_size(64 * 1024)
         .max_write_buffer_size(2 * 1024 * 1024);
-    let (ws, choice) = tokio::time::timeout(
+    let (ws, choice) = connect_evaluated(
+        &endpoint,
+        Some(config),
+        request,
         CONNECT_TIMEOUT,
-        connect_evaluated(
-            &endpoint,
-            Some(config),
-            request,
-            CONNECT_TIMEOUT,
-            Some(relay_preferences()),
-        ),
+        Some(relay_preferences()),
     )
-    .await
-    .map_err(|_| anyhow!("连接中继超时"))??;
+    .await?;
     let _ = ws.get_ref().get_ref().set_nodelay(true);
     info!(
         family = %choice.family.as_str(),
@@ -1398,14 +1398,15 @@ async fn wait_created(ws: &mut Ws, _code: &str) -> Result<()> {
 
 async fn wait_peer(wire: &mut HostWire) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(ROOM_LIFETIME_SECS);
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    let mut last_inbound = tokio::time::Instant::now();
+    let mut heartbeat = tokio::time::interval(RELAY_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
     loop {
         tokio::select! {
-            message = tokio::time::timeout_at(deadline, wire.recv_event()) => {
-                let message = message.map_err(|_| anyhow!("等待控制端超时"))??;
-                match message {
+            message = wire.recv_event() => {
+                last_inbound = tokio::time::Instant::now();
+                match message? {
                     RelayServerMessage::PeerJoined => return Ok(()),
                     RelayServerMessage::PeerLeft => continue,
                     RelayServerMessage::Error { error } => bail!("中继错误: {error:?}"),
@@ -1413,7 +1414,14 @@ async fn wait_peer(wire: &mut HostWire) -> Result<()> {
                 }
             }
             _ = heartbeat.tick() => {
-                wire.send_ping().await?;
+                tokio::time::timeout(CONTROL_HEARTBEAT_INTERVAL, wire.send_ping())
+                    .await.context("发送中继心跳超时")??;
+            }
+            _ = tokio::time::sleep_until(last_inbound + RELAY_HEARTBEAT_TIMEOUT) => {
+                bail!("等待控制端时中继心跳超时");
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                bail!("等待控制端超时");
             }
         }
     }

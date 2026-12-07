@@ -9,5 +9,6 @@
 mod dual;
 
 pub use dual::{
-    connect_evaluated, relay_preferences, IpFamily, RelayChoice, RelayEndpoint, StickyPreferences,
+    connect_evaluated, connect_with_preference, relay_preferences, IpFamily, RelayChoice,
+    RelayEndpoint, StickyPreferences,
 };

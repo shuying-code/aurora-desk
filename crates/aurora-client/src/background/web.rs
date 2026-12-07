@@ -58,6 +58,10 @@ impl SharedState {
         *self.frame.write().expect("frame poisoned") = Some(frame);
     }
 
+    pub fn clear_frame(&self) {
+        self.frame.write().expect("frame poisoned").take();
+    }
+
     pub fn push_command(&self, command: UiCommand) {
         let mut commands = self.commands.lock().expect("commands poisoned");
         while commands.len() >= MAX_QUEUED_COMMANDS {
@@ -251,6 +255,7 @@ async fn api_snapshot(
 
 #[derive(Deserialize)]
 struct FrameQuery {
+    session_id: Option<u64>,
     after: Option<u64>,
 }
 
@@ -265,13 +270,16 @@ async fn api_frame(
     let Some(frame) = state.frame() else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    if query.after.map(|after| frame.seq <= after).unwrap_or(false) {
+    if query.session_id.is_some_and(|id| id != frame.session_id)
+        || query.after.is_some_and(|after| frame.seq <= after)
+    {
         return StatusCode::NO_CONTENT.into_response();
     }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
         .header(header::CACHE_CONTROL, "no-store")
+        .header("x-frame-session-id", frame.session_id.to_string())
         .header("x-frame-seq", frame.seq.to_string())
         .header("x-frame-width", frame.width.to_string())
         .header("x-frame-height", frame.height.to_string())
@@ -368,5 +376,47 @@ mod tests {
         let html = render_index(&shared);
         assert!(html.contains(&format!("content=\"{}\"", shared.token())));
         assert!(!html.contains("__AURORA_TOKEN__"));
+    }
+
+    #[tokio::test]
+    async fn frame_requests_are_scoped_to_the_selected_session() {
+        let shared = state();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+        headers.insert("x-aurora-token", shared.token().parse().unwrap());
+        let fetch = |session_id, after| {
+            api_frame(
+                State(shared.clone()),
+                headers.clone(),
+                Query(FrameQuery {
+                    session_id: Some(session_id),
+                    after: Some(after),
+                }),
+            )
+        };
+        shared.publish_frame(FramePacket {
+            session_id: 1,
+            seq: 9_000,
+            width: 1,
+            height: 1,
+            jpeg: "old".into(),
+        });
+        assert_eq!(fetch(2, 0).await.status(), StatusCode::NO_CONTENT);
+
+        shared.clear_frame();
+        assert_eq!(fetch(1, 0).await.status(), StatusCode::NO_CONTENT);
+        shared.publish_frame(FramePacket {
+            session_id: 2,
+            seq: 2,
+            width: 1,
+            height: 1,
+            jpeg: "new".into(),
+        });
+        assert_eq!(fetch(1, 9_000).await.status(), StatusCode::NO_CONTENT);
+        let response = fetch(2, 0).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-frame-session-id"], "2");
+        assert_eq!(response.headers()["x-frame-seq"], "2");
+        assert_eq!(fetch(2, 2).await.status(), StatusCode::NO_CONTENT);
     }
 }
