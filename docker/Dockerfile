@@ -7,6 +7,10 @@
 FROM rust:1.89-bookworm AS builder
 WORKDIR /app
 COPY . .
+# relay 内嵌 aurora-core WASM，镜像构建前先重建，保证 /app 与源码同步
+RUN rustup target add wasm32-unknown-unknown
+RUN cargo build -p aurora-web-core --target wasm32-unknown-unknown --release \
+ && cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
 RUN cargo build --release -p aurora-relay --bin aurora-relay
 
 FROM debian:bookworm-slim

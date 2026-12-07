@@ -1,5 +1,7 @@
 [CmdletBinding()]
 param(
+    # 仅使用本地依赖缓存，不访问网络（适合无网络或已缓存机器）
+    [switch]$Offline,
     [string]$TargetDir = $env:CARGO_TARGET_DIR
 )
 
@@ -12,7 +14,8 @@ $env:CARGO_TARGET_DIR = $TargetDir
 
 Push-Location $repoRoot
 try {
-    cargo build -p aurora-web-core --target wasm32-unknown-unknown --release --offline
+    $offlineArgs = if ($Offline) { @('--offline') } else { @() }
+    cargo build -p aurora-web-core --target wasm32-unknown-unknown --release @offlineArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }

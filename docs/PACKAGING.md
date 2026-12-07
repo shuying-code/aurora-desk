@@ -10,7 +10,7 @@
 | 目标端 | 产物 | 架构 | 定位 |
 | --- | --- | --- | --- |
 | Windows 10/11 | `aurora-desk-windows-x64.zip` | x86_64 | client + host + relay + p2p，已本机验证 |
-| macOS 12+ | `aurora-desk-macos-universal.tar.gz` | universal（x86_64 + arm64） | 同上；需屏幕录制/辅助功能授权，未实机验证 |
+| macOS 12+ | `aurora-desk-macos-universal.tar.gz` | universal（x86_64 + arm64） | GUI 为 `Aurora Desk.app` bundle（ad-hoc 签名）；需屏幕录制/辅助功能授权，未实机验证 |
 | Linux X11 | `aurora-desk-linux-x64.tar.gz` | x86_64 | 同上；X11 代码路径，未实机验证 |
 | Linux ARM（SBC/树莓派/刷 Linux 的电视盒子与 NAS） | `aurora-desk-linux-arm64.tar.gz`、`aurora-desk-linux-armv7.tar.gz` | aarch64 / armv7 | host + relay 常驻设备的首选 |
 | Android 手机 / Android TV 盒子 | `aurora-desk-viewer-arm64.apk`、`aurora-desk-viewer-armeabi-v7a.apk` | arm64-v8a / armeabi-v7a | controller 端（查看并控制其他设备），不能作为被控端 |
@@ -19,7 +19,8 @@
 
 所有 artifacts 由 [.github/workflows/release.yml](../.github/workflows/release.yml)
 在 workflow_dispatch 输入 tag 后构建，release job 汇总统一定稿并生成
-`SHA256SUMS.txt`。
+`SHA256SUMS.txt`。Windows/macOS/Linux 包与 Docker 镜像内的 relay 都会在打包前重建
+`aurora-web-core` WASM 再编译，避免内嵌过期的浏览器客户端。
 
 ## 构建
 
@@ -90,8 +91,10 @@ chmod +x aurora-desk-macos-universal/*
 xattr -dr com.apple.quarantine aurora-desk-macos-universal  # 未公证产物的临时放行
 ```
 
-首次运行需在「系统设置 → 隐私与安全性」授予屏幕录制（host）与辅助功能（host），
-授权后重启应用。未签名未公证，替代分发的安装体验不可承诺。
+控制端通过 `aurora-desk-macos-universal/Aurora Desk.app` 运行（`.app` bundle 与
+ad-hoc 签名可让 macOS 的屏幕录制/辅助功能授权稳定绑定到应用）；`aurora-host`
+等仍为命令行工具。首次运行 host 需在「系统设置 → 隐私与安全性」授予屏幕录制与
+辅助功能，授权后重启应用。未用 Developer ID 签名未公证，替代分发的安装体验不可承诺。
 
 ### Linux
 
@@ -109,7 +112,8 @@ adb install aurora-desk-viewer-armeabi-v7a.apk   # 老设备/部分盒子
 Android TV 盒子通常没有应用商店上架，可用 `adb connect <盒子IP>` 走 ADB 安装，
 或用 U 盘拷贝 APK 后安装。APK 定位是 controller 端：装上后从手机/电视控制
 运行 Windows/macOS/Linux host 的设备；Android 设备本身不作为被控端。
-TV 遥控器方向键/确定键到远控输入的映射待真机验收。
+APK 已声明 `LEANBACK_LAUNCHER`，sideload 后出现在 TV 主屏。TV 遥控器方向键/
+确定键到远控输入的映射待真机验收。
 
 ### iOS / iPadOS
 
@@ -137,23 +141,35 @@ relay 自身不终止 TLS，公网必须放在 Caddy/Nginx 后面并只发布
 | --- | --- |
 | Windows | 未代码签名。SmartScreen 提示是预期行为；正式分发需 OV/EV 证书 + signtool |
 | macOS | 未签名未公证。Gatekeeper 需手动放行；正式分发需 Developer ID 签名 + notarytool 公证 |
-| Android | cargo-apk 默认 debug keystore 签名，只用于测试。发布签名用 keytool 生成 keystore 后 zipAlign + apksigner 重签 |
+| Android | CI 优先用 `ANDROID_KEYSTORE_BASE64` + `ANDROID_KEYSTORE_PASSWORD` Secret 签名；未配置时 dev keystore 兜底（产物不可覆盖升级） |
 | Linux | 无签名/无 deb/rpm/AppImage，当前为 tar.gz 裸包 |
 | Docker | ghcr.io 摘要可验证（`docker buildx imagetools inspect`），未做 cosign |
 
-Android 发布签名示例（JDK 17）：
+Android 发布签名：CI 优先使用仓库 Secrets `ANDROID_KEYSTORE_BASE64`（JKS 文件的
+base64）与 `ANDROID_KEYSTORE_PASSWORD` 签名，两个 Secret 通过
+`CARGO_APK_RELEASE_KEYSTORE` / `CARGO_APK_RELEASE_PASSWORD` 环境变量传给 cargo-apk，
+保证每个 release 签名密钥一致、已装用户可覆盖升级。未配置 Secret 时 CI 用一次性
+dev keystore 签名，产物不能覆盖安装到此前的版本。生成固定 release keystore 示例
+（JDK 17）：
 
 ```powershell
 keytool -genkeypair -v -keystore aurora-release.jks -alias aurora `
   -keyalg RSA -keysize 4096 -validity 10950 -storepass <强密码>
+[Convert]::ToBase64String([IO.File]::ReadAllBytes('aurora-release.jks')) | Set-Content aurora-release.b64
+```
+
+把 `aurora-release.b64` 内容与 `<强密码>` 分别存入 Repository Secrets
+`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`。手动重签示例：
+
+```powershell
 $bt = 'C:\Android\sdk\build-tools\34.0.0'
 & $bt\zipalign.exe -f 4 .\app-unsigned.apk .\app-aligned.apk
 & $bt\apksigner.bat sign --ks aurora-release.jks --ks-key-alias aurora --out app-signed.apk app-aligned.apk
 & $bt\apksigner.bat verify --print-certs app-signed.apk
 ```
 
-`cargo apk` 的 release 签名读 `[package.metadata.android.signing.release]`，
-发布分支上把该 stanza 的 `path` 与密码换成私有 keystore（不入库）。
+`cargo apk` 的环境变量签名优先于 `[package.metadata.android.signing.release]`；
+该 stanza 仅保留 dev 签名兜底（keystore 不入库，见 `.gitignore` 的 `*.jks`）。
 
 ## 已知限制
 

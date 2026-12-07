@@ -25,6 +25,11 @@ apt-get install -y --no-install-recommends \
     libxcursor-dev \
     libxinerama-dev
 
+# relay 内嵌最新的 aurora-core WASM，先重建再编译 relay，避免打包过期的浏览器客户端
+rustup target add wasm32-unknown-unknown
+cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
+cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
+
 cargo build --release -p aurora-host --bin aurora-host
 cargo build --release -p aurora-relay --bin aurora-relay
 cargo build --release -p aurora-client --bin aurora-client

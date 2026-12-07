@@ -82,11 +82,19 @@ icon = "@mipmap/ic_launcher"
 
 [package.metadata.android.application.activity]
 config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|layoutDirection|locale|touchscreen|colorMode"
+# 同时在手机与 Android TV 主屏显示：LEANBACK_LAUNCHER 让盒子 sideload 后出现在 Leanback 桌面
+intent_filter = [{ actions = ["android.intent.action.MAIN"], categories = ["android.intent.category.LAUNCHER", "android.intent.category.LEANBACK_LAUNCHER"] }]
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
+[[package.metadata.android.uses_feature]]
+name = "android.software.leanback"
+required = false
+
 [package.metadata.android.signing.release]
+# 仅用于本地/CI 无发布密钥时的开发签名；CI 发布应设置 CARGO_APK_RELEASE_KEYSTORE /
+# CARGO_APK_RELEASE_PASSWORD（环境变量优先于这里的配置）
 path = "android/aurora-desk.jks"
 keystore_password = "aurora-desk-dev"
 

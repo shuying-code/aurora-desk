@@ -31,6 +31,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Rebuild WASM core for relay embedding
+        shell: pwsh
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
+          Copy-Item target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm -Force
       - name: Build release binaries
         run: |
           cargo build --release -p aurora-host --bin aurora-host
@@ -59,6 +65,10 @@ jobs:
       - name: Build universal binaries
         run: |
           set -euo pipefail
+          # relay 内嵌最新的 aurora-core WASM，先重建再编译 relay
+          rustup target add wasm32-unknown-unknown
+          cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
+          cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release -p aurora-host --bin aurora-host --target "$target"
@@ -77,6 +87,28 @@ jobs:
           done
           cp README.md "$pkg/"
           cp -R docs "$pkg/docs"
+          # GUI 客户端打包成 .app bundle：macOS TCC「屏幕录制/辅助功能」授权对无 bundle
+          # 的裸二进制不稳定；ad-hoc 签名保证同一构建内一致（正式发布仍需 Developer ID）
+          app="$pkg/Aurora Desk.app"
+          mkdir -p "$app/Contents/MacOS"
+          mv "$pkg/aurora-client" "$app/Contents/MacOS/aurora-client"
+          cat > "$app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>aurora-client</string>
+            <key>CFBundleIdentifier</key><string>io.auroradesk.client</string>
+            <key>CFBundleName</key><string>Aurora Desk</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleVersion</key><string>0.1.0</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign --force -s - "$app"
           tar -czf dist/aurora-desk-macos-universal.tar.gz -C dist aurora-desk-macos-universal
       - uses: actions/upload-artifact@v4
         with:
@@ -169,27 +201,53 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Install cargo-apk
         run: cargo install cargo-apk --version 0.10.0
-      - name: Generate dev signing keystore
-        run: |
-          # android/aurora-desk.jks 被 *.jks gitignore 排除，CI 每次重新生成；
-          # 正式发布必须替换为私有 release keystore（见 docs/PACKAGING.md）。
-          keytool -genkeypair -v \
-            -keystore crates/aurora-client/android/aurora-desk.jks \
-            -alias aurora -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass aurora-desk-dev -keypass aurora-desk-dev \
-            -dname "CN=Aurora Desk CI"
-      - name: Build viewer APK (arm64-v8a)
-        run: cargo apk build --release --lib -p aurora-client --target aarch64-linux-android
-      - name: Build viewer APK (armeabi-v7a)
-        run: cargo apk build --release --lib -p aurora-client --target armv7-linux-androideabi
-      - name: Collect and checksum APKs
+      - name: Prepare signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
+          KS="crates/aurora-client/android/aurora-desk.jks"
+          mkdir -p "$(dirname "$KS")"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+            # 使用仓库 Secret 固定的 release keystore：CARGO_APK_RELEASE_* 优先于
+            # Cargo.toml 的 [package.metadata.android.signing.release]，保证每次发布
+            # 签名相同，已装用户可覆盖升级。
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "$KS"
+            echo "CARGO_APK_RELEASE_KEYSTORE=${KS}" >> "$GITHUB_ENV"
+            echo "CARGO_APK_RELEASE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "::notice::APK 将使用 ANDROID_KEYSTORE_BASE64 提供的 release keystore 签名"
+          else
+            # android/aurora-desk.jks 被 *.jks gitignore 排除；未配置发布密钥时只能
+            # 生成一次性的 dev keystore，产物无法覆盖安装到此前的 release 版本。
+            keytool -genkeypair -v \
+              -keystore "$KS" \
+              -alias aurora-desk -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass aurora-desk-dev -keypass aurora-desk-dev \
+              -dname "CN=Aurora Desk CI"
+            echo "::warning::未配置 release keystore Secret，APK 为开发签名，无法覆盖升级"
+          fi
+      - name: Build viewer APK (arm64-v8a)
+        run: |
+          set -euo pipefail
+          # cargo-apk 对同一 apk_name 输出固定文件 target/release/apk/<apk_name>.apk
+          # （不带架构段），必须在下次构建覆盖前按 ABI 立即另存。
+          cargo apk build --release --lib -p aurora-client --target aarch64-linux-android
           mkdir -p dist/android
-          cp target/aarch64-linux-android/release/apk/aurora-desk-viewer.apk \
-            dist/android/aurora-desk-viewer-arm64.apk
-          cp target/armv7-linux-androideabi/release/apk/aurora-desk-viewer.apk \
-            dist/android/aurora-desk-viewer-armeabi-v7a.apk
+          cp target/release/apk/aurora-desk-viewer.apk dist/android/aurora-desk-viewer-arm64.apk
+      - name: Build viewer APK (armeabi-v7a)
+        run: |
+          set -euo pipefail
+          cargo apk build --release --lib -p aurora-client --target armv7-linux-androideabi
+          cp target/release/apk/aurora-desk-viewer.apk dist/android/aurora-desk-viewer-armeabi-v7a.apk
+      - name: Verify APK signatures
+        run: |
+          set -euo pipefail
+          "$ANDROID_SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS_VERSION/apksigner" verify --print-certs dist/android/aurora-desk-viewer-arm64.apk
+          "$ANDROID_SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS_VERSION/apksigner" verify --print-certs dist/android/aurora-desk-viewer-armeabi-v7a.apk
+      - name: Checksum APKs
+        run: |
+          set -euo pipefail
           sha256sum dist/android/*.apk > dist/android/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
@@ -252,6 +310,15 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+      - name: Export OCI archive for release
+        # buildx 不允许 `push` 与 `outputs` 同时使用；第二步复用第一步的构建缓存，
+        # 仅为发布归档导出 OCI 镜像，不重复推送。
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
           outputs: type=oci,dest=/tmp/aurora-relay-image.tar
       - uses: actions/upload-artifact@v4
         with:
@@ -279,7 +346,7 @@ jobs:
       - name: Generate checksums
         run: |
           cd assets
-          sha256sum $(find . -type f | sort) > SHA256SUMS.txt
+          find . -type f ! -path '*/SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}

@@ -2,6 +2,8 @@
 param(
     # 跳过 WASM 重建（aurora_core.wasm 已是最新时可用）
     [switch]$SkipWebCore,
+    # 仅使用本地依赖缓存，不访问网络（适合无网络或已缓存机器）
+    [switch]$Offline,
     [string]$TargetDir = $env:CARGO_TARGET_DIR
 )
 
@@ -17,17 +19,18 @@ $env:CARGO_TARGET_DIR = $TargetDir
 
 Push-Location $repoRoot
 try {
+    $offlineArgs = if ($Offline) { @('--offline') } else { @() }
     Write-Host "==> cargo build --workspace --release"
-    cargo build --workspace --release --offline
+    cargo build --workspace --release @offlineArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
 
     if (-not $SkipWebCore) {
         Write-Host "==> build-web-core.ps1"
-        & (Join-Path $PSScriptRoot "build-web-core.ps1") -TargetDir $TargetDir
+        & (Join-Path $PSScriptRoot "build-web-core.ps1") -TargetDir $TargetDir -Offline:$Offline
         Write-Host "==> rebuild aurora-relay to embed the new WASM"
-        cargo build -p aurora-relay --release --offline
+        cargo build -p aurora-relay --release @offlineArgs
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build (relay) failed with exit code $LASTEXITCODE"
         }
