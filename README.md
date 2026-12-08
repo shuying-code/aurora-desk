@@ -20,7 +20,9 @@ Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应�
 - `enigo` 在 Windows 上完成真实鼠标移动和 Shift 按下/抬起验证；不是只记录事件的测试后端。
 - 会话码只负责寻址；密码独立生成，自动密码 16 位、最低 12 位，拒绝纯数字和低多样性密码。
 - `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 端到端加密；PSK 由密码和会话码经 Argon2id 派生，relay 不持有密码或 PSK。
-- 文本剪贴板双向同步已接入（默认关闭，12 KiB 上限，独立阻塞线程）；图片与文件剪贴板未实现。
+- 文本剪贴板双向同步已接入（默认关闭，12 KiB 上限，独立阻塞线程）；图片剪贴板同步已实现（PNG、4096×4096 像素/4 MiB 上限，默认关闭）；文件剪贴板未实现。
+- 桌面客户端带系统托盘（显示/隐藏、开始/停止共享、重新生成会话码、彻底退出）与登录自启（`--hidden` 静默进入托盘）；`aurora-host --record <DIR>` 可本地录屏（MJPEG + JSONL 索引）。
+- 密码失败在线锁定：host 按房间统计错误密码握手（10 分钟窗口 5/10/20 → 锁定 1/5/30 分钟），`AURORA_HOST_LOCKOUT=off` 可关闭。
 - 文件传输（桌面客户端）：controller 可上传本机文件到 host 的接收目录；host 以 `--share-dir` 启动后可把顶层文件提供给 controller 下载。文件内容走当前 Noise 会话加密，单文件 4 GiB、分片 60 KiB；双方单遍流式读取、传输完成后用 `FileDigest` 校验 SHA-256，不再在会话建立或选择文件时预哈希；接收端使用临时文件与原子改名，默认保留 512 MiB 磁盘空间，host 接收目录默认执行 16 GiB 配额；默认关闭。
 
 ## 服务端组成
@@ -76,15 +78,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 
 | 范围 | 说明 |
 | --- | --- |
-| `aurora-proto` 协议与密码学 | 25 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败、P2P session id、FrameGate 代际去重、整帧与 `FrameRect` 局部帧重组、矩形边界校验、路径净化、文件分片线宽、`FileDigest` 往返等 |
+| `aurora-proto` 协议与密码学 | 31 个测试，覆盖会话码/密码、Argon2id、Noise 握手、错误密码失败（responder 侧 `AuthFailed` 分类）、P2P session id、FrameGate 代际去重、整帧与 `FrameRect` 局部帧重组、矩形边界校验、剪贴板图片分片重组/越界/乱序/超时、图片分片切分、路径净化、文件分片线宽、`FileDigest` 往返等 |
 | `aurora-file` 文件传输状态机 | 11 个测试，覆盖路径穿越/保留名拒绝、临时文件原子改名、长度与 SHA-256 校验、延迟摘要校验、目录配额/剩余空间拒绝、乱序/超限分片拒绝、哈希失败清理、发送分片边界与共享目录过滤 |
-| relay 房间、转发与 Web 服务 | 24 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、默认回环绑定与非回环告警、可选 P2P 健康状态、同源 HTML/CSS/JS/WASM/PWA 资源、`/api/status` 不泄漏秘密、管理员登录/登出与限流、受保护在线客户端快照、Secure Cookie、12 个并发状态请求 |
+| relay 房间、转发与 Web 服务 | 25 个测试，包含真实 WebSocket 生命周期、加入/满房、密文 payload 转发、持续视频分片不被限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、默认回环绑定与非回环告警、可选 P2P 健康状态、同源 HTML/CSS/JS/WASM/PWA 资源、`/api/status` 不泄漏秘密、管理员登录/登出与限流、受保护在线客户端快照、Secure Cookie、12 个并发状态请求 |
 | `aurora-p2p` rendezvous、STUN、打洞与 QUIC 数据面 | 19 个测试，覆盖探测帧编解码、房间配对、nonce 换代、房间过期、房间上限、按 IP 限流（含畸形包消耗令牌）、畸形/超长 UDP 包拒绝、STUN Binding（IPv4/IPv6）、UDP punch 双向收包与 Windows UDP 错误处理、打洞后 QUIC + Noise 往返、错误 session id 拒绝、60 KiB 多 datagram 分片 |
-| `aurora-clipboard` 文本剪贴板桥接 | 1 个测试，覆盖空文本、超限文本与 12 KiB 边界 |
-| host 采集/编码/输入映射/CLI | 30 个测试，包含 64×64 瓦片脏矩形检测与阈值判定、SIMD 投递分辨率缩放、局部帧分片元数据、负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、整帧分片时间戳一致、按键日志脱敏、密码掩码、密码来源互斥、P2P ACK 超时 |
-| client 设置/输入/传输/本地浏览器工作台 | 38 个测试，覆盖整帧/局部帧分类与画布重建、zune-jpeg 快速解码对等校验、设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、心跳超时判定、P2P 失败/超时回退、双路径去重、剪贴板旧配置迁移、relay URL、Welcome 版本/会话码校验、本地浏览器令牌注入、后台命令序列化与鼠标命令校验 |
+| `aurora-clipboard` 文本+图片剪贴板桥接 | 4 个测试，覆盖空文本、超限文本与 12 KiB 边界、PNG 无损往返、超大图片降采样到 4 MiB 内、畸形图片双向拒绝 |
+| host 采集/编码/输入映射/CLI/录屏/锁定 | 47 个测试，包含 64×64 瓦片脏矩形检测与阈值判定、SIMD 投递分辨率缩放、局部帧分片元数据、负显示器偏移、DPI 逻辑坐标映射、JPEG 下采样、整帧分片时间戳一致、按键日志脱敏、密码掩码、密码来源互斥、P2P ACK 超时，以及录屏整帧/局部补丁合成、越界补丁拒绝、画布重置、H.264 跳过、密码失败锁定策略（阈值/升级/滑窗/禁用） |
+| client 设置/输入/传输/本地浏览器工作台 | 39 个测试，覆盖整帧/局部帧分类与画布重建、zune-jpeg 快速解码对等校验、设置钳制、按键映射、可打印快捷键、AltGr、重连帧序号、心跳超时判定、P2P 失败/超时回退、双路径去重、剪贴板旧配置迁移、relay URL、Welcome 版本/会话码校验、本地浏览器令牌注入、后台命令序列化与鼠标命令校验 |
+| `aurora-video` FFmpeg H.264 编解码 | 14 个测试（13 通过 + 1 忽略），覆盖 ffmpeg 发现规则、加速器探测、参数模板与帧超时 |
 | `aurora-web-core` 浏览器 WASM 加密核心 | 3 个测试，覆盖 Rust/WASM 固定向量、Noise 握手与 Hello/Welcome/多分片 JPEG/鼠标控制互通、原生 RNG 桥接 |
-| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（165/165）、`cargo fmt --all -- --check` 均通过 |
+| workspace 质量门 | `cargo check --workspace --offline`、`cargo test --workspace --offline`（206 通过）、`cargo fmt --all -- --check` 均通过 |
 
 ### 已在 Windows 本机真实回环验证
 
@@ -112,17 +115,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 - 多显示器选择逻辑已接通：`QualityUpdate.monitor_id` 会切换采集目标；本机只有 1 台显示器，未做多屏实机验收。
 - 客户端 `wss://` + rustls 证书校验路径；relay 自身没有 TLS 终止，公网必须放在 TLS 反向代理后。
 - 文本剪贴板同步：代码、单测与编译通过；同机回环共享系统剪贴板，跨机双端同步尚未实机验收。
+- 图片剪贴板同步、host 本地录屏、密码失败锁定、系统托盘与开机自启：代码、单测与编译通过；图片跨机双端、托盘/自启的 macOS/Linux 路径待实机验收。
 - 按来源 IP 的建房/加入限流已实现并自动测试；但 relay 看不到 Noise 握手结果，不能做“密码失败专用”计数。
 - UDP rendezvous + 打洞协议：同机回环用真实进程验证双向 `punch_ok`；尚未做跨公网 NAT 实测，也没有 TURN 中继回退。
 - P2P 数据面：屏幕流已能走打洞后的 QUIC over UDP，并在失败/超时时回退 relay；跨公网真实 NAT、弱网、网络切换与 TURN 未验收。
 
 ### 未实现
 
-- 剪贴板图片、音频、录屏、托盘、开机自启、权限管理。
+- 音频传输、文件剪贴板、权限审批后台、逐次来源提示。
 - 用户账号、设备目录、设备在线状态、连接同意/权限审批后台。
 - TURN/中继回退、跨公网 NAT 穿透验收（基础 STUN Binding 已兼容，不等于完整 STUN/TURN 服务）。
 - P2P 的跨公网真实 NAT/弱网验收；本机回环不能代表公网直连成功，对称 NAT 没有 TURN 时只能回退 relay。
-- 按来源 IP 统计的在线密码失败锁定；当前只能按连接、房间和来源 IP 对“加入尝试”限流，无法区分密码正确与否。
+- relay 侧按来源 IP 的密码失败计数（relay 看不见握手结果）；host 侧已实现按房间的密码失败锁定。
 - macOS 屏幕录制/辅助功能授权的自动引导；Linux Wayland portal 适配。
 - 安装包、代码签名、公证、自动更新。
 
@@ -135,7 +139,7 @@ cargo check --workspace --offline
   -> 通过；仅本机 LNK4044 链接器选项警告，0 个项目代码警告
 
 cargo test --workspace --offline
-  -> 全部通过：proto 25、file 11、net 14、relay 24、p2p 19、clipboard 1、host 30（lib 25 + main 5）、client 38、web-core 3（165/165）
+  -> 全部通过：proto 31、file 11、net 14、relay 25、p2p 19、clipboard 4、host 47（lib 42 + main 5，另有 1 个手动基准忽略）、client 39、video 13（+1 忽略）、web-core 3（共 206 通过）
 
 cargo fmt --all -- --check
   -> 通过
@@ -267,7 +271,9 @@ $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 '<配对密码>' | cargo run -p aurora-host --offline -- --relay ws://127.0.0.1:18765 --password-stdin --quality 72 --max-width 1600 --fps 20
 ```
 
-剪贴板文本同步默认关闭；需要时给 host 加 `--clipboard`，并在 GUI「设置」中启用「允许剪贴板文本同步」。单条文本上限 12 KiB，图片与文件剪贴板未实现。
+剪贴板同步默认关闭；需要时给 host 加 `--clipboard`，并在 GUI「设置」中启用「剪贴板文本同步」/「剪贴板图片同步」。单条文本上限 12 KiB；图片为双向 PNG，解码上限 4096×4096、编码后上限 4 MiB。文件剪贴板未实现。
+
+本地录屏：host 加 `--record <DIR>`，会把实际投递的 JPEG 画面（整帧 + 局部帧在保留画布上合成）写成 `00000001.jpg …` 序列、`frames.jsonl` 时间戳索引与 `recording.json` 摘要；H.264 会话跳过录制。桌面客户端在「设置」里可打开系统托盘与开机自启（登录后 `--hidden` 进入托盘）。
 
 文件传输默认关闭。headless host 用 `--receive-dir <目录>` 接收 controller 上传，用 `--share-dir <目录>` 把该目录顶层普通文件提供给 controller 下载（跳过符号链接，单文件上限 4 GiB）。`--receive-quota-gb` 默认 16，限制接收目录总量；`0` 表示不设总量上限，但仍会保留 512 MiB 磁盘空间。GUI 在「设置」中勾选「允许与被控端互传文件」并填写接收/共享目录与接收配额；远程会话底栏打开「文件传输」窗口。浏览器 `/app` 不支持文件传输。
 
@@ -322,11 +328,15 @@ cargo run -p aurora-client --offline
 | 多客户端并存 | 已实现 | 同一会话最多 1 个控制端与 3 个观看端，可混用原生与浏览器客户端 |
 | 画质/帧率手动设置 | 已实现 | 手动参数可用；低带宽时自动在手动档位基础上按级别下调，带宽恢复后逐级回升 |
 | 低带宽自适应流畅度 | 已实现 | 按 1 秒窗口实测发送吞吐量 EMA 对比当前档位需求，连续判低时同步降低分辨率、帧率与画质，被替换的帧批次不喂计量以免误判；与发送队列压力、采集/编码变慢共用同一套分级与恢复节奏 |
-| 在线密码失败锁定 | 部分实现 | 按房间 60 秒 10 次、按来源 IP 60 秒 60 次加入尝试限流，单 IP 活跃房间上限 8、10 分钟建房尝试上限 20；无法区分密码正确与否 |
+| 在线密码失败锁定 | 已实现（host 侧） | relay 仍只有按房间/按 IP 加入限流；host 识别 `AuthFailed` 后按房间锁定：10 分钟窗口 5/10/20 次 → 1/5/30 分钟，可 `AURORA_HOST_LOCKOUT=off` 关闭 |
 | tile/变化区域更新 | 已实现并实测 | 64×64 瓦片差分，脏矩形外接框超过画布 65% 时自动退化为整帧；每 24 个局部帧全帧重同步；局部补丁在控制端保留画布上合成、仅上传补丁区域 |
-| 剪贴板文本 | 已实现，待双机验收 | 双向 UTF-8、默认关闭、12 KiB 上限；图片剪贴板未实现 |
+| 剪贴板文本 | 已实现，待双机验收 | 双向 UTF-8、默认关闭、12 KiB 上限 |
+| 剪贴板图片 | 已实现，待双机验收 | 双向 PNG、默认关闭、4096×4096 像素与 4 MiB 上限、60 KiB 分片、独立阻塞线程 |
 | 文件传输 | 桌面客户端已实现并实测 | 双向，单文件 4 GiB、分片 60 KiB；单遍流式读取，`FileDigest` 传后校验 SHA-256，临时文件原子改名；host 接收目录默认 16 GiB 配额，所有接收端保留 512 MiB 空间；默认关闭；浏览器客户端不支持；仅走 relay 密文通道 |
-| 音频、录屏、托盘、自启、权限管理 | 未实现 | 见 [ROADMAP.md](docs/ROADMAP.md) |
+| 音频、权限管理 | 未实现 | 见 [ROADMAP.md](docs/ROADMAP.md) |
+| 录屏 | 已实现 | host `--record <DIR>` 本地 MJPEG 录屏 + `frames.jsonl` 索引 + `recording.json` 摘要（仅 JPEG 视频流） |
+| 系统托盘 | 已实现 | 显示/隐藏窗口、开始/停止共享、重新生成会话码、彻底退出；设置页可关闭（默认开启） |
+| 开机自启 | 已实现 | 设置页开关，登录后 `--hidden` 后台启动（Windows 注册表 / macOS LaunchAgent / Linux XDG autostart） |
 | macOS/Linux | 未实机验证 | 只有代码路径，不能宣称已支持 |
 | 安装包、签名、公证、自动更新 | 部分实现 | 多端产物矩阵与 CI 打包见 [PACKAGING.md](docs/PACKAGING.md)；代码签名/公证/自动更新仍未实现 |
 
@@ -339,7 +349,7 @@ cargo run -p aurora-client --offline
 - 浏览器客户端复用同一 `Noise_XXpsk3` 协议，在 WASM 内完成握手和传输加解密；密码与 PSK 不发送给 relay。WASM 由 relay 同源提供，因此被攻陷的 relay 可以篡改页面代码——这是 Web 部署边界，不能把“同源页面”当成比 relay 更可信。
 - 管理员页面需要登录，公开 `/api/status` 仍只显示聚合计数；受保护 `/api/admin/overview` 会显示完整会话码与来源 IP，但永不显示密码、PSK、密钥、设备名或画面。动态文本全部通过 `textContent` 写入，避免 XSS。
 - relay 当前限制：单房间 2 人、单条 WebSocket JSON 消息 256 KiB、单个二进制 payload 密文 65,535 字节、每连接 16 MiB/s（突发 24 MiB）按字节限流、单房间 60 秒 10 次加入尝试、按来源 IP 60 秒 60 次加入尝试、单 IP 8 个活跃房间/10 分钟 20 次建房尝试、最多 512 个房间；房间寿命 12 小时、无 controller 时 10 分钟空闲清理。出站队列满时用背压等待，不静默丢弃密文。
-- 反向代理后若要让 relay 按真实客户端 IP 限流，必须显式设置 `AURORA_TRUST_PROXY=1`，并只允许可信代理访问 relay；否则会使用 TCP 对端地址（代理 IP）。relay 看不到 Noise 握手结果，当前没有按密码失败次数锁定的能力。
+- 反向代理后若要让 relay 按真实客户端 IP 限流，必须显式设置 `AURORA_TRUST_PROXY=1`，并只允许可信代理访问 relay；否则会使用 TCP 对端地址（代理 IP）。relay 看不到 Noise 握手结果，密码失败锁定由 host 侧按房间实施（`AURORA_HOST_LOCKOUT=off` 可关闭）。
 - 公网必须使用 `wss://` 并校验证书；relay 自身不做 TLS 终止，需由 Caddy/Nginx 等反向代理终止 TLS。
 - 日志不得记录密码、PSK、会话密钥、屏幕内容或剪贴板内容。host CLI 默认只打印掩码密码；`--show-password` 才会输出完整值，该输出同样不得贴到公开日志。
 - 文件接收会拒绝路径穿越、保留设备名、NUL 与符号链接目标；先写临时文件、校验长度与 SHA-256 后原子改名。文件名和内容均只存在于 host/controller 本地与 Noise 密文中，不写入 relay 日志。
@@ -387,7 +397,7 @@ aurora-desk/
    ├─ aurora-file/            # 文件传输状态机、SHA-256、临时文件原子落盘
    ├─ aurora-relay/           # WebSocket 房间中继 + 同源控制台/浏览器客户端资源
    ├─ aurora-p2p/             # UDP rendezvous 服务端、打洞客户端与 probe
-   ├─ aurora-clipboard/       # 文本剪贴板桥接（独立阻塞线程）
+   ├─ aurora-clipboard/       # 文本 + 图片剪贴板桥接（独立阻塞线程）
    ├─ aurora-host/            # xcap 采集、JPEG、enigo、HostSession
    ├─ aurora-client/          # egui 单应用 GUI、controller session、aurora-smoke
    └─ aurora-web-core/        # 浏览器 WASM：Noise/Argon2id/bincode/帧重组
@@ -398,9 +408,9 @@ aurora-desk/
 - macOS/Linux 未实机验证；Wayland portal 未实现。
 - 认证后 30 秒心跳超时已在 host 与 client 两侧接入；relay 重启后的完整重连已在 Windows 本机实测，跨公网/弱网重连仍待验收。
 - `FrameAssembler` 已校验同一 `seq` 的元数据一致性，client 已每 2 秒驱动重组超时 `sweep`。
-- 剪贴板文本同步默认关闭且待双机实机验收；图片与文件剪贴板未实现。
+- 剪贴板文本/图片同步默认关闭且待双机实机验收；文件剪贴板未实现。
 - 文件传输只在同机 relay 回环做过双向实测；跨公网大文件、弱网、断点续传、同一会话并发多文件未验收；浏览器客户端不支持文件传输。
-- 按来源 IP 的加入/建房尝试限流已接入，但无法做密码失败专用锁定。
+- 按来源 IP 的加入/建房尝试限流已接入；密码失败锁定在 host 侧按房间实施，relay 侧计数不可行。
 - UDP rendezvous/打洞不保证所有 NAT 类型可直连；没有 TURN，对称 NAT 或企业防火墙下屏幕流会回退 relay。P2P 数据面已在本机跑通，但跨公网真实 NAT/弱网未验收。
 - GUI 截图展示的是连接页和被控页，真实远端画面由 `aurora-smoke` 保存的 PNG 单独证明。
 

@@ -350,6 +350,12 @@ fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<
     let mut encoder = Compress::new(ColorSpace::JCS_EXT_RGBA);
     encoder.set_size(width as usize, height as usize);
     encoder.set_quality(f32::from(quality));
+    // 4:4:4 色度采样：录屏画布由整帧与局部帧拼接而成，默认的色度子采样会让小块区域的
+    // 饱和色与背景互相串色，重编码后出现明显的偏色。
+    for component in encoder.components_mut() {
+        component.h_samp_factor = 1;
+        component.v_samp_factor = 1;
+    }
     let mut started = encoder
         .start_compress(&mut bytes)
         .map_err(|error| format!("JPEG 编码失败: {error}"))?;

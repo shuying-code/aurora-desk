@@ -381,9 +381,11 @@ pub fn encoder_backends(gpus: &[Gpu]) -> Vec<EncoderBackend> {
     }
 }
 
+type EncoderOptionNames = Option<HashSet<String>>;
+
 /// Cached option names reported by `ffmpeg -h encoder=...`; `None` records
 /// that the encoder (or the lookup itself) failed.
-static ENCODER_OPTIONS: OnceLock<Mutex<HashMap<&'static str, Option<HashSet<String>>>>> =
+static ENCODER_OPTIONS: OnceLock<Mutex<HashMap<&'static str, EncoderOptionNames>>> =
     OnceLock::new();
 
 fn read_encoder_options(path: &Path, codec: &str) -> Option<HashSet<String>> {
@@ -398,8 +400,15 @@ fn read_encoder_options(path: &Path, codec: &str) -> Option<HashSet<String>> {
     if !output.status.success() {
         return None;
     }
+    Some(parse_option_names(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Option names parsed from `ffmpeg -h encoder=...` output. Every entry in
+/// the `AVOptions` section looks like `  -name <type> ...`, and option names
+/// are lowercase alphanumeric identifiers.
+fn parse_option_names(stdout: &str) -> HashSet<String> {
     let mut names = HashSet::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in stdout.lines() {
         let Some(rest) = line.trim_start().strip_prefix('-') else {
             continue;
         };
@@ -411,7 +420,7 @@ fn read_encoder_options(path: &Path, codec: &str) -> Option<HashSet<String>> {
             names.insert(name);
         }
     }
-    Some(names)
+    names
 }
 
 fn encoder_option_names(path: &Path, codec: &'static str) -> Option<HashSet<String>> {
@@ -975,6 +984,24 @@ mod tests {
         assert_eq!(ranked[0].index, 1, "primary display adapter wins");
         assert_eq!(ranked[1].index, 2, "other vendor GPUs follow in order");
         assert!(!ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Other));
+    }
+
+    #[test]
+    fn encoder_help_parses_avoptions() {
+        let help = "\
+Encoder h264_amf [AMD AMF H.264 / AVC]:
+    General capabilities: dr1 delay hardware
+    Threading capabilities: none
+h264_amf AVOptions:
+  -usage             <int>        E..V...... Set the encoding usage (from 0 to 3)
+  -quality           <int>        E..V...... Set the encoding quality (from 0 to 10)
+  -device            <int>        E..V...... D3D11 adapter index (default 0)
+";
+        let names = parse_option_names(help);
+        assert!(names.contains("usage"));
+        assert!(names.contains("quality"));
+        assert!(names.contains("device"));
+        assert!(!names.contains("capabilities"));
     }
 
     #[cfg(windows)]
