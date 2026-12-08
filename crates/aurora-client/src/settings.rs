@@ -58,6 +58,58 @@ impl UiSkin {
     }
 }
 
+/// 远程控制的一键清晰度预设，同时调节画质、分辨率上限与目标帧率。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoPreset {
+    /// 低速网络优先流畅度。
+    Smooth,
+    /// 默认值，速度与画质折中。
+    Standard,
+    /// 高分辨率，适合局域网或高速链路。
+    Hd,
+    /// 尽可能保留画质，帧率较低。
+    Original,
+}
+
+impl VideoPreset {
+    pub const ALL: [Self; 4] = [Self::Smooth, Self::Standard, Self::Hd, Self::Original];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smooth => "流畅",
+            Self::Standard => "标准",
+            Self::Hd => "高清",
+            Self::Original => "原画",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Smooth => "960p · 30fps · 低码率",
+            Self::Standard => "1600p · 20fps · 均衡",
+            Self::Hd => "1920p · 16fps · 高画质",
+            Self::Original => "3840p · 12fps · 最高画质",
+        }
+    }
+
+    /// 返回（画质、最大宽度、目标帧率）。
+    pub fn values(self) -> (u8, u32, u8) {
+        match self {
+            Self::Smooth => (48, 960, 30),
+            Self::Standard => (72, 1600, 20),
+            Self::Hd => (80, 1920, 16),
+            Self::Original => (92, 3840, 12),
+        }
+    }
+
+    /// 当前三项参数与某个预设完全一致时返回该预设，否则视为自定义。
+    pub fn from_values(quality: u8, max_width: u32, target_fps: u8) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.values() == (quality, max_width, target_fps))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -296,5 +348,25 @@ mod tests {
         );
         let settings: Settings = serde_json::from_str(r#"{"ui_skin":"frost_glass"}"#).unwrap();
         assert_eq!(settings.ui_skin, UiSkin::FrostGlass);
+    }
+
+    #[test]
+    fn video_presets_match_distinct_values_and_default_is_standard() {
+        for preset in VideoPreset::ALL {
+            let (quality, max_width, target_fps) = preset.values();
+            assert_eq!(
+                VideoPreset::from_values(quality, max_width, target_fps),
+                Some(preset)
+            );
+        }
+        assert_eq!(
+            VideoPreset::from_values(
+                Settings::default().quality,
+                Settings::default().max_width,
+                Settings::default().target_fps,
+            ),
+            Some(VideoPreset::Standard)
+        );
+        assert_eq!(VideoPreset::from_values(75, 1600, 20), None);
     }
 }

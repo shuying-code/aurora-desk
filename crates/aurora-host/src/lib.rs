@@ -776,6 +776,7 @@ async fn stream_loop(
         encode_stage(pending_rx, encode_tx, &encoder_codec, &gpu);
     });
     let mut video = AdaptiveVideo::new(Instant::now());
+    let mut bandwidth = video::BandwidthMeter::new();
     let mut seq = 0_u64;
     let mut last_input_nudge: Option<Instant> = None;
     let mut last_capture_error: Option<Instant> = None;
@@ -839,15 +840,16 @@ async fn stream_loop(
                             continue;
                         }
                         let now = Instant::now();
-                        let produce_slow = {
-                            let effective = video.settings(&state.quality);
-                            frame.capture_ms.max(frame.encode_ms).saturating_mul(u64::from(
-                                effective.target_fps.max(1),
-                            )) >= 1400
-                        };
+                        let effective = video.settings(&state.quality);
+                        let produce_slow = frame
+                            .capture_ms
+                            .max(frame.encode_ms)
+                            .saturating_mul(u64::from(effective.target_fps.max(1)))
+                            >= 1400;
                         let capture_ms = frame.capture_ms;
                         let encode_ms = frame.encode_ms;
                         let frame_rect = frame.rect;
+                        let frame_bytes = frame.data.len() as u64;
                         seq = seq.wrapping_add(1);
                         let replaced =
                             send_frame(link, &force_tx, &mut p2p, seq, frame).await?;
@@ -868,6 +870,16 @@ async fn stream_loop(
                         }
                         let send_pressure = video.observe(replaced, now);
                         let produce_pressure = video.observe_produce(produce_slow, now);
+                        // Only frames that actually drained to the link feed
+                        // the bandwidth meter; a replaced batch never left the
+                        // writer queue.
+                        let bandwidth_low = !replaced
+                            && bandwidth.congested(
+                                frame_bytes,
+                                u32::from(effective.target_fps.max(1)),
+                                now,
+                            );
+                        let bandwidth_pressure = video.observe_bandwidth(bandwidth_low, now);
                         if produce_slow
                             && last_slow_warn
                                 .map(|at| at.elapsed() > Duration::from_secs(2))
@@ -880,9 +892,18 @@ async fn stream_loop(
                             );
                             last_slow_warn = Some(Instant::now());
                         }
-                        if send_pressure || produce_pressure {
+                        if send_pressure || produce_pressure || bandwidth_pressure {
                             let quality = video.settings(&state.quality);
-                            debug!(quality = quality.quality, max_width = quality.max_width, fps = quality.target_fps, capture_ms, encode_ms, replaced, "adjusted video for pipeline pressure");
+                            debug!(
+                                quality = quality.quality,
+                                max_width = quality.max_width,
+                                fps = quality.target_fps,
+                                capture_ms,
+                                encode_ms,
+                                replaced,
+                                low_bandwidth = bandwidth_low,
+                                "adjusted video for congestion or low bandwidth"
+                            );
                             settings_tx.send_replace(quality);
                         }
                     }

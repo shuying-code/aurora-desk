@@ -1,0 +1,77 @@
+[CmdletBinding()]
+param(
+    # skip WASM rebuild (safe when crates/aurora-relay/assets/aurora_core.wasm is already fresh)
+    [switch]$SkipWebCore,
+    # build offline using only the local dependency cache
+    [switch]$Offline,
+    [string]$TargetDir = $env:CARGO_TARGET_DIR
+)
+
+$ErrorActionPreference = "Stop"
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $TargetDir) {
+    $TargetDir = Join-Path $repoRoot "target"
+}
+if (-not (Test-Path $TargetDir)) {
+    New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+}
+$env:CARGO_TARGET_DIR = $TargetDir
+
+Push-Location $repoRoot
+try {
+    $offlineArgs = if ($Offline) { @('--offline') } else { @() }
+    Write-Host "==> cargo build --workspace --release"
+    cargo build --workspace --release @offlineArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build failed with exit code $LASTEXITCODE"
+    }
+
+    if (-not $SkipWebCore) {
+        Write-Host "==> build-web-core.ps1"
+        & (Join-Path $PSScriptRoot "build-web-core.ps1") -TargetDir $TargetDir -Offline:$Offline
+        Write-Host "==> rebuild aurora-relay to embed the new WASM"
+        cargo build -p aurora-relay --release @offlineArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build (relay) failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    # server: relay (embeds web console / browser client) + standalone P2P rendezvous
+    $serverPackage = @{
+        Dir = Join-Path $repoRoot "dist\aurora-server-windows-x64"
+        Zip = Join-Path $repoRoot "dist\aurora-server-windows-x64.zip"
+        Bins = @("aurora-relay.exe", "aurora-p2p-server.exe")
+    }
+    # client: controller GUI + controlled host + P2P connectivity probe
+    $clientPackage = @{
+        Dir = Join-Path $repoRoot "dist\aurora-client-windows-x64"
+        Zip = Join-Path $repoRoot "dist\aurora-client-windows-x64.zip"
+        Bins = @("aurora-client.exe", "aurora-host.exe", "aurora-p2p-probe.exe")
+    }
+
+    $release = Join-Path $TargetDir "release"
+    foreach ($package in @($serverPackage, $clientPackage)) {
+        if (Test-Path $package.Dir) {
+            Remove-Item -LiteralPath $package.Dir -Recurse -Force
+        }
+        New-Item -ItemType Directory -Force -Path $package.Dir | Out-Null
+        foreach ($name in $package.Bins) {
+            $source = Join-Path $release $name
+            if (-not (Test-Path $source)) {
+                throw "missing release binary: $source"
+            }
+            Copy-Item -LiteralPath $source -Destination $package.Dir
+        }
+        Copy-Item (Join-Path $repoRoot "README.md") $package.Dir
+        Copy-Item -Recurse (Join-Path $repoRoot "docs") (Join-Path $package.Dir "docs")
+
+        if (Test-Path $package.Zip) {
+            Remove-Item -LiteralPath $package.Zip -Force
+        }
+        Compress-Archive -Path (Join-Path $package.Dir "*") -DestinationPath $package.Zip -Force
+        Write-Host "packaged: $($package.Zip)"
+    }
+}
+finally {
+    Pop-Location
+}

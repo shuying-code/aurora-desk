@@ -21,7 +21,7 @@ use crate::session::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
     FileDirection, RouteInfo, TransportStats,
 };
-use crate::settings::{Settings, UiMaterial, UiSkin};
+use crate::settings::{Settings, UiMaterial, UiSkin, VideoPreset};
 use crate::theme;
 use crate::ui::{
     background::{FrostGlassBackground, StarMistBackground},
@@ -848,6 +848,20 @@ impl AuroraApp {
                 .remote_monitors
                 .first()
                 .map(|monitor| monitor.id),
+        }));
+    }
+
+    fn apply_quality_preset(&mut self, preset: VideoPreset) {
+        let (quality, max_width, target_fps) = preset.values();
+        self.settings.quality = quality;
+        self.settings.max_width = max_width;
+        self.settings.target_fps = target_fps;
+        self.schedule_save();
+        self.command(ControllerCommand::SetQuality(aurora_proto::QualityUpdate {
+            quality,
+            max_width,
+            target_fps,
+            monitor_id: self.current_monitor().map(|monitor| monitor.id),
         }));
     }
 
@@ -2270,6 +2284,29 @@ impl AuroraApp {
                             });
                             ui.add_space(10.0);
                             settings_group(ui, "显示与性能", icons::Icon::Monitor, |ui| {
+                                settings_row(ui, "清晰度", "一键切换整体传输预设", |ui| {
+                                    let preset = VideoPreset::from_values(
+                                        self.settings.quality,
+                                        self.settings.max_width,
+                                        self.settings.target_fps,
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for option in VideoPreset::ALL {
+                                            if ui
+                                                .selectable_label(
+                                                    preset == Some(option),
+                                                    option.label(),
+                                                )
+                                                .on_hover_text(option.detail())
+                                                .clicked()
+                                            {
+                                                self.apply_quality_preset(option);
+                                            }
+                                        }
+                                    });
+                                    false
+                                });
                                 if settings_row(ui, "画质", "JPEG 压缩质量", |ui| {
                                     ui.spacing_mut().slider_width = 138.0;
                                     ui.add(
@@ -2866,6 +2903,35 @@ impl AuroraApp {
                             }
                         });
                 }
+                let preset = VideoPreset::from_values(
+                    self.settings.quality,
+                    self.settings.max_width,
+                    self.settings.target_fps,
+                );
+                egui::ComboBox::from_id_salt("dock-quality-picker")
+                    .selected_text(
+                        RichText::new(format!(
+                            "清晰度 · {}",
+                            preset.map(VideoPreset::label).unwrap_or("自定义")
+                        ))
+                        .size(10.0),
+                    )
+                    .width(98.0)
+                    .show_ui(ui, |ui| {
+                        for option in VideoPreset::ALL {
+                            let selected = preset == Some(option);
+                            let label = format!("{} · {}", option.label(), option.detail());
+                            if ui.selectable_label(selected, label).clicked() {
+                                self.apply_quality_preset(option);
+                            }
+                        }
+                        if ui
+                            .selectable_label(preset.is_none(), "自定义（在设置中微调）")
+                            .clicked()
+                        {
+                            self.page = Page::Settings;
+                        }
+                    });
                 if widgets::icon_text_button(ui, icons::Icon::Keyboard, "键鼠", 30.0).clicked() {
                     self.push_notice("键鼠已由当前窗口接管".into(), theme::success());
                 }

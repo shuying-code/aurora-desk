@@ -42,6 +42,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 cargo build -p aurora-relay --release --offline
 ```
 
+Windows 分仓打包（服务端 / 客户端两个独立 zip）：
+
+```powershell
+$env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'  # 可选，F 盘空间紧张时建议
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-all-split.ps1
+```
+
+- `dist\aurora-server-windows-x64.zip`：服务端，`aurora-relay.exe`（内嵌 Web 控制台、
+  浏览器客户端与 P2P rendezvous）+ `aurora-p2p-server.exe`（独立 UDP 打洞服务）。
+- `dist\aurora-client-windows-x64.zip`：客户端，`aurora-client.exe`（控制端 GUI）
+  + `aurora-host.exe`（被控端）+ `aurora-p2p-probe.exe`（P2P 连通性诊断）。
+
+WASM 已是最新时可加 `-SkipWebCore` 跳过重建。
+
 Android（本机已具备 NDK/SDK 时）：
 
 ```powershell
