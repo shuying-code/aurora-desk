@@ -123,6 +123,7 @@ pub struct Settings {
     pub auto_reconnect: bool,
     pub allow_input: bool,
     pub allow_clipboard_text: bool,
+    pub allow_clipboard_image: bool,
     pub allow_file_transfer: bool,
     pub file_download_dir: String,
     pub file_share_dir: String,
@@ -133,6 +134,11 @@ pub struct Settings {
     pub web_ui_enabled: bool,
     pub web_ui_port: u16,
     pub global_hotkey: String,
+    /// Register the desktop app to start when the user logs in (hidden into
+    /// the tray). Off by default.
+    pub launch_at_login: bool,
+    /// Show a system tray icon with show/hide, share and quit actions.
+    pub tray_enabled: bool,
     pub ui_material: UiMaterial,
     pub ui_skin: UiSkin,
 }
@@ -149,6 +155,7 @@ impl Default for Settings {
             auto_reconnect: true,
             allow_input: true,
             allow_clipboard_text: false,
+            allow_clipboard_image: false,
             allow_file_transfer: false,
             file_download_dir: aurora_file::default_download_dir().display().to_string(),
             file_share_dir: String::new(),
@@ -159,6 +166,8 @@ impl Default for Settings {
             web_ui_enabled: true,
             web_ui_port: crate::background::DEFAULT_WEB_UI_PORT,
             global_hotkey: crate::background::DEFAULT_GLOBAL_HOTKEY.into(),
+            launch_at_login: false,
+            tray_enabled: true,
             ui_material: UiMaterial::StarMist,
             ui_skin: UiSkin::StarMist,
         }
@@ -182,6 +191,11 @@ impl Settings {
     }
 
     pub fn save(&self) {
+        #[cfg(not(target_os = "android"))]
+        match crate::autostart::apply(self.launch_at_login) {
+            Ok(()) => {}
+            Err(error) => log::warn!("login auto-start registration failed: {error}"),
+        }
         let Some(path) = settings_path() else {
             return;
         };
@@ -276,6 +290,9 @@ mod tests {
         assert!(settings.web_ui_enabled);
         assert_eq!(settings.web_ui_port, crate::background::DEFAULT_WEB_UI_PORT);
         assert!(!settings.global_hotkey.trim().is_empty());
+        assert!(!settings.allow_clipboard_image);
+        assert!(!settings.launch_at_login);
+        assert!(settings.tray_enabled);
         assert_eq!(settings.ui_material, UiMaterial::StarMist);
         assert_eq!(settings.ui_skin, UiSkin::StarMist);
     }

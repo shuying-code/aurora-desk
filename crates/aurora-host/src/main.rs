@@ -33,6 +33,10 @@ struct Args {
     /// Enable bidirectional UTF-8 text clipboard sync (off by default).
     #[arg(long)]
     clipboard: bool,
+    /// Record the delivered JPEG stream locally: MJPEG frames plus an index
+    /// are written into this directory (H.264 sessions skip recording).
+    #[arg(long, value_name = "DIR")]
+    record: Option<std::path::PathBuf>,
     /// Optional UDP rendezvous address for direct P2P screen data, e.g. 1.2.3.4:8766.
     #[arg(long)]
     p2p: Option<String>,
@@ -47,6 +51,9 @@ struct Args {
     share_dir: Option<std::path::PathBuf>,
     #[arg(long)]
     show_password: bool,
+    /// List the detected GPUs and the adapted hardware video plan, then exit.
+    #[arg(long)]
+    list_gpus: bool,
 }
 
 fn mask_password(password: &str) -> String {
@@ -69,6 +76,29 @@ fn password_line(password: &str, show_password: bool) -> String {
             "password: {} (masked; use --show-password to reveal)",
             mask_password(password)
         )
+    }
+}
+
+fn print_gpu_report() {
+    let gpus = aurora_video::gpus();
+    if gpus.is_empty() {
+        println!("no GPUs detected (falling back to default backend probing)");
+    } else {
+        println!("{} GPU(s):", gpus.len());
+        for gpu in gpus {
+            println!("  {gpu}");
+        }
+    }
+    println!("H.264 encode plan:");
+    for backend in aurora_video::encoder_backends(gpus) {
+        match backend.device {
+            Some((option, index)) => println!("  {} [-{option} {index}]", backend.codec_name),
+            None => println!("  {}", backend.codec_name),
+        }
+    }
+    println!("H.264 decode plan:");
+    for (accelerator, _) in aurora_video::decoder_backends(gpus) {
+        println!("  {accelerator}");
     }
 }
 
@@ -108,6 +138,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
+    if args.list_gpus {
+        print_gpu_report();
+        return Ok(());
+    }
+    for gpu in aurora_video::gpus() {
+        tracing::info!("GPU: {gpu}");
+    }
     let relay = args.relay.clone();
     if args.password.is_some() {
         eprintln!(
@@ -133,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
         target_fps: args.fps,
         allow_input: !args.no_input,
         allow_clipboard: args.clipboard,
+        record_dir: args.record,
         file_receive_dir: args.receive_dir,
         file_share_dir: args.share_dir,
         file_receive_quota_bytes: (args.receive_quota_gb > 0)

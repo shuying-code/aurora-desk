@@ -3,6 +3,9 @@ fn main() -> eframe::Result {
         env_logger::Env::default().default_filter_or("aurora_client=info,warn"),
     )
     .init();
+    for gpu in aurora_video::gpus() {
+        log::info!("GPU: {gpu}");
+    }
 
     // `--hidden` starts the process as a pure background worker: the browser
     // UI stays usable without the native window ever appearing. The global

@@ -14,7 +14,7 @@
 
 ### 协议与密码学
 
-- [x] 固定协议版本 `3` 与消息枚举（版本 1→2：P2P 控制消息与 `FrameChunk.generation`；版本 2→3：双向 `FileDigest` 与待定摘要 offer，bincode 不兼容，已强制升版）。
+- [x] 固定协议版本 `5` 与消息枚举（版本 1→2：P2P 控制消息与 `FrameChunk.generation`；版本 2→3：双向 `FileDigest` 与待定摘要 offer；版本 4→5：`ClipboardImage` 重定义为分片 PNG 并向 responder 暴露 `AuthFailed` 错误，bincode 不兼容，已强制升版）。
 - [x] 会话码生成、规范化与字符集校验。
 - [x] 密码最低 12 字符、16 位自动生成、拒绝纯数字与低多样性密码。
 - [x] Argon2id PSK 派生与 `Zeroizing<[u8; 32]>`。
@@ -66,7 +66,7 @@
 
 ### Host
 
-- [x] `aurora-host` CLI：`--relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --clipboard --p2p --show-password`。
+- [x] `aurora-host` CLI：`--relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --clipboard --record --p2p --show-password --list-gpus`。
 - [x] 会话码生成与本地 stdout 掩码密码；完整密码仅 `--show-password` 显式输出，且不进入 tracing 日志。
 - [x] Noise responder 与 `Hello` / `Welcome`。
 - [x] `xcap` 真实显示器枚举、主屏选择。
@@ -128,7 +128,7 @@
 ## P1：可用性与质量
 
 - [~] 剪贴板文本同步：双向 UTF-8、默认关闭、12 KiB 上限、独立阻塞线程；单测通过，待双机实机验收。
-- [ ] 剪贴板图片同步，限制尺寸与内存。
+- [x] 剪贴板图片同步：双向 PNG、默认关闭、解码上限 4096×4096、编码后 4 MiB、60 KiB 分片控制消息、独立阻塞线程收发；桌面端实现（浏览器仅 relay 数据面，仍不支持）。
 - [x] 文件传输（桌面端）：offer/accept/chunk/complete/cancel，上传与共享目录下载双向。
 - [x] 文件临时写入、SHA-256 校验、原子改名；单文件 4 GiB、60 KiB 分片、单上传/单下载并发限制。
 - [x] 文件传输单遍流式化：`OutgoingFile` 读取分片时增量计算摘要，`FileDigest` 在 `FileComplete` 前补发；会话建立和选择上传文件时不再预哈希，大文件不阻塞首帧/输入。
@@ -145,9 +145,10 @@
 
 - [ ] 用户账号、设备目录、设备在线状态与连接同意/审批后台。
 - [ ] 音频传输。
-- [ ] 录屏。
-- [ ] 托盘图标与菜单。
-- [ ] 开机自启。
+- [x] 录屏（host 本地会话录制）：`--record <DIR>` 输出 MJPEG 帧 + `frames.jsonl` 索引 + `recording.json` 摘要；整帧与局部帧在保留画布上合成，独立工作线程不阻塞会话（H.264 会话跳过）。
+- [x] 托盘图标与菜单：显示/隐藏窗口、开始/停止共享、重新生成会话码、彻底退出；`设置 → 系统托盘` 可关闭（默认开启）。
+- [x] 开机自启：`设置 → 开机自启` 注册登录后以 `--hidden` 后台启动（Windows 注册表 / macOS LaunchAgent / Linux XDG autostart），保存设置时同步。
+- [x] 密码失败在线锁定：host 按房间统计 PSK 解密失败（10 分钟滑动窗口），5/10/20 次分别锁定 1/5/30 分钟，锁定期间新握手直接拒绝；超时不计数，`AURORA_HOST_LOCKOUT=off` 可关闭。
 - [ ] 权限管理与连接同意。
 - [ ] 安装包与卸载流程。
 - [ ] 代码签名、macOS 公证。

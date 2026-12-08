@@ -10,7 +10,9 @@ use snow::{Builder, HandshakeState, TransportState};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 4;
+/// v5 redefines `ClipboardImage` in both directions as chunked PNG bytes and
+/// reports wrong-password Noise handshakes as `AuthFailed` to the responder.
+pub const PROTOCOL_VERSION: u16 = 5;
 /// Upper bound for one bincode-encoded control message. File chunks use
 /// 60 KiB payloads, so the envelope needs a little more room than ordinary
 /// pointer/key messages while still fitting inside [`MAX_WIRE_PAYLOAD`].
@@ -39,6 +41,14 @@ pub const FILE_DIGEST_PENDING: [u8; 32] = [0_u8; 32];
 /// Clipboard text travels in a single control message, so it must stay
 /// below [`MAX_CONTROL_MESSAGE`] after bincode framing.
 pub const MAX_TEXT_CLIPBOARD: usize = 12 * 1024;
+/// Clipboard images travel as compressed PNG bytes, split into
+/// [`CLIPBOARD_IMAGE_CHUNK`] control messages. The decoded pixel budget keeps
+/// a malicious peer from announcing a giant image through many tiny chunks.
+pub const MAX_IMAGE_CLIPBOARD: usize = 4 * 1024 * 1024;
+pub const MAX_IMAGE_CLIPBOARD_PIXELS: u64 = 4096 * 4096;
+pub const CLIPBOARD_IMAGE_CHUNK: usize = 60 * 1024;
+/// Abandon a partially assembled clipboard image after this long.
+pub const CLIPBOARD_IMAGE_TIMEOUT_MS: u64 = 10 * 1000;
 pub const MAX_ROOM_CLIENTS: usize = 4;
 /// Optional capability appended to Hello.client_os. Protocol v4 peers that
 /// predate hardware video ignore it and continue streaming JPEG.
@@ -72,6 +82,8 @@ pub enum ProtoError {
     Crypto(String),
     #[error("protocol violation: {0}")]
     Protocol(String),
+    #[error("password authentication failed")]
+    AuthFailed,
     #[error("unsafe file path: {0}")]
     UnsafePath(String),
     #[error("i/o error: {0}")]
@@ -209,10 +221,15 @@ pub enum ControlMessage {
     ClipboardText {
         text: String,
     },
+    /// One chunk of an encoded clipboard image. `width`/`height` describe the
+    /// decoded image, `total_len` is the encoded PNG size and `data` is one
+    /// in-order PNG chunk of at most [`CLIPBOARD_IMAGE_CHUNK`] bytes.
     ClipboardImage {
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
+        total_len: u32,
+        offset: u32,
+        data: Vec<u8>,
     },
     /// Controller asks the host to try a direct P2P data channel. The token is
     /// exchanged only inside the relay Noise session and is bound into the P2P
@@ -327,10 +344,14 @@ pub enum HostMessage {
     ClipboardText {
         text: String,
     },
+    /// One chunk of an encoded clipboard image, mirroring the controller-side
+    /// [`ControlMessage::ClipboardImage`] layout.
     ClipboardImage {
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
+        total_len: u32,
+        offset: u32,
+        data: Vec<u8>,
     },
     FileOffer {
         transfer_id: u32,
@@ -785,9 +806,16 @@ pub async fn handshake_responder_with_prologue<W: MessageWire>(
         .map_err(|err| ProtoError::Crypto(err.to_string()))?;
     wire.send(buf[..len].to_vec()).await?;
     let third = wire.recv().await?;
+    // The third message's payload is authenticated with keys derived from
+    // the PSK, so a decrypt failure here means the peer used the wrong
+    // password (or deliberately tampered with the transcript). Report it
+    // distinctly so hosts can apply per-room lockout policy.
     noise
         .read_message(&third, &mut buf)
-        .map_err(|err| ProtoError::Crypto(err.to_string()))?;
+        .map_err(|err| match err {
+            snow::Error::Decrypt => ProtoError::AuthFailed,
+            other => ProtoError::Crypto(other.to_string()),
+        })?;
     let transport = noise
         .into_transport_mode()
         .map_err(|err| ProtoError::Crypto(err.to_string()))?;
@@ -1090,6 +1118,142 @@ impl FrameAssembler {
     pub fn clear(&mut self) {
         self.frames.clear();
     }
+}
+
+/// A fully reassembled clipboard image: encoded PNG bytes plus the decoded
+/// dimensions of the image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImageData {
+    pub width: u32,
+    pub height: u32,
+    pub png: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct PendingClipboardImage {
+    width: u32,
+    height: u32,
+    total_len: usize,
+    data: Vec<u8>,
+    started_ms: u64,
+}
+
+/// Reassembles chunked `ClipboardImage` messages in either direction.
+///
+/// Chunks must arrive in order (like file chunks) and the completed payload
+/// must start with the PNG signature, so a peer cannot trick the receiving
+/// side into handing arbitrary bytes to an image decoder.
+#[derive(Debug, Default)]
+pub struct ClipboardImageAssembler {
+    pending: Option<PendingClipboardImage>,
+}
+
+impl ClipboardImageAssembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(
+        &mut self,
+        width: u32,
+        height: u32,
+        total_len: u32,
+        offset: u32,
+        data: Vec<u8>,
+        now_ms: u64,
+    ) -> Result<Option<ClipboardImageData>, ProtoError> {
+        if width == 0
+            || height == 0
+            || u64::from(width) * u64::from(height) > MAX_IMAGE_CLIPBOARD_PIXELS
+        {
+            return Err(ProtoError::Protocol(
+                "clipboard image dimensions out of range".into(),
+            ));
+        }
+        let total_len = total_len as usize;
+        if total_len == 0 || total_len > MAX_IMAGE_CLIPBOARD {
+            return Err(ProtoError::TooLarge);
+        }
+        if data.is_empty() || data.len() > CLIPBOARD_IMAGE_CHUNK {
+            return Err(ProtoError::TooLarge);
+        }
+        let offset = offset as usize;
+        let expected = self.pending.as_ref().map(|pending| pending.data.len());
+        let mismatch = self.pending.as_ref().is_some_and(|pending| {
+            pending.width != width || pending.height != height || pending.total_len != total_len
+        });
+        if offset != expected.unwrap_or(0) || mismatch {
+            // A new image supersedes a stale one, but only from offset zero;
+            // anything else is either a duplicate or a protocol violation.
+            if offset == 0 {
+                self.pending = None;
+            } else {
+                return Err(ProtoError::Protocol(
+                    "clipboard image chunks out of order".into(),
+                ));
+            }
+        }
+        if offset.saturating_add(data.len()) > total_len {
+            return Err(ProtoError::Protocol(
+                "clipboard chunk outside image bounds".into(),
+            ));
+        }
+        let mut pending = match self.pending.take() {
+            Some(pending) => pending,
+            None => PendingClipboardImage {
+                width,
+                height,
+                total_len,
+                data: Vec::with_capacity(total_len),
+                started_ms: now_ms,
+            },
+        };
+        pending.data.extend_from_slice(&data);
+        let complete = pending.data.len() == pending.total_len;
+        if !complete {
+            self.pending = Some(pending);
+            return Ok(None);
+        }
+        const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+        if !pending.data.starts_with(PNG_SIGNATURE) {
+            return Err(ProtoError::Protocol(
+                "clipboard image payload is not PNG".into(),
+            ));
+        }
+        Ok(Some(ClipboardImageData {
+            width: pending.width,
+            height: pending.height,
+            png: pending.data,
+        }))
+    }
+
+    pub fn sweep(&mut self, now_ms: u64) {
+        if self.pending.as_ref().is_some_and(|pending| {
+            now_ms.saturating_sub(pending.started_ms) > CLIPBOARD_IMAGE_TIMEOUT_MS
+        }) {
+            self.pending = None;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.pending = None;
+    }
+}
+
+/// Splits an encoded clipboard image into ordered chunks, each tagged with
+/// its byte offset. The payload must fit [`MAX_IMAGE_CLIPBOARD`].
+pub fn image_chunks(data: &[u8]) -> Result<Vec<(u32, Vec<u8>)>, ProtoError> {
+    if data.is_empty() || data.len() > MAX_IMAGE_CLIPBOARD {
+        return Err(ProtoError::TooLarge);
+    }
+    let mut chunks = Vec::with_capacity(data.len().div_ceil(CLIPBOARD_IMAGE_CHUNK));
+    let mut offset = 0_usize;
+    while offset < data.len() {
+        let end = (offset + CLIPBOARD_IMAGE_CHUNK).min(data.len());
+        chunks.push((offset as u32, data[offset..end].to_vec()));
+        offset = end;
+    }
+    Ok(chunks)
 }
 
 /// Drops duplicate or stale frame chunks before they reach [`FrameAssembler`].
@@ -1542,6 +1706,122 @@ mod tests {
             handshake_responder("correct horse battery", "ABC-DEF-GHJ", &mut host)
         );
         assert!(controller_result.is_err() || host_result.is_err());
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_reported_to_the_host_as_auth_failed() {
+        let (a_tx, a_rx) = mpsc::unbounded_channel();
+        let (b_tx, b_rx) = mpsc::unbounded_channel();
+        let mut controller = MemoryWire { tx: a_tx, rx: b_rx };
+        let mut host = MemoryWire { tx: b_tx, rx: a_rx };
+        // The initiator half of XXpsk3 does not contain a PSK-bound payload,
+        // so a wrong password is only observable by the responder.
+        let (_, host_result) = tokio::join!(
+            handshake_initiator("wrong password", "ABC-DEF-GHJ", &mut controller),
+            handshake_responder("correct horse battery", "ABC-DEF-GHJ", &mut host)
+        );
+        assert!(matches!(host_result, Err(ProtoError::AuthFailed)));
+    }
+
+    #[test]
+    fn clipboard_image_chunks_round_trip_through_the_assembler() {
+        let mut png = vec![0_u8; 8];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend((0..250_000_u32).map(|byte| (byte % 251) as u8));
+        let total_len = png.len() as u32;
+        let chunks = image_chunks(&png).unwrap();
+        assert!(chunks.len() > 1);
+        assert!(chunks
+            .iter()
+            .all(|(_, chunk)| !chunk.is_empty() && chunk.len() <= CLIPBOARD_IMAGE_CHUNK));
+
+        let chunk_count = chunks.len();
+        let mut assembler = ClipboardImageAssembler::new();
+        let mut completed = None;
+        for (index, (offset, chunk)) in chunks.into_iter().enumerate() {
+            let result = assembler.push(640, 480, total_len, offset, chunk, index as u64);
+            assert!(result.is_ok());
+            if index + 1 < chunk_count {
+                assert!(result.unwrap().is_none());
+            } else {
+                completed = result.unwrap();
+            }
+        }
+        let image = completed.expect("final chunk completes the image");
+        assert_eq!(image.width, 640);
+        assert_eq!(image.height, 480);
+        assert_eq!(image.png, png);
+    }
+
+    #[test]
+    fn clipboard_image_assembler_enforces_bounds_and_order() {
+        let mut assembler = ClipboardImageAssembler::new();
+        assert!(matches!(
+            assembler.push(0, 10, 10, 0, vec![1; 10], 0),
+            Err(ProtoError::Protocol(_))
+        ));
+        assert!(matches!(
+            assembler.push(70000, 70000, 10, 0, vec![1; 10], 0),
+            Err(ProtoError::Protocol(_))
+        ));
+        assert!(matches!(
+            assembler.push(
+                10,
+                10,
+                (MAX_IMAGE_CLIPBOARD + 1024) as u32,
+                0,
+                vec![1; 10],
+                0
+            ),
+            Err(ProtoError::TooLarge)
+        ));
+        assert!(matches!(
+            assembler.push(10, 10, 20, 0, vec![1; CLIPBOARD_IMAGE_CHUNK + 1], 0),
+            Err(ProtoError::TooLarge)
+        ));
+        assembler.push(10, 10, 30, 0, vec![1; 10], 0).unwrap();
+        assert!(matches!(
+            assembler.push(10, 10, 30, 10, vec![2; 10], 0),
+            Ok(None)
+        ));
+        assert!(matches!(
+            assembler.push(10, 10, 30, 5, vec![3; 10], 0),
+            Err(ProtoError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn clipboard_image_assembler_completion_requires_a_png_signature() {
+        let mut assembler = ClipboardImageAssembler::new();
+        assert!(assembler.push(4, 4, 8, 0, b"notapng!".to_vec(), 0).is_err());
+        let mut png = b"\x89PNG\r\n\x1a\nrest".to_vec();
+        png.resize(8, 0);
+        let len = png.len() as u32;
+        assert!(assembler.push(4, 4, len, 0, png, 0).unwrap().is_some());
+    }
+
+    #[test]
+    fn clipboard_image_assembler_sweeps_stale_transfers() {
+        let mut assembler = ClipboardImageAssembler::new();
+        let mut png = b"\x89PNG\r\n\x1a\nabc".to_vec();
+        png.resize(12, 0);
+        assembler
+            .push(2, 2, png.len() as u32, 0, png[..6].to_vec(), 5_000)
+            .unwrap();
+        assembler.sweep(5_000 + CLIPBOARD_IMAGE_TIMEOUT_MS + 1);
+        assert!(assembler
+            .push(2, 2, png.len() as u32, 0, png[..4].to_vec(), 20_000)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn image_chunks_reject_payloads_outside_the_cap() {
+        assert!(matches!(image_chunks(&[]), Err(ProtoError::TooLarge)));
+        assert!(matches!(
+            image_chunks(&vec![0; MAX_IMAGE_CLIPBOARD + 1]),
+            Err(ProtoError::TooLarge)
+        ));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 本文固定 Aurora Desk `0.1.0` 的线上协议。字段、长度和顺序以 `crates/aurora-proto/src/lib.rs` 为准；本文区分已经实现的行为与仍未补齐的边界检查。
 
-协议版本：`3`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。版本 `2` → `3` 新增双向 `FileDigest` 并允许 `FileOffer.sha256` 使用全零待定哨兵。
+协议版本：`5`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。版本 `2` → `3` 新增双向 `FileDigest` 并允许 `FileOffer.sha256` 使用全零待定哨兵；版本 `4` → `5` 把双向 `ClipboardImage` 重定义为分片 PNG 载荷，并让 responder 以 `AuthFailed` 区分“错误密码”与其他握手错误。
 
 ## 1. 连接与分层
 
@@ -240,7 +240,7 @@ sequenceDiagram
 - PSK 使用 `Builder::psk(3, &psk)` 装入第 3 个 PSK 位置。
 - 握手消息不额外套 bincode，每条握手消息直接作为一个 relay `payload`。
 - 握手完成后，每条 Noise transport message 对应一个 `payload`，明文是一条 bincode `ControlMessage` 或 `HostMessage`。
-- 协议版本必须为 `3`；`Hello.version` 与 `Welcome.version` 不匹配时应拒绝会话。
+- 协议版本必须为 `5`；`Hello.version` 与 `Welcome.version` 不匹配时应拒绝会话。
 - 浏览器客户端使用同一协议名、同一 PSK 派生参数，由 `aurora-web-core` 内嵌的 snow/Argon2id 实现完成握手；固定向量测试要求 Rust 与 WASM 的 `msg1/msg2/msg3` 长度、握手哈希和密文互解一致。不许手写一套近似协议或放宽握手校验。
 
 错误密码必须导致 Noise 握手失败。协议测试 `wrong_password_fails_the_handshake` 通过；Windows 本机真实 relay 路径也已验证错误密码无法建立会话、host 不会发送帧。不得把“UI 显示密码错误”当成唯一验证。
@@ -261,7 +261,7 @@ sequenceDiagram
 | `Wheel` | `horizontal`、`vertical` | 滚轮增量 |
 | `Key` | `Text` / `Down` / `Up` | 文本输入或按键事件 |
 | `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
-| `ClipboardImage` | `width`、`height`、`rgba` | P1，未实现 |
+| `ClipboardImage` | `width`、`height`、`total_len`、`offset`、`data` | 双向 PNG 图片剪贴板，60 KiB 分片、须按序重组、解码上限 4096×4096、编码后上限 4 MiB、默认关闭 |
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `P2pRequest` | `client_token: [u8;32]` | 请求建立 P2P 数据面；token 只经 relay Noise |
 | `P2pAck` | `generation`、`seq` | 确认收到 P2P 帧/心跳，走 relay 控制面 |
@@ -282,7 +282,7 @@ sequenceDiagram
 | `FrameChunk` | 见下文 | JPEG 帧分片 |
 | `FrameRect` | 见下文 | JPEG 局部区域分片（协议 v4） |
 | `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
-| `ClipboardImage` | P1 | 未实现 |
+| `ClipboardImage` | `width`、`height`、`total_len`、`offset`、`data` | 双向 PNG 图片剪贴板（协议 v5 起），其余同上 |
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `Pong` | `sequence` | 对应 `Ping` |
 | `Notice` | `level`、`text` | 面向用户的提示，不得包含秘密 |
@@ -440,7 +440,7 @@ relay 当前限制：
 
 ## 10. 兼容性与变更规则
 
-- 协议版本为 `3`；任何不兼容的字段、顺序或握手变化都必须提升版本。
+- 协议版本为 `5`；任何不兼容的字段、顺序或握手变化都必须提升版本。
 - 新增可选字段必须评估 bincode 的兼容性；不能假设旧客户端会忽略未知字段。
 - 长度上限只能收紧或按版本切换，不能在未升版本时放宽到旧端无法处理的大小。
 - 文档与 `aurora-proto` 常量不一致时，以实现为准，并立即修正文档。

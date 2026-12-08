@@ -1,10 +1,14 @@
 pub mod app;
+#[cfg(not(target_os = "android"))]
+pub mod autostart;
 pub mod background;
 pub mod input;
 pub mod session;
 pub mod settings;
 pub mod theme;
 pub mod transport;
+#[cfg(not(target_os = "android"))]
+pub mod tray;
 pub mod ui;
 
 pub use app::AuroraApp;

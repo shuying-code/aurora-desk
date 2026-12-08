@@ -1,17 +1,38 @@
 //! Optional desktop H.264 using hardware codecs exposed by FFmpeg.
 
 use std::{
+    collections::{HashMap, HashSet},
     env,
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, Mutex, OnceLock},
     thread,
     time::Duration,
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_proto::MAX_FRAME_BYTES;
+
+mod gpu;
+pub use gpu::{Gpu, GpuVendor};
+
+/// GPUs attached to this machine, cached from the first call.
+///
+/// Both ends of a session share the list: the host adapts its encoder to the
+/// adapter behind the captured display, and the client orders its hardware
+/// decoders by the GPUs actually present.
+pub fn gpus() -> &'static [Gpu] {
+    static GPUS: OnceLock<Vec<Gpu>> = OnceLock::new();
+    GPUS.get_or_init(|| {
+        let gpus = gpu::enumerate();
+        log::info!("detected {} GPU(s)", gpus.len());
+        for gpu in &gpus {
+            log::info!("GPU: {gpu}");
+        }
+        gpus
+    })
+}
 
 const MAX_PIXELS: usize = 3840 * 4320;
 const START_TIMEOUT: Duration = Duration::from_secs(2);
@@ -242,20 +263,173 @@ const RKMPP: (&str, &[&str]) = ("h264_rkmpp", &[]);
 /// FFmpeg builds usually omit it, so it is a last-resort compatibility path.
 const OMX: (&str, &[&str]) = ("h264_omx", &[]);
 
-/// Hardware encoder backends in preference order for the current platform.
+/// A hardware encoder backend after GPU adaptation.
+///
+/// `device: Some((option, index))` requests an explicit adapter (for example
+/// `-device 2` for `h264_amf`) and is only applied when the running FFmpeg
+/// actually supports that option, so older builds silently keep their
+/// default device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncoderBackend {
+    pub codec_name: &'static str,
+    pub options: &'static [&'static str],
+    pub device: Option<(&'static str, u32)>,
+}
+
+fn backend(
+    codec: (&'static str, &'static [&'static str]),
+    device: Option<(&'static str, u32)>,
+) -> EncoderBackend {
+    EncoderBackend {
+        codec_name: codec.0,
+        options: codec.1,
+        device,
+    }
+}
+
+/// GPUs ranked by adaptation preference: the primary display adapter first,
+/// then other display adapters, then headless adapters in platform order.
+fn ranked_gpus(gpus: &[Gpu]) -> Vec<&Gpu> {
+    let mut ranked: Vec<&Gpu> = gpus
+        .iter()
+        .filter(|gpu| {
+            matches!(
+                gpu.vendor,
+                GpuVendor::Amd | GpuVendor::Nvidia | GpuVendor::Intel
+            )
+        })
+        .collect();
+    ranked.sort_by_key(|gpu| (!gpu.primary, !gpu.has_display, gpu.index));
+    ranked
+}
+
+/// Windows encoder plan. Vendor backends for the enumerated GPUs come first
+/// (with explicit adapter selection when a GPU is displaced), the untouched
+/// vendor backends follow as fallbacks, and Media Foundation stays last.
+/// An empty enumeration keeps the historical order.
+fn windows_encoder_backends(gpus: &[Gpu]) -> Vec<EncoderBackend> {
+    let canonical = [QSV, NVENC, AMF];
+    let mut added = [false; 3];
+    let mut plan = Vec::new();
+    let mut nvidia_rank = 0u32;
+    for gpu in ranked_gpus(gpus) {
+        match gpu.vendor {
+            GpuVendor::Intel => {
+                added[0] = true;
+                let device = (gpu.index > 0).then_some(("device", gpu.index));
+                plan.push(backend(QSV, device));
+            }
+            GpuVendor::Nvidia => {
+                added[1] = true;
+                // `-gpu` numbers NVIDIA cards among themselves; the first one
+                // is the default so only later ranks need an explicit index.
+                let device = (nvidia_rank > 0).then_some(("gpu", nvidia_rank));
+                nvidia_rank += 1;
+                plan.push(backend(NVENC, device));
+            }
+            GpuVendor::Amd => {
+                added[2] = true;
+                let device = (gpu.index > 0).then_some(("device", gpu.index));
+                plan.push(backend(AMF, device));
+            }
+            _ => {}
+        }
+    }
+    for (slot, codec) in canonical.into_iter().enumerate() {
+        if !added[slot] {
+            plan.push(backend(codec, None));
+        }
+    }
+    plan.push(backend(MEDIA_FOUNDATION, None));
+    plan
+}
+
+/// Linux encoder plan. VAAPI is first for AMD and Intel desktops because it
+/// covers both through the DRM render nodes; NVENC moves ahead when an
+/// NVIDIA card owns the display. The ARM/embedded paths stay at the end.
+fn linux_encoder_backends(gpus: &[Gpu]) -> Vec<EncoderBackend> {
+    let ranked = ranked_gpus(gpus);
+    let primary = ranked.first().map(|gpu| gpu.vendor);
+    let mut plan = Vec::new();
+    if primary == Some(GpuVendor::Nvidia) {
+        plan.push(backend(NVENC, None));
+    }
+    plan.push(backend(VAAPI, None));
+    if primary != Some(GpuVendor::Nvidia) {
+        plan.push(backend(NVENC, None));
+    }
+    plan.push(backend(QSV, None));
+    plan.push(backend(AMF, None));
+    plan.push(backend(V4L2M2M, None));
+    plan.push(backend(RKMPP, None));
+    plan.push(backend(OMX, None));
+    plan
+}
+
+/// Hardware encoder backends in the probe order adapted to the given GPUs.
 ///
 /// Every entry is attempted until one can actually encode the first frame,
 /// so an unavailable codec only costs a failed FFmpeg launch and never
-/// changes the negotiated codec. Ordering puts the most common, lowest
-/// latency vendor path first and the ARM/embedded fallbacks last.
-fn encoder_backends() -> &'static [(&'static str, &'static [&'static str])] {
+/// changes the negotiated codec.
+pub fn encoder_backends(gpus: &[Gpu]) -> Vec<EncoderBackend> {
     if cfg!(windows) {
-        &[QSV, NVENC, AMF, MEDIA_FOUNDATION]
+        windows_encoder_backends(gpus)
     } else if cfg!(target_os = "macos") {
-        &[VIDEO_TOOLBOX]
+        vec![backend(VIDEO_TOOLBOX, None)]
     } else {
-        &[VAAPI, NVENC, QSV, AMF, V4L2M2M, RKMPP, OMX]
+        linux_encoder_backends(gpus)
     }
+}
+
+/// Cached option names reported by `ffmpeg -h encoder=...`; `None` records
+/// that the encoder (or the lookup itself) failed.
+static ENCODER_OPTIONS: OnceLock<Mutex<HashMap<&'static str, Option<HashSet<String>>>>> =
+    OnceLock::new();
+
+fn read_encoder_options(path: &Path, codec: &str) -> Option<HashSet<String>> {
+    let mut command = ffmpeg(path);
+    command
+        .arg("-h")
+        .arg(format!("encoder={codec}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut names = HashSet::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some(rest) = line.trim_start().strip_prefix('-') else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+            .collect();
+        if !name.is_empty() {
+            names.insert(name);
+        }
+    }
+    Some(names)
+}
+
+fn encoder_option_names(path: &Path, codec: &'static str) -> Option<HashSet<String>> {
+    let cache = ENCODER_OPTIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(names) = guard.get(codec) {
+        return names.clone();
+    }
+    let names = read_encoder_options(path, codec);
+    guard.insert(codec, names.clone());
+    names
+}
+
+/// True when the running FFmpeg accepts the named option for this codec.
+fn supports_encoder_option(path: &Path, codec: &'static str, option: &'static str) -> bool {
+    encoder_option_names(path, codec).is_some_and(|names| names.contains(option))
 }
 
 pub struct Encoder<T: AsRef<[u8]> + Send + Sync + 'static> {
@@ -277,10 +451,12 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
         if first.as_ref().as_ref().len() != input_len {
             bail!("invalid encoder input size");
         }
-        let backends = encoder_backends();
+        let gpus = gpus();
+        let backends = encoder_backends(gpus);
         let mut last_error = None;
-        for &(codec_name, options) in backends {
-            match Self::start(path, width, height, quality, codec_name, options)
+        for backend in &backends {
+            let codec_name = backend.codec_name;
+            match Self::start(path, width, height, quality, backend, gpus)
                 .and_then(|mut encoder| Ok((encoder.encode(first.clone())?, encoder)))
             {
                 Ok((packet, encoder)) => {
@@ -305,14 +481,15 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
         width: u32,
         height: u32,
         quality: u8,
-        codec_name: &'static str,
-        options: &[&str],
+        backend: &EncoderBackend,
+        gpus: &[Gpu],
     ) -> Result<Self> {
+        let codec_name = backend.codec_name;
         let mut command = ffmpeg(path);
         if codec_name == "h264_vaapi" {
             command
                 .arg("-vaapi_device")
-                .arg(vaapi_device().context("VAAPI render node unavailable")?);
+                .arg(vaapi_device(gpus).context("VAAPI render node unavailable")?);
         }
         let size = format!("{width}x{height}");
         let bitrate = (u64::from(width) * u64::from(height) * u64::from(quality.clamp(20, 92))
@@ -340,7 +517,17 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
                 "-vf",
                 vf,
                 "-c:v",
-                codec_name,
+            ])
+            .arg(codec_name);
+        if let Some((option_name, adapter)) = backend.device {
+            if adapter > 0 && supports_encoder_option(path, codec_name, option_name) {
+                let mut option = String::from("-");
+                option.push_str(option_name);
+                command.arg(option).arg(adapter.to_string());
+            }
+        }
+        command
+            .args([
                 "-threads",
                 "1",
                 "-g",
@@ -352,7 +539,7 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
                 "-b:v",
                 &bitrate,
             ])
-            .args(options)
+            .args(backend.options)
             .args([
                 "-bsf:v",
                 "dump_extra=freq=keyframe",
@@ -435,7 +622,16 @@ fn read_avi_packet(read: &mut dyn Read, started: &mut bool) -> io::Result<Vec<u8
     }
 }
 
-fn vaapi_device() -> Option<PathBuf> {
+/// DRM render node for VAAPI, preferring the node that belongs to the
+/// primary display GPU so multi-GPU desktops encode on the adapter that
+/// produced the captured frame instead of copying across devices.
+fn vaapi_device(_gpus: &[Gpu]) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    for gpu in ranked_gpus(_gpus) {
+        if let Some(node) = gpu::render_node(gpu.index) {
+            return Some(node);
+        }
+    }
     std::fs::read_dir("/dev/dri")
         .ok()?
         .flatten()
@@ -446,30 +642,46 @@ fn vaapi_device() -> Option<PathBuf> {
 
 type DecodeBackend = (&'static str, &'static str);
 
-/// Hardware decode accelerators in preference order for the current platform.
-///
-/// Like [`encoder_backends`], each entry is validated by decoding the first
-/// frame, so a missing accelerator or driver only costs a failed launch. The
-/// `qsv`/`cuda` entries cover Intel and NVIDIA GPUs that D3D11VA/DXVA2 or
-/// VAAPI do not reach, while `v4l2m2m` covers ARM single-board computers.
-fn decoder_backends() -> &'static [DecodeBackend] {
+/// Hardware decode accelerators in the probe order adapted to the given
+/// GPUs. The vendor-neutral D3D accelerators stay first because they cover
+/// every vendor through the Windows display stack; the vendor-specific
+/// `qsv`/`cuda` entries move ahead of `d3d12va` when the matching GPU is
+/// actually present. An empty enumeration keeps the historical order.
+pub fn decoder_backends(gpus: &[Gpu]) -> Vec<DecodeBackend> {
     if cfg!(windows) {
-        &[
-            ("d3d11va", "d3d11"),
-            ("dxva2", "dxva2_vld"),
-            ("qsv", "qsv"),
-            ("cuda", "cuda"),
-            ("d3d12va", "d3d12"),
-        ]
+        let ranked = ranked_gpus(gpus);
+        let has_intel = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Intel);
+        let has_nvidia = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Nvidia);
+        let mut plan = vec![("d3d11va", "d3d11"), ("dxva2", "dxva2_vld")];
+        if has_intel {
+            plan.push(("qsv", "qsv"));
+        }
+        if has_nvidia {
+            plan.push(("cuda", "cuda"));
+        }
+        plan.push(("d3d12va", "d3d12"));
+        if !has_intel {
+            plan.push(("qsv", "qsv"));
+        }
+        if !has_nvidia {
+            plan.push(("cuda", "cuda"));
+        }
+        plan
     } else if cfg!(target_os = "macos") {
-        &[("videotoolbox", "videotoolbox_vld")]
+        vec![("videotoolbox", "videotoolbox_vld")]
     } else {
-        &[
+        let ranked = ranked_gpus(gpus);
+        let has_intel = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Intel);
+        let mut plan = vec![
             ("vaapi", "vaapi"),
             ("cuda", "cuda"),
             ("qsv", "qsv"),
             ("v4l2m2m", "drm_prime"),
-        ]
+        ];
+        if has_intel {
+            plan.swap(1, 2);
+        }
+        plan
     }
 }
 
@@ -487,10 +699,11 @@ impl Decoder {
         first: Arc<Vec<u8>>,
     ) -> Result<(Self, Vec<u8>)> {
         let raw_bytes = raw_size(width, height)?;
-        let backends = decoder_backends();
+        let gpus = gpus();
+        let backends = decoder_backends(gpus);
         let mut last_error = None;
-        for &(accelerator, format) in backends {
-            match Self::start(path, width, height, raw_bytes, accelerator, format)
+        for (accelerator, format) in backends {
+            match Self::start(path, width, height, raw_bytes, accelerator, format, gpus)
                 .and_then(|mut decoder| Ok((decoder.decode(first.clone())?, decoder)))
             {
                 Ok((pixels, decoder)) => {
@@ -513,6 +726,7 @@ impl Decoder {
         raw_bytes: usize,
         accelerator: &str,
         format: &str,
+        gpus: &[Gpu],
     ) -> Result<Self> {
         let mut command = ffmpeg(path);
         command.args([
@@ -527,7 +741,7 @@ impl Decoder {
         if accelerator == "vaapi" {
             command
                 .arg("-hwaccel_device")
-                .arg(vaapi_device().context("VAAPI render node unavailable")?);
+                .arg(vaapi_device(gpus).context("VAAPI render node unavailable")?);
         }
         // Explicitly download the named GPU format. If FFmpeg silently falls
         // back to software decoding, hwdownload rejects it.
@@ -647,22 +861,37 @@ fn avi_header(width: u32, height: u32) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn test_gpu(vendor: GpuVendor, index: u32, has_display: bool, primary: bool) -> Gpu {
+        Gpu {
+            vendor,
+            name: format!("gpu {index}"),
+            index,
+            has_display,
+            primary,
+        }
+    }
+
     #[test]
     fn backend_lists_are_nonempty_and_prefer_hardware() {
-        let encoders = encoder_backends();
-        let decoders = decoder_backends();
+        let encoders = encoder_backends(&[]);
+        let decoders = decoder_backends(&[]);
         assert!(!encoders.is_empty(), "every platform must try an encoder");
         assert!(!decoders.is_empty(), "every platform must try a decoder");
         // A hardware codec name is always the first element of an encoder
         // entry and the accelerator of a decoder entry.
-        assert!(encoders.iter().all(|(codec, _)| codec.starts_with("h264_")));
+        assert!(encoders
+            .iter()
+            .all(|backend| backend.codec_name.starts_with("h264_")));
         assert!(decoders.iter().all(|(accel, _)| !accel.is_empty()));
     }
 
     #[test]
     fn linux_backends_cover_arm_and_embedded_encoders() {
         if cfg!(target_os = "linux") {
-            let names: Vec<&str> = encoder_backends().iter().map(|(codec, _)| *codec).collect();
+            let names: Vec<&str> = encoder_backends(&[])
+                .iter()
+                .map(|backend| backend.codec_name)
+                .collect();
             assert!(names.contains(&"h264_vaapi"));
             assert!(names.contains(&"h264_nvenc"));
             assert!(names.contains(&"h264_v4l2m2m"));
@@ -673,7 +902,10 @@ mod tests {
 
     #[test]
     fn decoder_backends_cover_intel_nvidia_and_arm() {
-        let accels: Vec<&str> = decoder_backends().iter().map(|(accel, _)| *accel).collect();
+        let accels: Vec<&str> = decoder_backends(&[])
+            .iter()
+            .map(|(accel, _)| *accel)
+            .collect();
         if cfg!(windows) {
             assert!(accels.contains(&"d3d11va"));
             assert!(accels.contains(&"qsv"));
@@ -684,6 +916,81 @@ mod tests {
             assert!(accels.contains(&"cuda"));
             assert!(accels.contains(&"v4l2m2m"));
         }
+    }
+
+    #[test]
+    fn windows_encoder_plan_prefers_the_primary_gpu_vendor() {
+        let gpus = vec![
+            test_gpu(GpuVendor::Other, 0, true, false),
+            test_gpu(GpuVendor::Amd, 1, true, true),
+        ];
+        let plan = windows_encoder_backends(&gpus);
+        let names: Vec<&str> = plan.iter().map(|backend| backend.codec_name).collect();
+        assert_eq!(names, ["h264_amf", "h264_qsv", "h264_nvenc", "h264_mf"]);
+        assert_eq!(plan[0].device, Some(("device", 1)));
+    }
+
+    #[test]
+    fn displaced_amd_gpu_gets_an_adapter_option() {
+        let gpus = vec![
+            test_gpu(GpuVendor::Intel, 0, true, true),
+            test_gpu(GpuVendor::Amd, 2, false, false),
+        ];
+        let plan = windows_encoder_backends(&gpus);
+        let amd = plan
+            .iter()
+            .find(|backend| backend.codec_name == "h264_amf")
+            .unwrap();
+        assert_eq!(amd.device, Some(("device", 2)));
+    }
+
+    #[test]
+    fn encoder_plan_without_gpus_keeps_canonical_order() {
+        let names: Vec<&str> = windows_encoder_backends(&[])
+            .iter()
+            .map(|backend| backend.codec_name)
+            .collect();
+        assert_eq!(names, ["h264_qsv", "h264_nvenc", "h264_amf", "h264_mf"]);
+    }
+
+    #[test]
+    fn linux_plan_promotes_nvenc_when_nvidia_owns_the_display() {
+        let gpus = vec![test_gpu(GpuVendor::Nvidia, 0, true, true)];
+        let names: Vec<&str> = linux_encoder_backends(&gpus)
+            .iter()
+            .map(|backend| backend.codec_name)
+            .collect();
+        assert_eq!(names[0], "h264_nvenc");
+        assert_eq!(names[1], "h264_vaapi");
+    }
+
+    #[test]
+    fn ranked_gpus_put_display_adapters_first() {
+        let gpus = vec![
+            test_gpu(GpuVendor::Amd, 2, false, false),
+            test_gpu(GpuVendor::Other, 0, true, false),
+            test_gpu(GpuVendor::Amd, 1, true, true),
+        ];
+        let ranked = ranked_gpus(&gpus);
+        assert_eq!(ranked[0].index, 1, "primary display adapter wins");
+        assert_eq!(ranked[1].index, 2, "other vendor GPUs follow in order");
+        assert!(!ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Other));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decoder_plan_promotes_matching_vendor_before_d3d12va() {
+        let gpus = vec![test_gpu(GpuVendor::Nvidia, 0, true, true)];
+        let backends = decoder_backends(&gpus);
+        let cuda = backends
+            .iter()
+            .position(|(accel, _)| *accel == "cuda")
+            .unwrap();
+        let d3d12 = backends
+            .iter()
+            .position(|(accel, _)| *accel == "d3d12va")
+            .unwrap();
+        assert!(cuda < d3d12);
     }
 
     #[test]

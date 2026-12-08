@@ -154,7 +154,7 @@ $env:RUST_LOG = 'aurora_host=info,warn'
 host 参数：
 
 ```text
---relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --clipboard --p2p --receive-dir --receive-quota-gb --share-dir --show-password
+--relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --clipboard --p2p --receive-dir --receive-quota-gb --share-dir --show-password --list-gpus
 ```
 
 host 默认在本地 stdout 打印会话码和掩码密码。需要完整密码完成本机配对时，显式加 `--show-password`；完整值不得贴进公开 issue、聊天记录或验收截图。密码推荐用 `--password-stdin` 或 `--password-file`，避免 `--password` 出现在进程命令行。

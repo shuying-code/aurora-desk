@@ -81,11 +81,15 @@ cargo fmt --all -- --check
 
 桌面 host 与原生客户端会在可执行文件旁或系统 PATH 中查找 FFmpeg。也可以在各端分别设置 AURORA_FFMPEG 为 FFmpeg 的绝对路径。设置 AURORA_FFMPEG=off 可强制使用 JPEG，适合对照测试或驱动兼容性排查。
 
+两端共用同一套 GPU 枚举与自适应逻辑（`aurora-video`）：启动时先列出本机全部 GPU（Windows 走 DXGI、Linux 走 `/sys/class/drm`、macOS 为 VideoToolbox 单设备），随后按枚举结果调整硬件编解码探测顺序——主显示器所在显卡的厂商后端排在最前，其余厂商后端作为回退，Media Foundation 与 ARM/嵌入式路径保留在最后。多显卡场景下还会尽量把 FFmpeg 绑定到具体的适配器（如 `h264_amf -device N`，仅在当前 FFmpeg 支持该参数时启用），避免误选虚拟显示驱动或无驱动的适配器。
+
+被控端启动时打印 GPU 列表到日志；`aurora-host --list-gpus` 可直接输出检测到的 GPU 与最终的 H.264 编解码适配计划。控制端启动时同样记录 GPU 列表，解码器按枚举到的厂商调整顺序。
+
 | 位置 | 优先尝试的硬件路径 |
 | --- | --- |
-| Windows host | Intel Quick Sync、NVIDIA NVENC、AMD AMF、Media Foundation 硬件编码 |
-| Windows 原生客户端 | D3D11VA、DXVA2、Intel Quick Sync、NVIDIA NVDEC/CUDA、D3D12VA |
-| Linux host / 客户端 | host 尝试 VAAPI、NVENC、QSV、AMF、V4L2M2M、RKMPP、OMX；客户端尝试 VAAPI、CUDA、QSV、V4L2M2M |
+| Windows host | 按枚举结果自适应：AMD→AMF、NVIDIA→NVENC、Intel→Quick Sync（主显卡厂商优先），Media Foundation 硬件编码兜底 |
+| Windows 原生客户端 | D3D11VA、DXVA2 优先；枚举到 Intel/NVIDIA 时 Quick Sync、NVIDIA NVDEC/CUDA 提前，D3D12VA 兜底 |
+| Linux host / 客户端 | host 尝试 VAAPI（绑定主显卡渲染节点）、NVENC（NVIDIA 桌面时提前）、QSV、AMF、V4L2M2M、RKMPP、OMX；客户端尝试 VAAPI、CUDA、QSV、V4L2M2M |
 | macOS host / 客户端 | VideoToolbox |
 | Web/PWA 客户端 | 安全上下文中的 WebCodecs，向浏览器请求优先硬件解码 |
 | Android 原生客户端 | JPEG，继续使用原生 GPU 渲染路径 |

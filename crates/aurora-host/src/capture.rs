@@ -10,7 +10,8 @@ use fast_image_resize::{
     images::{Image, ImageRef},
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
 };
-use image::{codecs::jpeg::JpegEncoder, RgbaImage};
+use image::RgbaImage;
+use mozjpeg::{ColorSpace, Compress};
 use parking_lot::Mutex;
 use xcap::Monitor;
 
@@ -380,10 +381,29 @@ fn resize_rgba(rgba: &RgbaImage, target_width: u32, target_height: u32) -> Optio
 }
 
 /// JPEG-encodes an image at its current size without any resizing.
+///
+/// Encoding goes through libjpeg-turbo (via `mozjpeg`) with its SIMD 4:2:0
+/// paths. The pure-Rust encoder in the `image` crate was the hottest spot in
+/// the capture pipeline (tens of milliseconds per 1600×900 frame) and forced
+/// the adaptive quality logic to degrade more often than necessary.
 pub fn encode_raw_jpeg(pixels: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
+    let (width, height) = (pixels.width() as usize, pixels.height() as usize);
+    if width == 0 || height == 0 {
+        return Err(anyhow!("JPEG 编码失败：空画面"));
+    }
     let mut data = Vec::new();
-    let mut encoder = JpegEncoder::new_with_quality(&mut data, quality.clamp(1, 95));
-    encoder.encode_image(pixels).context("JPEG 编码失败")?;
+    let mut encoder = Compress::new(ColorSpace::JCS_EXT_RGBA);
+    encoder.set_size(width, height);
+    encoder.set_quality(f32::from(quality.clamp(1, 95)));
+    let mut started = encoder
+        .start_compress(&mut data)
+        .map_err(|err| anyhow!("JPEG 编码失败: {err}"))?;
+    started
+        .write_scanlines(pixels.as_raw())
+        .map_err(|err| anyhow!("JPEG 编码失败: {err}"))?;
+    started
+        .finish()
+        .map_err(|err| anyhow!("JPEG 编码失败: {err}"))?;
     Ok(data)
 }
 

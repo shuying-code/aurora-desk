@@ -1,7 +1,9 @@
 pub mod capture;
 pub(crate) mod dirty;
 pub mod input;
+mod lockout;
 mod platform;
+mod record;
 mod video;
 
 use std::{
@@ -14,7 +16,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use aurora_clipboard::ClipboardBridge;
+use aurora_clipboard::{ClipboardBridge, ClipboardEvent, ClipboardImage};
 use aurora_file::{
     list_shared_files, IncomingTransfer, OutgoingFile, ReceivePolicy, TRANSFER_CHUNKS_PER_TICK,
     TRANSFER_TICK_INTERVAL,
@@ -23,10 +25,10 @@ use aurora_net::{connect_evaluated, latest, relay_preferences, RelayChoice, Rela
 use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
     decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
-    normalize_code, redact_code, Codec, ControlMessage, FrameRectInfo, HostMessage, MessageWire,
-    ProtoError, QualityUpdate, RelayClientMessage, RelayError, RelayServerMessage, SecureSession,
-    FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_ROOM_CLIENTS, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION,
-    ROOM_LIFETIME_SECS,
+    image_chunks, normalize_code, redact_code, ClipboardImageAssembler, Codec, ControlMessage,
+    FrameRectInfo, HostMessage, MessageWire, ProtoError, QualityUpdate, RelayClientMessage,
+    RelayError, RelayServerMessage, SecureSession, FILE_DIGEST_PENDING, MAX_FRAME_CHUNK,
+    MAX_ROOM_CLIENTS, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
 };
 use bytes::Bytes;
 use capture::{
@@ -36,8 +38,10 @@ use capture::{
 use dirty::{changed_region, rect_is_worth_encoding};
 use futures_util::{SinkExt, StreamExt};
 use input::InputInjector;
+use lockout::Lockout;
 use parking_lot::Mutex;
 use rand::Rng;
+use record::Recorder;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
@@ -61,6 +65,12 @@ const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(25);
 /// A full keyframe is emitted at least once every this many partial updates
 /// so a controller canvas always converges even after a dropped patch.
 const KEYFRAME_MAX_PARTIALS: u32 = 24;
+/// Once a tick produced no change, the idle screen is re-diffed only every
+/// Nth timer tick. The previous reference is not advanced on skipped ticks,
+/// so motion during a skipped tick is still caught by the next executed
+/// diff, and input nudges always diff immediately. This bounds the constant
+/// full-resolution idle scan instead of paying it on every tick.
+const IDLE_DIFF_EVERY_N: u32 = 3;
 
 #[derive(Clone)]
 pub struct HostConfig {
@@ -74,6 +84,9 @@ pub struct HostConfig {
     pub target_fps: u8,
     pub allow_input: bool,
     pub allow_clipboard: bool,
+    /// Optional directory for local MJPEG session recording. JPEG codec
+    /// sessions record full frames and composite partial updates there.
+    pub record_dir: Option<PathBuf>,
     /// Directory where controller-uploaded files are written. `None` disables
     /// incoming file transfer.
     pub file_receive_dir: Option<PathBuf>,
@@ -100,6 +113,7 @@ impl fmt::Debug for HostConfig {
             .field("target_fps", &self.target_fps)
             .field("allow_input", &self.allow_input)
             .field("allow_clipboard", &self.allow_clipboard)
+            .field("record_dir", &self.record_dir)
             .field("file_receive_dir", &self.file_receive_dir)
             .field("file_share_dir", &self.file_share_dir)
             .field("file_receive_quota_bytes", &self.file_receive_quota_bytes)
@@ -121,6 +135,7 @@ impl Default for HostConfig {
             target_fps: 20,
             allow_input: true,
             allow_clipboard: false,
+            record_dir: None,
             file_receive_dir: None,
             file_share_dir: None,
             file_receive_quota_bytes: Some(16 * 1024 * 1024 * 1024),
@@ -184,6 +199,7 @@ pub enum HostStatus {
     Starting,
     WaitingPeer { code: String },
     Connected { peer: String },
+    Locked { remaining_secs: u64 },
     Error(String),
     Stopped,
 }
@@ -298,7 +314,9 @@ async fn serve_once(
         move || -> Result<_> {
             let monitors = host_info(&device_name)?;
             if allow_input {
-                InputInjector::new(true)?;
+                if let Err(error) = InputInjector::new(true) {
+                    warn!(%error, "input injection unavailable; continuing in view-only mode");
+                }
             }
             Ok(monitors)
         }
@@ -314,6 +332,7 @@ async fn serve_once(
         host_info,
         capture: Arc::new(SharedCapture::default()),
         gpu: Arc::new(video::GpuEncoders::new()),
+        lockout: Mutex::new(Lockout::default()),
     });
     let mut token = [0; 32];
     rand::thread_rng().fill(&mut token);
@@ -360,6 +379,8 @@ struct RoomHost {
     host_info: aurora_proto::HostInfo,
     capture: Arc<SharedCapture>,
     gpu: Arc<video::GpuEncoders>,
+    /// Online password-guessing lockout shared by all slots of the room.
+    lockout: Mutex<Lockout>,
 }
 
 impl RoomHost {
@@ -438,13 +459,49 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         .unwrap_or(&room.targets[0])
         .clone();
     wait_peer(&mut wire, false).await?;
-    let mut session = tokio::time::timeout(
+    if let Some(remaining) = room.lockout.lock().locked_for(Instant::now()) {
+        let remaining_secs = remaining.as_secs().max(1);
+        warn!(
+            code = %redact_code(code),
+            remaining_secs,
+            "room locked after repeated password failures"
+        );
+        set_status(&room.status, HostStatus::Locked { remaining_secs });
+        bail!("房间已因多次密码错误暂时锁定，请在 {remaining_secs} 秒后重试");
+    }
+    let mut session = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         aurora_proto::handshake_responder(password, code, &mut wire),
     )
     .await
-    .map_err(|_| anyhow!("加密握手超时"))?
-    .map_err(|_| anyhow!("认证失败：密码错误或客户端不兼容"))?;
+    {
+        Err(_) => bail!("加密握手超时"),
+        Ok(Err(ProtoError::AuthFailed)) => {
+            match room.lockout.lock().record_failure(Instant::now()) {
+                Some(lock) => {
+                    let seconds = lock.as_secs();
+                    warn!(
+                        code = %redact_code(code),
+                        seconds,
+                        "wrong-password failures crossed a threshold; room locked"
+                    );
+                    set_status(
+                        &room.status,
+                        HostStatus::Locked {
+                            remaining_secs: seconds,
+                        },
+                    );
+                }
+                None => warn!(
+                    code = %redact_code(code),
+                    "password authentication failed"
+                ),
+            }
+            bail!("认证失败：密码错误或客户端不兼容");
+        }
+        Ok(Err(error)) => bail!("加密握手失败: {error}"),
+        Ok(Ok(session)) => session,
+    };
 
     let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, recv_control(&mut session, &mut wire))
         .await
@@ -496,10 +553,32 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         Codec::Jpeg
     };
     let injector = if primary && config.allow_input {
-        Some(tokio::task::spawn_blocking(|| InputInjector::new(true)).await??)
+        let built = tokio::task::spawn_blocking(|| InputInjector::new(true)).await;
+        match built {
+            Ok(Ok(injector)) => Some(injector),
+            Ok(Err(error)) => {
+                warn!(%error, "input injection unavailable; controller input will be ignored");
+                None
+            }
+            Err(error) => {
+                warn!(%error, "input injector task failed; controller input will be ignored");
+                None
+            }
+        }
     } else {
         None
     };
+    if primary && config.allow_input && injector.is_none() {
+        send_host(
+            &mut session,
+            &mut wire,
+            &HostMessage::Notice {
+                level: aurora_proto::NoticeLevel::Warning,
+                text: "输入注入不可用，本次会话为只读模式".into(),
+            },
+        )
+        .await?;
+    }
     let mut shared = SharedState {
         targets: room.targets.clone(),
         target: selected,
@@ -518,6 +597,19 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         None
     };
     let mut link = HostLink::new(wire, session);
+    let mut recorder = primary
+        .then(|| config.record_dir.as_deref())
+        .flatten()
+        .and_then(|dir| match Recorder::new(dir) {
+            Ok(recorder) => {
+                info!(dir = %dir.display(), "local session recording started");
+                Some(recorder)
+            }
+            Err(error) => {
+                warn!(dir = %dir.display(), %error, "session recording disabled");
+                None
+            }
+        });
     stream_loop(
         &mut link,
         &mut shared,
@@ -530,6 +622,7 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         room.capture.clone(),
         room.gpu.clone(),
         codec,
+        recorder.take(),
     )
     .await
 }
@@ -750,6 +843,7 @@ async fn stream_loop(
     shared_capture: Arc<SharedCapture>,
     gpu: Arc<video::GpuEncoders>,
     initial_codec: Codec,
+    mut recorder: Option<Recorder>,
 ) -> Result<()> {
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
     let (settings_tx, settings_rx) = watch::channel(state.quality.clone());
@@ -789,6 +883,7 @@ async fn stream_loop(
     let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
     p2p_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut clipboard = ClipboardBridge::start(state.allow_clipboard);
+    let mut clipboard_images = ClipboardImageAssembler::new();
     let mut incoming_upload: Option<IncomingTransfer> = None;
     let mut offered_files: HashMap<u32, OutgoingFile> = HashMap::new();
     let mut active_download: Option<OutgoingFile> = None;
@@ -850,6 +945,16 @@ async fn stream_loop(
                         let encode_ms = frame.encode_ms;
                         let frame_rect = frame.rect;
                         let frame_bytes = frame.data.len() as u64;
+                        if let Some(recorder) = recorder.as_mut() {
+                            recorder.push(
+                                frame.codec,
+                                frame.width,
+                                frame.height,
+                                &frame.data,
+                                frame.rect,
+                                frame.timestamp_ms,
+                            );
+                        }
                         seq = seq.wrapping_add(1);
                         let replaced =
                             send_frame(link, &force_tx, &mut p2p, seq, frame).await?;
@@ -1073,7 +1178,35 @@ async fn stream_loop(
                             clipboard.set_text(text);
                         }
                     }
-                    ControlMessage::ClipboardImage { .. } => {}
+                    ControlMessage::ClipboardImage {
+                        width,
+                        height,
+                        total_len,
+                        offset,
+                        data,
+                    } => {
+                        if state.allow_clipboard {
+                            match clipboard_images.push(
+                                width,
+                                height,
+                                total_len,
+                                offset,
+                                data,
+                                aurora_proto::now_ms(),
+                            ) {
+                                Ok(Some(image)) => clipboard.set_image(ClipboardImage {
+                                    width: image.width,
+                                    height: image.height,
+                                    png: image.png,
+                                }),
+                                Ok(None) => {}
+                                Err(error) => {
+                                    warn!(%error, "clipboard image chunk rejected");
+                                    clipboard_images.clear();
+                                }
+                            }
+                        }
+                    }
                     ControlMessage::FileOffer {
                         transfer_id,
                         name,
@@ -1425,8 +1558,31 @@ async fn stream_loop(
             }
             clipboard_event = clipboard.recv(), if clipboard.is_enabled() => {
                 match clipboard_event {
-                    Some(text) => {
+                    Some(ClipboardEvent::Text(text)) => {
                         link.send_host(HostMessage::ClipboardText { text }).await?;
+                    }
+                    Some(ClipboardEvent::Image(image)) => {
+                        match image_chunks(&image.png) {
+                            Ok(chunks) => {
+                                let total_len = image.png.len() as u32;
+                                for (offset, data) in chunks {
+                                    link.send_host(HostMessage::ClipboardImage {
+                                        width: image.width,
+                                        height: image.height,
+                                        total_len,
+                                        offset,
+                                        data,
+                                    })
+                                    .await?;
+                                }
+                                debug!(
+                                    width = image.width,
+                                    height = image.height,
+                                    "clipboard image sent"
+                                );
+                            }
+                            Err(error) => warn!(%error, "clipboard image skipped"),
+                        }
                     }
                     None => clipboard.shutdown(),
                 }
@@ -1490,6 +1646,7 @@ fn capture_stage(
     let mut prev_delivery_size: Option<(u32, u32)> = None;
     let mut monitor_id = initial_monitor_id;
     let mut partials_since_full: u32 = 0;
+    let mut idle_ticks: u32 = 0;
     let mut next_slot = Some(tokio::time::Instant::now());
     loop {
         let wake = runtime.block_on(async {
@@ -1519,6 +1676,7 @@ fn capture_stage(
             prev_raw = None;
             prev_delivery_size = None;
             partials_since_full = 0;
+            idle_ticks = 0;
         }
         let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
         let tick_start = tokio::time::Instant::now();
@@ -1533,7 +1691,6 @@ fn capture_stage(
                 continue;
             }
         };
-        let previous = prev_raw.replace(sample.clone());
         let keyframe_requested = partials_since_full >= KEYFRAME_MAX_PARTIALS
             || matches!(wake, CaptureWake::Keyframe | CaptureWake::Settings);
         let full_width = sample.pixels.width();
@@ -1543,11 +1700,24 @@ fn capture_stage(
         let canvas_changed = prev_delivery_size
             .is_none_or(|(width, height)| width != delivery_width || height != delivery_height);
         let full_frame = codec == Codec::H264 || keyframe_requested || canvas_changed;
+        // Idle-screen cadence: once a tick produced no change, re-diff only
+        // every IDLE_DIFF_EVERY_N-th timer tick. The previous reference is
+        // not advanced on skipped ticks, so motion during a skipped tick is
+        // still caught by the next executed diff.
+        let skip_diff = !full_frame
+            && idle_ticks > 0
+            && idle_ticks % IDLE_DIFF_EVERY_N != 0
+            && matches!(wake, CaptureWake::Timer);
+        let previous = if skip_diff {
+            prev_raw.as_ref().cloned()
+        } else {
+            prev_raw.replace(sample.clone())
+        };
         // A full-resolution tile diff doubles as the idle-screen check: when no
         // tile differs the frame is skipped before any downscale. When only a
         // small region changed, only that region is downscaled and encoded, so
         // cursor and typing updates no longer pay for a full-canvas resize.
-        let full_dirty = if full_frame {
+        let full_dirty = if full_frame || skip_diff {
             None
         } else {
             match previous.as_ref() {
@@ -1557,6 +1727,11 @@ fn capture_stage(
                 _ => None,
             }
         };
+        if full_dirty.is_some() || !matches!(wake, CaptureWake::Timer) {
+            idle_ticks = 0;
+        } else if !full_frame {
+            idle_ticks = idle_ticks.saturating_add(1);
+        }
         let (delivery, rect) = if full_frame {
             (sample.delivery(quality.max_width), None)
         } else {

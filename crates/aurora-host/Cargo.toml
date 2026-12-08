@@ -26,6 +26,7 @@ fast_image_resize = "6"
 futures-util.workspace = true
 image.workspace = true
 log.workspace = true
+mozjpeg = "0.10"
 parking_lot.workspace = true
 rand.workspace = true
 serde.workspace = true

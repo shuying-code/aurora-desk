@@ -11,17 +11,17 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use aurora_clipboard::ClipboardBridge;
+use aurora_clipboard::{ClipboardBridge, ClipboardEvent, ClipboardImage};
 use aurora_file::{
     FileOfferInfo, IncomingTransfer, OutgoingFile, TRANSFER_CHUNKS_PER_TICK, TRANSFER_TICK_INTERVAL,
 };
 use aurora_net::{latest, relay_preferences, IpFamily, RelayChoice, RelayEndpoint};
 use aurora_p2p::{connect_controller, P2pDataStats};
 use aurora_proto::{
-    decode_host, derive_p2p_session_id, encode_control, normalize_code, now_ms, AssembledFrame,
-    Codec, ControlMessage, FrameAssembler, FrameGate, HostInfo, HostMessage, KeyEvent, MessageWire,
-    MouseButton, MouseEventKind, NoticeLevel, ProtoError, QualityUpdate, SecureSession,
-    FILE_DIGEST_PENDING, PROTOCOL_VERSION,
+    decode_host, derive_p2p_session_id, encode_control, image_chunks, normalize_code, now_ms,
+    AssembledFrame, ClipboardImageAssembler, Codec, ControlMessage, FrameAssembler, FrameGate,
+    HostInfo, HostMessage, KeyEvent, MessageWire, MouseButton, MouseEventKind, NoticeLevel,
+    ProtoError, QualityUpdate, SecureSession, FILE_DIGEST_PENDING, PROTOCOL_VERSION,
 };
 use rand::Rng;
 use tokio::sync::mpsc;
@@ -61,6 +61,7 @@ pub struct ControllerConfig {
     pub target_fps: u8,
     pub input_enabled: bool,
     pub allow_clipboard: bool,
+    pub allow_clipboard_image: bool,
     pub auto_reconnect: bool,
     /// Directory for files offered by the host. `None` rejects all downloads.
     pub download_dir: Option<PathBuf>,
@@ -80,6 +81,7 @@ impl fmt::Debug for ControllerConfig {
             .field("target_fps", &self.target_fps)
             .field("input_enabled", &self.input_enabled)
             .field("allow_clipboard", &self.allow_clipboard)
+            .field("allow_clipboard_image", &self.allow_clipboard_image)
             .field("auto_reconnect", &self.auto_reconnect)
             .field("download_dir", &self.download_dir)
             .field("p2p_server", &self.p2p_server)
@@ -99,6 +101,7 @@ impl Default for ControllerConfig {
             target_fps: 20,
             input_enabled: true,
             allow_clipboard: false,
+            allow_clipboard_image: false,
             auto_reconnect: true,
             download_dir: Some(aurora_file::default_download_dir()),
             p2p_server: None,
@@ -927,7 +930,9 @@ async fn connected_loop(
     let mut ping_seq = 0_u64;
     let mut last_ping: Option<(u64, Instant)> = None;
     let mut last_inbound = Instant::now();
-    let mut clipboard = ClipboardBridge::start(config.allow_clipboard);
+    let mut clipboard =
+        ClipboardBridge::start(config.allow_clipboard || config.allow_clipboard_image);
+    let mut clipboard_images = ClipboardImageAssembler::new();
     let mut download_offers: HashMap<u32, FileOfferInfo> = HashMap::new();
     let mut incoming_download: Option<IncomingTransfer> = None;
     let mut pending_upload: Option<(OutgoingFile, Instant)> = None;
@@ -1334,6 +1339,46 @@ async fn connected_loop(
                             clipboard.set_text(text.clone());
                         }
                         let _ = events.try_send(ControllerEvent::ClipboardText(text));
+                    }
+                    HostMessage::ClipboardImage {
+                        width,
+                        height,
+                        total_len,
+                        offset,
+                        data,
+                    } => {
+                        if config.allow_clipboard_image {
+                            match clipboard_images.push(
+                                width,
+                                height,
+                                total_len,
+                                offset,
+                                data,
+                                now_ms(),
+                            ) {
+                                Ok(Some(image)) => {
+                                    clipboard.set_image(ClipboardImage {
+                                        width: image.width,
+                                        height: image.height,
+                                        png: image.png.clone(),
+                                    });
+                                    let _ = events.try_send(ControllerEvent::Notice(
+                                        NoticeLevel::Info,
+                                        format!(
+                                            "已读取远端剪贴板图片（{}×{}）",
+                                            image.width, image.height
+                                        ),
+                                    ));
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    log::warn!("clipboard image chunk rejected: {error}");
+                                    clipboard_images.clear();
+                                }
+                            }
+                        } else {
+                            clipboard_images.clear();
+                        }
                     }
                     HostMessage::FileOffer {
                         transfer_id,
@@ -1877,10 +1922,43 @@ async fn connected_loop(
             }
             clipboard_event = clipboard.recv(), if clipboard.is_enabled() => {
                 match clipboard_event {
-                    Some(text) => {
-                        let message = ControlMessage::ClipboardText { text };
-                        send_control(&mut session, wire, &message).await
-                            .map_err(|err| Failure::Network(err.to_string()))?;
+                    Some(ClipboardEvent::Text(text)) => {
+                        if config.allow_clipboard {
+                            let message = ControlMessage::ClipboardText { text };
+                            send_control(&mut session, wire, &message).await
+                                .map_err(|err| Failure::Network(err.to_string()))?;
+                        }
+                    }
+                    Some(ClipboardEvent::Image(image)) => {
+                        if config.allow_clipboard_image {
+                            match image_chunks(&image.png) {
+                                Ok(chunks) => {
+                                    let total_len = image.png.len() as u32;
+                                    for (offset, data) in chunks {
+                                        let message = ControlMessage::ClipboardImage {
+                                            width: image.width,
+                                            height: image.height,
+                                            total_len,
+                                            offset,
+                                            data,
+                                        };
+                                        send_control(&mut session, wire, &message)
+                                            .await
+                                            .map_err(|err| {
+                                                Failure::Network(err.to_string())
+                                            })?;
+                                    }
+                                    log::info!(
+                                        "clipboard image sent: {}x{}",
+                                        image.width,
+                                        image.height
+                                    );
+                                }
+                                Err(error) => {
+                                    log::warn!("clipboard image skipped: {error}");
+                                }
+                            }
+                        }
                     }
                     None => clipboard.shutdown(),
                 }

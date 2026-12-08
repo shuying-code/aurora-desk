@@ -191,6 +191,7 @@ async fn run() -> Result<(), String> {
         target_fps: 15,
         input_enabled: !args.frames_only,
         allow_clipboard: false,
+        allow_clipboard_image: false,
         auto_reconnect: args.reconnect,
         download_dir: Some(args.download_dir.clone()),
         p2p_server: args.p2p.clone(),

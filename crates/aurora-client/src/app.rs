@@ -177,6 +177,8 @@ pub struct AuroraApp {
     applied_skin: UiSkin,
     background_runtime: BackgroundRuntime,
     background_config: BackgroundConfig,
+    #[cfg(not(target_os = "android"))]
+    tray: Option<crate::tray::Tray>,
     window_hidden: bool,
     window_hidden_since: Option<Instant>,
     quit_requested: bool,
@@ -200,6 +202,11 @@ impl AuroraApp {
         let background = BackgroundRuntime::start(background_config.clone(), move || {
             repaint_ctx.request_repaint();
         });
+        #[cfg(not(target_os = "android"))]
+        let tray = settings
+            .tray_enabled
+            .then(|| crate::tray::Tray::create())
+            .flatten();
         let mut app = Self {
             runtime,
             page: initial_page(),
@@ -241,6 +248,8 @@ impl AuroraApp {
             applied_skin,
             background_runtime: background,
             background_config,
+            #[cfg(not(target_os = "android"))]
+            tray,
             window_hidden: start_hidden,
             window_hidden_since: None,
             quit_requested: false,
@@ -273,6 +282,9 @@ impl AuroraApp {
                 HostStatus::Connected { peer } => {
                     format!("主控端 {peer} 已连接，正在共享屏幕。")
                 }
+                HostStatus::Locked { remaining_secs } => {
+                    format!("被控端已因多次密码错误锁定，{remaining_secs} 秒后重试。")
+                }
                 HostStatus::Error(error) => format!("被控端错误：{error}"),
                 HostStatus::Stopped => "被控端已停止。".into(),
             };
@@ -292,7 +304,9 @@ impl AuroraApp {
             max_width: self.settings.max_width,
             target_fps: self.settings.target_fps,
             allow_input: self.settings.allow_input,
-            allow_clipboard: self.settings.allow_clipboard_text,
+            allow_clipboard: self.settings.allow_clipboard_text
+                || self.settings.allow_clipboard_image,
+            record_dir: None,
             file_receive_dir: self
                 .settings
                 .allow_file_transfer
@@ -369,6 +383,7 @@ impl AuroraApp {
             target_fps: self.settings.target_fps,
             input_enabled: true,
             allow_clipboard: self.settings.allow_clipboard_text,
+            allow_clipboard_image: self.settings.allow_clipboard_image,
             auto_reconnect: self.settings.auto_reconnect,
             download_dir: self
                 .settings
@@ -1037,6 +1052,52 @@ impl AuroraApp {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn poll_tray_events(&mut self, ctx: &egui::Context) {
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        let mut actions = Vec::new();
+        loop {
+            match tray.try_recv() {
+                Ok(action) => actions.push(action),
+                Err(_) => break,
+            }
+        }
+        for action in actions {
+            self.handle_tray_action(ctx, action);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn handle_tray_action(&mut self, ctx: &egui::Context, action: crate::tray::TrayAction) {
+        match action {
+            crate::tray::TrayAction::ShowWindow => self.show_native_window(ctx),
+            crate::tray::TrayAction::HideWindow => self.hide_native_window(ctx),
+            crate::tray::TrayAction::ToggleWindow => self.toggle_native_window(ctx),
+            crate::tray::TrayAction::ShareStart => {
+                self.show_native_window(ctx);
+                if !self.share_running {
+                    self.page = Page::Share;
+                    self.start_host();
+                }
+            }
+            crate::tray::TrayAction::ShareStop => self.stop_host(),
+            crate::tray::TrayAction::ShareRegenerate => {
+                if !self.share_running {
+                    self.share_code = generate_session_code();
+                    replace_secret(&mut self.share_password, generate_password());
+                    self.share_message = "已生成新会话码，请重新启动共享。".into();
+                    self.push_notice("托盘：已生成新会话码".into(), theme::accent());
+                }
+            }
+            crate::tray::TrayAction::Quit => {
+                self.show_native_window(ctx);
+                self.request_quit(ctx);
+            }
+        }
+    }
+
     fn handle_ui_command(&mut self, ctx: &egui::Context, command: UiCommand) {
         match command {
             UiCommand::ShowWindow => self.show_native_window(ctx),
@@ -1169,6 +1230,7 @@ impl AuroraApp {
             Some(HostStatus::Starting) => ("starting", String::new()),
             Some(HostStatus::WaitingPeer { .. }) => ("waiting_peer", String::new()),
             Some(HostStatus::Connected { peer }) => ("connected", peer.clone()),
+            Some(HostStatus::Locked { .. }) => ("locked", String::new()),
             Some(HostStatus::Error(_)) => ("error", String::new()),
             Some(HostStatus::Stopped) => ("stopped", String::new()),
             None if self.share_running => ("starting", String::new()),
@@ -2125,6 +2187,15 @@ impl AuroraApp {
                         ui.add_space(8.0);
                         if widgets::option_row(
                             ui,
+                            "剪贴板图片同步",
+                            "PNG 编码、最高 4096×4096，压缩后上限 4 MiB（默认关闭）",
+                            &mut self.settings.allow_clipboard_image,
+                        ) {
+                            self.schedule_save();
+                        }
+                        ui.add_space(8.0);
+                        if widgets::option_row(
+                            ui,
                             "允许文件互传",
                             "仅在本次会话内生效（默认关闭）",
                             &mut self.settings.allow_file_transfer,
@@ -2417,6 +2488,20 @@ impl AuroraApp {
                                 ) {
                                     self.schedule_save();
                                 }
+                                if settings_row(
+                                    ui,
+                                    "剪贴板图片同步",
+                                    "PNG 图片双向同步，默认关闭，重连后生效",
+                                    |ui| {
+                                        widgets::toggle(
+                                            ui,
+                                            &mut self.settings.allow_clipboard_image,
+                                        )
+                                        .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                }
                             });
                             ui.add_space(10.0);
                             settings_group(ui, "界面与系统", icons::Icon::Spark, |ui| {
@@ -2499,6 +2584,36 @@ impl AuroraApp {
                                     },
                                 ) {
                                     self.schedule_save();
+                                }
+                                if settings_row(
+                                    ui,
+                                    "系统托盘",
+                                    "托盘图标：显示/隐藏窗口、开始/停止共享、彻底退出",
+                                    |ui| {
+                                        widgets::toggle(ui, &mut self.settings.tray_enabled)
+                                            .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                }
+                                if settings_row(
+                                    ui,
+                                    "开机自启",
+                                    "登录后以后台模式启动（静默进入托盘）",
+                                    |ui| {
+                                        widgets::toggle(ui, &mut self.settings.launch_at_login)
+                                            .changed()
+                                    },
+                                ) {
+                                    self.schedule_save();
+                                    #[cfg(not(target_os = "android"))]
+                                    match crate::autostart::apply(self.settings.launch_at_login) {
+                                        Ok(()) => {}
+                                        Err(error) => self.push_notice(
+                                            format!("开机自启设置失败：{error}"),
+                                            theme::danger(),
+                                        ),
+                                    }
                                 }
                                 if settings_text_row(
                                     ui,
@@ -3469,7 +3584,11 @@ impl AuroraApp {
                 .corner_radius(16)
                 .inner_margin(24)
                 .show(&mut columns[0], |ui| {
-                    ui.label(RichText::new("本次会话").size(12.0).color(theme::text_mid()));
+                    ui.label(
+                        RichText::new("本次会话")
+                            .size(12.0)
+                            .color(theme::text_mid()),
+                    );
                     ui.add_space(10.0);
                     ui.label(RichText::new("会话码").size(11.0).color(theme::text_mid()));
                     ui.label(
@@ -3515,7 +3634,11 @@ impl AuroraApp {
                 .corner_radius(16)
                 .inner_margin(24)
                 .show(&mut columns[1], |ui| {
-                    ui.label(RichText::new("共享选项").size(12.0).color(theme::text_mid()));
+                    ui.label(
+                        RichText::new("共享选项")
+                            .size(12.0)
+                            .color(theme::text_mid()),
+                    );
                     ui.add_space(10.0);
                     if ui
                         .checkbox(&mut self.settings.allow_input, "允许远程键鼠")
@@ -3528,22 +3651,34 @@ impl AuroraApp {
                             &mut self.settings.allow_clipboard_text,
                             "允许剪贴板文本同步（默认关闭）",
                         ))
+                        .on_hover_text("仅同步 UTF-8 文本，单次上限 12 KiB；图片剪贴板见下方开关")
+                        .changed()
+                    {
+                        self.schedule_save();
+                    }
+                    if ui
+                        .add(egui::Checkbox::new(
+                            &mut self.settings.allow_clipboard_image,
+                            "允许剪贴板图片同步（默认关闭）",
+                        ))
                         .on_hover_text(
-                            "仅同步 UTF-8 文本，单次上限 12 KiB；图片剪贴板未实现，文件请用远程会话中的「文件传输」。",
+                            "同步本机剪贴板图片（PNG，最高 4096×4096，压缩后上限 4 MiB）；双向生效",
                         )
                         .changed()
                     {
                         self.schedule_save();
                     }
                     ui.label(
-                        RichText::new(
-                            "剪贴板文本同步默认关闭；开启后重连生效，双向读写本机剪贴板。",
-                        )
-                        .size(11.0)
-                        .color(theme::text_mid()),
+                        RichText::new("剪贴板同步默认关闭；开启后重连生效，双向读写本机剪贴板。")
+                            .size(11.0)
+                            .color(theme::text_mid()),
                     );
                     ui.add_space(12.0);
-                    ui.label(RichText::new("平台提示").size(11.0).color(theme::text_mid()));
+                    ui.label(
+                        RichText::new("平台提示")
+                            .size(11.0)
+                            .color(theme::text_mid()),
+                    );
                     for line in platform_notes() {
                         ui.label(
                             RichText::new(format!("· {line}"))
@@ -3771,6 +3906,8 @@ impl eframe::App for AuroraApp {
         self.sync_window_state();
         self.handle_close_request(ctx);
         self.drain_background_commands(ctx);
+        #[cfg(not(target_os = "android"))]
+        self.poll_tray_events(ctx);
         if self.quit_requested {
             return;
         }
