@@ -8,6 +8,7 @@ members = [
     "crates/aurora-p2p",
     "crates/aurora-clipboard",
     "crates/aurora-host",
+    "crates/aurora-video",
     "crates/aurora-client",
     "crates/aurora-web-core",
 ]

@@ -192,7 +192,7 @@
     let available = 0;
     for (const session of sessions) {
       if (session.host) clients += 1;
-      if (session.controller) clients += 1;
+      clients += session.clients ?? Number(Boolean(session.controller));
       if (session.can_control) available += 1;
       list.append(sessionCard(session));
     }

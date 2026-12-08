@@ -493,7 +493,10 @@ async fn run() -> Result<(), String> {
     println!("frame seq={}", frame.seq);
     println!("frame size={}x{}", frame.width, frame.height);
     println!("frame monitor={}", frame.monitor_id);
-    println!("jpeg bytes={}", frame.jpeg_bytes);
+    println!("codec={:?} bytes={}", frame.codec, frame.jpeg_bytes);
+    if frame.codec == aurora_proto::Codec::Jpeg {
+        println!("jpeg bytes={}", frame.jpeg_bytes);
+    }
     println!("frame via_p2p={}", frame.via_p2p);
     println!(
         "p2p active={} generation={} frames={} relay_frames={} udp_sent={} udp_received={} \

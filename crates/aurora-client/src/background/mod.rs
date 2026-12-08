@@ -156,7 +156,13 @@ pub struct FramePacket {
     pub seq: u64,
     pub width: u32,
     pub height: u32,
-    pub jpeg: Bytes,
+    pub image: FrameImage,
+}
+
+#[derive(Debug, Clone)]
+pub enum FrameImage {
+    Jpeg(Bytes),
+    Rgba(std::sync::Arc<Vec<u8>>),
 }
 
 /// Commands flowing from the browser UI / global hotkey back into the native

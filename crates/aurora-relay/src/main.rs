@@ -65,12 +65,64 @@ const ADMIN_COOKIE_NAME: &str = "aurora_admin_session";
 
 #[derive(Debug, Clone)]
 struct Room {
+    shared: Option<SharedRoom>,
     host: Option<PeerHandle>,
     controller: Option<PeerHandle>,
     created_at: Instant,
     last_activity: Instant,
     join_attempts: VecDeque<Instant>,
     creator_ip: IpAddr,
+}
+
+#[derive(Clone)]
+struct SharedRoom {
+    token: [u8; 32],
+    slots: [Option<HostSlot>; aurora_proto::MAX_ROOM_CLIENTS],
+}
+
+impl std::fmt::Debug for SharedRoom {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedRoom")
+            .field("slots", &self.slots)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HostSlot {
+    host: PeerHandle,
+    controller: Option<PeerHandle>,
+}
+
+impl Room {
+    fn controller_count(&self) -> usize {
+        match &self.shared {
+            Some(shared) => shared
+                .slots
+                .iter()
+                .flatten()
+                .filter(|slot| slot.controller.is_some())
+                .count(),
+            None => usize::from(self.controller.is_some()),
+        }
+    }
+
+    fn primary_controller(&self) -> Option<&PeerHandle> {
+        match &self.shared {
+            Some(shared) => shared.slots[0].as_ref()?.controller.as_ref(),
+            None => self.controller.as_ref(),
+        }
+    }
+
+    fn can_control(&self) -> bool {
+        match &self.shared {
+            Some(shared) => shared.slots[0]
+                .as_ref()
+                .is_some_and(|slot| slot.controller.is_none()),
+            None => self.host.is_some() && self.controller.is_none(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -119,13 +171,6 @@ impl PeerHandle {
     async fn send(&self, message: RelayServerMessage) -> anyhow::Result<()> {
         self.tx
             .send(PeerOutbound::Json(message))
-            .await
-            .map_err(|_| anyhow::anyhow!("peer write queue closed"))
-    }
-
-    async fn send_payload(&self, data: Bytes) -> anyhow::Result<()> {
-        self.tx
-            .send(PeerOutbound::Payload(data))
             .await
             .map_err(|_| anyhow::anyhow!("peer write queue closed"))
     }
@@ -562,11 +607,7 @@ fn build_status(state: &AppState, guard: &RelayState, now: Instant) -> StatusRes
         .values()
         .filter(|room| room.host.is_some())
         .count();
-    let controllers = guard
-        .rooms
-        .values()
-        .filter(|room| room.controller.is_some())
-        .count();
+    let controllers = guard.rooms.values().map(Room::controller_count).sum();
     let last_activity_secs = guard
         .rooms
         .values()
@@ -619,6 +660,7 @@ struct AdminSessionInfo {
     session_code: String,
     phase: &'static str,
     can_control: bool,
+    clients: usize,
     created_secs_ago: u64,
     idle_secs: u64,
     host: Option<AdminPeerInfo>,
@@ -759,19 +801,20 @@ async fn admin_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
         .into_iter()
         .map(|(code, room)| AdminSessionInfo {
             session_code: code.clone(),
-            phase: if room.controller.is_some() {
+            phase: if room.controller_count() != 0 {
                 "connected"
             } else {
                 "waiting"
             },
-            can_control: room.host.is_some() && room.controller.is_none(),
+            can_control: room.can_control(),
+            clients: room.controller_count(),
             created_secs_ago: now.saturating_duration_since(room.created_at).as_secs(),
             idle_secs: now.saturating_duration_since(room.last_activity).as_secs(),
             host: room.host.as_ref().map(|peer| AdminPeerInfo {
                 ip: peer.ip.to_string(),
                 connected_secs: now.saturating_duration_since(peer.connected_at).as_secs(),
             }),
-            controller: room.controller.as_ref().map(|peer| AdminPeerInfo {
+            controller: room.primary_controller().map(|peer| AdminPeerInfo {
                 ip: peer.ip.to_string(),
                 connected_secs: now.saturating_duration_since(peer.connected_at).as_secs(),
             }),
@@ -1059,19 +1102,22 @@ fn load_admin_auth() -> anyhow::Result<AdminAuth> {
 async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: IpAddr) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, rx) = mpsc::channel::<PeerOutbound>(OUTBOUND_QUEUE);
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut rx = rx;
         while let Some(message) = rx.recv().await {
-            let sent = match message {
-                PeerOutbound::Json(message) => {
-                    let Ok(text) = serde_json::to_string(&message) else {
-                        continue;
-                    };
-                    sender.send(Message::text(text)).await
+            let sent = tokio::time::timeout(Duration::from_secs(5), async {
+                match message {
+                    PeerOutbound::Json(message) => {
+                        let Ok(text) = serde_json::to_string(&message) else {
+                            return Ok(());
+                        };
+                        sender.send(Message::text(text)).await
+                    }
+                    PeerOutbound::Payload(data) => sender.send(Message::Binary(data)).await,
                 }
-                PeerOutbound::Payload(data) => sender.send(Message::Binary(data)).await,
-            };
-            if sent.is_err() {
+            })
+            .await;
+            if !matches!(sent, Ok(Ok(()))) {
                 break;
             }
         }
@@ -1092,69 +1138,58 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: IpAddr) {
         }
     };
 
-    let (code, peer, role) = match first {
-        RelayClientMessage::Create { code } => match create_room(&state, &code, &tx, peer_ip) {
-            Ok((code, peer)) => {
-                let created = RelayServerMessage::Created {
-                    code: code.clone(),
-                    expires_in_secs: ROOM_LIFETIME_SECS,
-                };
-                if tx.send(PeerOutbound::Json(created)).await.is_err() {
-                    leave_room(&state, &code, Role::Host, peer.id);
-                    drop(tx);
-                    let _ = writer.await;
-                    return;
-                }
-                (code, peer, Role::Host)
-            }
-            Err(error) => {
-                let _ = tx
-                    .send(PeerOutbound::Json(RelayServerMessage::Error { error }))
-                    .await;
-                drop(tx);
-                let _ = writer.await;
-                return;
-            }
-        },
-        RelayClientMessage::Join { code } => match join_room(&state, &code, &tx, peer_ip) {
-            Ok((code, peer)) => {
-                let joined = RelayServerMessage::Joined { code: code.clone() };
-                if tx.send(PeerOutbound::Json(joined)).await.is_err() {
-                    leave_room(&state, &code, Role::Controller, peer.id);
-                    drop(tx);
-                    let _ = writer.await;
-                    return;
-                }
-                (code, peer, Role::Controller)
-            }
-            Err(error) => {
-                let _ = tx
-                    .send(PeerOutbound::Json(RelayServerMessage::Error { error }))
-                    .await;
-                drop(tx);
-                let _ = writer.await;
-                return;
-            }
-        },
-        _ => {
+    let registered = match first {
+        RelayClientMessage::Create { code } => create_room(&state, &code, &tx, peer_ip)
+            .map(|(code, peer)| (code, peer, Role::Host, true)),
+        RelayClientMessage::CreateShared { code, token } => {
+            create_room_inner(&state, &code, &tx, peer_ip, Some(token))
+                .map(|(code, peer)| (code, peer, Role::Host, true))
+        }
+        RelayClientMessage::AttachHost { code, token, slot } => {
+            attach_host(&state, &code, &tx, peer_ip, &token, slot)
+                .map(|(code, peer)| (code, peer, Role::Host, false))
+        }
+        RelayClientMessage::Join { code } => join_room(&state, &code, &tx, peer_ip)
+            .map(|(code, peer)| (code, peer, Role::Controller, true)),
+        _ => Err(RelayError::Protocol(
+            "first message must register or join a room".into(),
+        )),
+    };
+    let (code, peer, role, needs_ack) = match registered {
+        Ok(registered) => registered,
+        Err(error) => {
             let _ = tx
-                .send(PeerOutbound::Json(RelayServerMessage::Error {
-                    error: RelayError::Protocol("first message must be create or join".into()),
-                }))
+                .send(PeerOutbound::Json(RelayServerMessage::Error { error }))
                 .await;
             drop(tx);
             let _ = writer.await;
             return;
         }
     };
+    if needs_ack {
+        let ack = match role {
+            Role::Host => created(&code),
+            Role::Controller => RelayServerMessage::Joined { code: code.clone() },
+        };
+        if tx.send(PeerOutbound::Json(ack)).await.is_err() {
+            leave_room(&state, &code, role, peer.id);
+            return;
+        }
+    }
 
     let peer_id = peer.id;
     info!(code = %redact_code(&code), role = role.as_str(), ip = %peer_ip, "peer joined room");
     if matches!(role, Role::Controller) {
-        notify_peer(&state, &code, Role::Host, RelayServerMessage::PeerJoined).await;
+        notify_host_joined(&state, &code, peer_id).await;
     }
 
-    let result = run_peer(&state, &code, peer_id, role, &tx, &mut receiver).await;
+    let result = tokio::select! {
+        result = run_peer(&state, &code, peer_id, role, &tx, &mut receiver) => result,
+        _ = &mut writer => {
+            leave_room(&state, &code, role, peer_id);
+            return;
+        }
+    };
     leave_room(&state, &code, role, peer_id);
     if let Err(error) = result {
         debug!(code = %redact_code(&code), %error, "relay peer ended with error");
@@ -1186,6 +1221,16 @@ fn create_room(
     tx: &mpsc::Sender<PeerOutbound>,
     peer_ip: IpAddr,
 ) -> Result<(String, PeerHandle), RelayError> {
+    create_room_inner(state, code, tx, peer_ip, None)
+}
+
+fn create_room_inner(
+    state: &AppState,
+    code: &str,
+    tx: &mpsc::Sender<PeerOutbound>,
+    peer_ip: IpAddr,
+    token: Option<[u8; 32]>,
+) -> Result<(String, PeerHandle), RelayError> {
     let mut guard = state.inner.lock().map_err(|_| RelayError::Conflict)?;
     let now = Instant::now();
     let window = guard.ip_windows.entry(peer_ip).or_default();
@@ -1214,6 +1259,10 @@ fn create_room(
     guard.rooms.insert(
         code.clone(),
         Room {
+            shared: token.map(|token| SharedRoom {
+                token,
+                slots: std::array::from_fn(|_| None),
+            }),
             host: Some(peer.clone()),
             controller: None,
             created_at: now,
@@ -1225,6 +1274,55 @@ fn create_room(
     if let Some(window) = guard.ip_windows.get_mut(&peer_ip) {
         window.active_rooms += 1;
     }
+    Ok((code, peer))
+}
+
+fn created(code: &str) -> RelayServerMessage {
+    RelayServerMessage::Created {
+        code: code.to_owned(),
+        expires_in_secs: ROOM_LIFETIME_SECS,
+    }
+}
+
+fn attach_host(
+    state: &AppState,
+    code: &str,
+    tx: &mpsc::Sender<PeerOutbound>,
+    peer_ip: IpAddr,
+    token: &[u8; 32],
+    slot_index: usize,
+) -> Result<(String, PeerHandle), RelayError> {
+    use subtle::ConstantTimeEq;
+
+    let code = normalize_code(code).map_err(|_| RelayError::InvalidCode)?;
+    let mut guard = state.inner.lock().map_err(|_| RelayError::Conflict)?;
+    let peer_id = guard.next_peer;
+    let room = guard.rooms.get_mut(&code).ok_or(RelayError::RoomMissing)?;
+    let shared = room.shared.as_mut().ok_or(RelayError::Unauthorized)?;
+    if !bool::from(token.ct_eq(&shared.token)) {
+        return Err(RelayError::Unauthorized);
+    }
+    let slot = shared
+        .slots
+        .get_mut(slot_index)
+        .ok_or(RelayError::RoomFull)?;
+    if slot.is_some() {
+        return Err(RelayError::Conflict);
+    }
+    let peer = PeerHandle {
+        id: peer_id,
+        tx: tx.clone(),
+        ip: peer_ip,
+        connected_at: Instant::now(),
+    };
+    // Queue Created before publishing the slot, so PeerJoined cannot overtake it.
+    tx.try_send(PeerOutbound::Json(created(&code)))
+        .map_err(|_| RelayError::Conflict)?;
+    *slot = Some(HostSlot {
+        host: peer.clone(),
+        controller: None,
+    });
+    guard.next_peer = peer_id.wrapping_add(1);
     Ok((code, peer))
 }
 
@@ -1245,32 +1343,32 @@ fn join_room(
 
     let code = normalize_code(code).map_err(|_| RelayError::InvalidCode)?;
     let next_peer = guard.next_peer;
-    {
-        let Some(room) = guard.rooms.get_mut(&code) else {
-            return Err(RelayError::RoomMissing);
-        };
-        if room.controller.is_some() {
-            return Err(RelayError::RoomFull);
-        }
-        retain_recent(&mut room.join_attempts, now, JOIN_ATTEMPTS_WINDOW);
-        if room.join_attempts.len() >= JOIN_ATTEMPTS_LIMIT {
-            return Err(RelayError::RateLimited);
-        }
-        room.join_attempts.push_back(now);
+    let room = guard.rooms.get_mut(&code).ok_or(RelayError::RoomMissing)?;
+    let destination = match &mut room.shared {
+        Some(shared) => shared
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.controller.is_none())
+            .map(|slot| &mut slot.controller)
+            .ok_or(RelayError::RoomFull)?,
+        None if room.controller.is_none() => &mut room.controller,
+        None => return Err(RelayError::RoomFull),
+    };
+    retain_recent(&mut room.join_attempts, now, JOIN_ATTEMPTS_WINDOW);
+    if room.join_attempts.len() >= JOIN_ATTEMPTS_LIMIT {
+        return Err(RelayError::RateLimited);
     }
+    room.join_attempts.push_back(now);
     let peer = PeerHandle {
         id: next_peer,
         tx: tx.clone(),
         ip: peer_ip,
-        connected_at: Instant::now(),
+        connected_at: now,
     };
+    *destination = Some(peer.clone());
+    room.last_activity = now;
     guard.next_peer = next_peer.wrapping_add(1);
-    if let Some(room) = guard.rooms.get_mut(&code) {
-        room.controller = Some(peer.clone());
-        room.last_activity = Instant::now();
-    } else {
-        return Err(RelayError::RoomMissing);
-    }
     Ok((code, peer))
 }
 
@@ -1307,7 +1405,7 @@ async fn run_peer(
                         .await;
                     return Ok(());
                 }
-                forward_payload_bytes(state, code, role, data).await?;
+                forward_to_peer(state, code, peer_id, role, PeerOutbound::Payload(data)).await?;
                 touch_room(state, code);
             }
             PeerInput::Json(message) => {
@@ -1333,14 +1431,24 @@ async fn run_peer(
                                 .await;
                             return Ok(());
                         }
-                        forward_payload(state, code, role, data).await?;
+                        forward_to_peer(
+                            state,
+                            code,
+                            peer_id,
+                            role,
+                            PeerOutbound::Json(RelayServerMessage::Payload { data }),
+                        )
+                        .await?;
                         touch_room(state, code);
                     }
                     RelayClientMessage::Ping => {
                         let _ = tx.send(PeerOutbound::Json(RelayServerMessage::Pong)).await;
                     }
                     RelayClientMessage::Leave => return Ok(()),
-                    RelayClientMessage::Create { .. } | RelayClientMessage::Join { .. } => {
+                    RelayClientMessage::Create { .. }
+                    | RelayClientMessage::Join { .. }
+                    | RelayClientMessage::CreateShared { .. }
+                    | RelayClientMessage::AttachHost { .. } => {
                         let _ = tx
                             .send(PeerOutbound::Json(RelayServerMessage::Error {
                                 error: RelayError::Protocol("already in a room".into()),
@@ -1356,51 +1464,40 @@ async fn run_peer(
     }
 }
 
-async fn forward_payload_bytes(
+async fn forward_to_peer(
     state: &AppState,
     code: &str,
+    peer_id: u64,
     role: Role,
-    data: Bytes,
+    message: PeerOutbound,
 ) -> anyhow::Result<()> {
-    let target = target_peer(state, code, role)?;
-    if let Some(target) = target {
-        target
-            .send_payload(data)
-            .await
-            .map_err(|_| anyhow::anyhow!("peer write queue closed"))?;
+    if let Some(target) = target_peer(state, code, role, peer_id) {
+        tokio::time::timeout(Duration::from_secs(5), target.tx.send(message)).await??;
     }
     Ok(())
 }
 
-async fn forward_payload(
-    state: &AppState,
-    code: &str,
-    role: Role,
-    data: Vec<u8>,
-) -> anyhow::Result<()> {
-    let target = target_peer(state, code, role)?;
-    if let Some(target) = target {
-        target
-            .send(RelayServerMessage::Payload { data })
-            .await
-            .map_err(|_| anyhow::anyhow!("peer write queue closed"))?;
+fn target_peer(state: &AppState, code: &str, role: Role, id: u64) -> Option<PeerHandle> {
+    let guard = state.inner.lock().ok()?;
+    let room = guard.rooms.get(code)?;
+    if let Some(shared) = &room.shared {
+        return shared.slots.iter().flatten().find_map(|slot| match role {
+            Role::Host if slot.host.id == id => slot.controller.clone(),
+            Role::Controller if slot.controller.as_ref().is_some_and(|peer| peer.id == id) => {
+                Some(slot.host.clone())
+            }
+            _ => None,
+        });
     }
-    Ok(())
-}
-
-fn target_peer(state: &AppState, code: &str, role: Role) -> anyhow::Result<Option<PeerHandle>> {
-    let guard = state
-        .inner
-        .lock()
-        .map_err(|_| anyhow::anyhow!("lock poisoned"))?;
-    let room = guard
-        .rooms
-        .get(code)
-        .ok_or_else(|| anyhow::anyhow!("room disappeared"))?;
-    Ok(match role {
-        Role::Host => room.controller.clone(),
-        Role::Controller => room.host.clone(),
-    })
+    match role {
+        Role::Host if room.host.as_ref().is_some_and(|peer| peer.id == id) => {
+            room.controller.clone()
+        }
+        Role::Controller if room.controller.as_ref().is_some_and(|peer| peer.id == id) => {
+            room.host.clone()
+        }
+        _ => None,
+    }
 }
 
 fn peer_is_present(state: &AppState, code: &str, role: Role, peer_id: u64) -> bool {
@@ -1410,6 +1507,23 @@ fn peer_is_present(state: &AppState, code: &str, role: Role, peer_id: u64) -> bo
     let Some(room) = guard.rooms.get(code) else {
         return false;
     };
+    if let Some(shared) = &room.shared {
+        return match role {
+            Role::Host => {
+                room.host.as_ref().is_some_and(|host| host.id == peer_id)
+                    || shared
+                        .slots
+                        .iter()
+                        .flatten()
+                        .any(|slot| slot.host.id == peer_id)
+            }
+            Role::Controller => shared.slots.iter().flatten().any(|slot| {
+                slot.controller
+                    .as_ref()
+                    .is_some_and(|peer| peer.id == peer_id)
+            }),
+        };
+    }
     match role {
         Role::Host => room.host.as_ref().map(|peer| peer.id) == Some(peer_id),
         Role::Controller => room.controller.as_ref().map(|peer| peer.id) == Some(peer_id),
@@ -1424,24 +1538,16 @@ fn touch_room(state: &AppState, code: &str) {
     }
 }
 
-async fn notify_peer(state: &AppState, code: &str, role: Role, message: RelayServerMessage) {
-    let target = {
-        let Ok(guard) = state.inner.lock() else {
-            return;
-        };
-        let Some(room) = guard.rooms.get(code) else {
-            return;
-        };
-        match role {
-            Role::Host => room.host.clone(),
-            Role::Controller => room.controller.clone(),
-        }
-    };
-    if let Some(peer) = target {
-        if peer.send(message).await.is_err() {
-            debug!("peer notification queue closed");
-        }
+async fn notify_host_joined(state: &AppState, code: &str, controller_id: u64) {
+    if let Some(peer) = target_peer(state, code, Role::Controller, controller_id) {
+        let _ = peer.send(RelayServerMessage::PeerJoined).await;
     }
+}
+
+fn notify_left(peer: &PeerHandle) {
+    let _ = peer
+        .tx
+        .try_send(PeerOutbound::Json(RelayServerMessage::PeerLeft));
 }
 
 fn leave_room(state: &AppState, code: &str, role: Role, peer_id: u64) {
@@ -1451,6 +1557,38 @@ fn leave_room(state: &AppState, code: &str, role: Role, peer_id: u64) {
     let Some(room) = guard.rooms.get_mut(code) else {
         return;
     };
+    if let Some(shared) = &mut room.shared {
+        if matches!(role, Role::Host) && room.host.as_ref().is_some_and(|host| host.id == peer_id) {
+            for slot in shared.slots.iter().flatten() {
+                notify_left(&slot.host);
+                if let Some(controller) = &slot.controller {
+                    notify_left(controller);
+                }
+            }
+            remove_room(&mut guard, code);
+            return;
+        }
+        let matched = shared.slots.iter_mut().find(|slot| {
+            slot.as_ref().is_some_and(|slot| match role {
+                Role::Host => slot.host.id == peer_id,
+                Role::Controller => slot
+                    .controller
+                    .as_ref()
+                    .is_some_and(|peer| peer.id == peer_id),
+            })
+        });
+        if let Some(slot) = matched.and_then(Option::take) {
+            match role {
+                Role::Host => {
+                    if let Some(controller) = &slot.controller {
+                        notify_left(controller);
+                    }
+                }
+                Role::Controller => notify_left(&slot.host),
+            }
+        }
+        return;
+    }
     let was_current = match role {
         Role::Host => room.host.as_ref().map(|peer| peer.id) == Some(peer_id),
         Role::Controller => room.controller.as_ref().map(|peer| peer.id) == Some(peer_id),
@@ -1604,7 +1742,7 @@ fn spawn_janitor(state: AppState) {
                 .iter()
                 .filter(|(_, room)| {
                     now.duration_since(room.created_at).as_secs() >= ROOM_LIFETIME_SECS
-                        || (room.controller.is_none()
+                        || (room.controller_count() == 0
                             && now.duration_since(room.last_activity).as_secs()
                                 >= SESSION_IDLE_SECS)
                 })
@@ -1657,7 +1795,7 @@ mod tests {
         let (code, peer) = join_room(&state, "ABC-DEF-GHJ", &ctrl_tx, ip).unwrap();
         assert_eq!(code, "ABC-DEF-GHJ");
         assert_eq!(peer.id, 2);
-        notify_peer(&state, &code, Role::Host, RelayServerMessage::PeerJoined).await;
+        notify_host_joined(&state, &code, peer.id).await;
         assert!(matches!(
             host_rx.recv().await.unwrap(),
             PeerOutbound::Json(RelayServerMessage::PeerJoined)
@@ -1828,6 +1966,87 @@ mod tests {
         if let Ok(Some(Ok(message))) = tokio::time::timeout(window, socket.next()).await {
             panic!("unexpected relay message: {message:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn shared_room_routes_each_controller_to_its_own_host_slot() {
+        let state = AppState::new(4);
+        let ip = "127.0.0.1".parse().unwrap();
+        let token = [7; 32];
+        let code = "ABC-DEF-GHJ";
+        let (tx, _room_rx) = mpsc::channel(8);
+        let (_, supervisor) = create_room_inner(&state, code, &tx, ip, Some(token)).unwrap();
+        assert!(matches!(
+            attach_host(&state, code, &tx, ip, &[9; 32], 0),
+            Err(RelayError::Unauthorized)
+        ));
+        let mut peers = Vec::new();
+        let mut sockets = Vec::new();
+        for index in 0..aurora_proto::MAX_ROOM_CLIENTS {
+            let (host_tx, mut host_rx) = mpsc::channel(4);
+            let (_, host) = attach_host(&state, code, &host_tx, ip, &token, index).unwrap();
+            assert!(matches!(
+                host_rx.recv().await,
+                Some(PeerOutbound::Json(RelayServerMessage::Created { .. }))
+            ));
+            let (client_tx, client_rx) = mpsc::channel(4);
+            let (_, client) = join_room(&state, code, &client_tx, ip).unwrap();
+            notify_host_joined(&state, code, client.id).await;
+            assert!(matches!(
+                host_rx.recv().await,
+                Some(PeerOutbound::Json(RelayServerMessage::PeerJoined))
+            ));
+            peers.push((host, client));
+            sockets.push((host_rx, client_rx));
+        }
+        assert!(matches!(
+            join_room(&state, code, &tx, ip),
+            Err(RelayError::RoomFull)
+        ));
+        let payload = Bytes::from_static(b"encrypted payload");
+        forward_to_peer(
+            &state,
+            code,
+            peers[1].0.id,
+            Role::Host,
+            PeerOutbound::Payload(payload.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(sockets[1].1.recv().await, Some(PeerOutbound::Payload(data)) if data == payload)
+        );
+        assert!(matches!(
+            sockets[0].1.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        leave_room(&state, code, Role::Controller, peers[0].1.id);
+        assert!(matches!(
+            sockets[0].0.recv().await,
+            Some(PeerOutbound::Json(RelayServerMessage::PeerLeft))
+        ));
+        assert!(peer_is_present(
+            &state,
+            code,
+            Role::Controller,
+            peers[1].1.id
+        ));
+        assert!(target_peer(&state, code, Role::Host, peers[0].0.id).is_none());
+        let (new_tx, _new_rx) = mpsc::channel(4);
+        let (_, new_host) = attach_host(&state, code, &new_tx, ip, &token, 0).unwrap();
+        let (_, new_client) = join_room(&state, code, &tx, ip).unwrap();
+        assert_eq!(
+            target_peer(&state, code, Role::Controller, new_client.id)
+                .unwrap()
+                .id,
+            new_host.id
+        );
+        leave_room(&state, code, Role::Host, supervisor.id);
+        assert!(matches!(
+            sockets[1].1.recv().await,
+            Some(PeerOutbound::Json(RelayServerMessage::PeerLeft))
+        ));
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 // Aurora Desk service worker: 离线外壳缓存。
 // 策略为 network-first（页面与静态资源优先取最新版本，网络失败回退缓存），
 // /ws、/api、动态管理响应永不缓存。缓存版本通过 CACHE_NAME 管理。
-const CACHE_NAME = "aurora-web-v1";
+const CACHE_NAME = "aurora-web-v2";
 const SHELL = [
   "/app",
   "/manifest.webmanifest",

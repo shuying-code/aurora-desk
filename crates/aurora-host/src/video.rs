@@ -1,6 +1,133 @@
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
+
+use aurora_video::Encoder;
+use image::RgbaImage;
+use parking_lot::Mutex;
+
 use std::time::{Duration, Instant};
 
 use aurora_proto::QualityUpdate;
+
+struct EncoderPixels(Arc<RgbaImage>);
+
+impl AsRef<[u8]> for EncoderPixels {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_raw()
+    }
+}
+
+type EncodeProfile = (u32, u32, u8);
+type HardwareFrame = (u32, u32, Arc<Vec<u8>>);
+
+pub(crate) struct GpuEncoders {
+    ffmpeg: Option<PathBuf>,
+    slots: Mutex<HashMap<EncodeProfile, Arc<Mutex<EncoderSlot>>>>,
+}
+
+struct EncoderSlot {
+    touched: Instant,
+    encoder: Option<Encoder<EncoderPixels>>,
+    last: Option<(Weak<RgbaImage>, HardwareFrame)>,
+    retry_at: Option<Instant>,
+}
+
+impl GpuEncoders {
+    pub(crate) fn new() -> Self {
+        Self {
+            ffmpeg: aurora_video::ffmpeg_path(),
+            slots: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        self.ffmpeg.is_some()
+    }
+
+    pub(crate) fn encode(
+        &self,
+        pixels: Arc<RgbaImage>,
+        quality: u8,
+    ) -> anyhow::Result<(u32, u32, Arc<Vec<u8>>, bool)> {
+        let path = self
+            .ffmpeg
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("FFmpeg unavailable"))?;
+        let (width, height) = pixels.dimensions();
+        // Quantize quality to avoid reopening an encoder for minor slider or
+        // adaptation changes. Sessions with the same output use one GPU stream.
+        let quality = quality / 8 * 8;
+        let slot = {
+            let mut slots = self.slots.lock();
+            let key = (width, height, quality);
+            if !slots.contains_key(&key) && slots.len() >= aurora_proto::MAX_ROOM_CLIENTS {
+                let oldest = slots
+                    .iter()
+                    .filter(|(_, slot)| Arc::strong_count(slot) == 1)
+                    .map(|(key, slot)| (*key, slot.lock().touched))
+                    .min_by_key(|(_, touched)| *touched)
+                    .map(|(key, _)| key);
+                if let Some(key) = oldest {
+                    slots.remove(&key);
+                } else {
+                    anyhow::bail!("all hardware encoders are busy");
+                }
+            }
+            slots
+                .entry(key)
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(EncoderSlot {
+                        touched: Instant::now(),
+                        encoder: None,
+                        last: None,
+                        retry_at: None,
+                    }))
+                })
+                .clone()
+        };
+        let mut slot = slot.lock();
+        slot.touched = Instant::now();
+        if let Some((previous, frame)) = &slot.last {
+            if previous
+                .upgrade()
+                .is_some_and(|previous| Arc::ptr_eq(&previous, &pixels))
+            {
+                return Ok((frame.0, frame.1, frame.2.clone(), false));
+            }
+        }
+        if slot.retry_at.is_some_and(|at| Instant::now() < at) {
+            anyhow::bail!("hardware encoding unavailable for this resolution");
+        }
+        let raw = Arc::new(EncoderPixels(pixels.clone()));
+        let fresh = slot.encoder.is_none();
+        let encoded = if let Some(encoder) = &mut slot.encoder {
+            encoder
+                .encode(raw)
+                .map(|data| (encoder.width, encoder.height, Arc::new(data)))
+        } else {
+            Encoder::open(path, width, height, quality, raw).map(|(encoder, data)| {
+                let result = (encoder.width, encoder.height, Arc::new(data));
+                slot.encoder = Some(encoder);
+                result
+            })
+        };
+        match encoded {
+            Ok(frame) => {
+                slot.last = Some((Arc::downgrade(&pixels), frame.clone()));
+                Ok((frame.0, frame.1, frame.2, fresh))
+            }
+            Err(error) => {
+                slot.encoder = None;
+                slot.last = None;
+                slot.retry_at = Some(Instant::now() + Duration::from_secs(15));
+                Err(error)
+            }
+        }
+    }
+}
 
 const PRESSURE_WINDOW: Duration = Duration::from_secs(1);
 /// Two slow capture/encode ticks reported within this window trigger one

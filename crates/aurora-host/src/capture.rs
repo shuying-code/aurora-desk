@@ -1,7 +1,17 @@
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
 use anyhow::{anyhow, Context, Result};
 use aurora_proto::{HostInfo, MonitorInfo};
-use fast_image_resize::{images::Image, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use fast_image_resize::{
+    images::{Image, ImageRef},
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+};
 use image::{codecs::jpeg::JpegEncoder, RgbaImage};
+use parking_lot::Mutex;
 use xcap::Monitor;
 
 #[derive(Debug, Clone)]
@@ -147,6 +157,61 @@ impl CaptureCache {
     }
 }
 
+/// Recent captures are shared between sessions watching the same monitor.
+#[derive(Default)]
+pub(crate) struct SharedCapture {
+    monitors: Mutex<HashMap<u32, Arc<Mutex<MonitorCapture>>>>,
+}
+
+type MonitorCapture = Option<Arc<CapturedPixels>>;
+
+pub(crate) struct CapturedPixels {
+    pub(crate) pixels: Arc<RgbaImage>,
+    pub(crate) timestamp_ms: u64,
+    captured_at: Instant,
+    scaled: Mutex<HashMap<u32, Arc<RgbaImage>>>,
+}
+
+impl SharedCapture {
+    pub(crate) fn sample(
+        &self,
+        source: &mut CaptureCache,
+        monitor_id: u32,
+    ) -> Result<Arc<CapturedPixels>> {
+        let slot = self.monitors.lock().entry(monitor_id).or_default().clone();
+        let mut latest = slot.lock();
+        if let Some(sample) = latest
+            .as_ref()
+            .filter(|sample| sample.captured_at.elapsed() < Duration::from_millis(25))
+        {
+            return Ok(sample.clone());
+        }
+        let timestamp_ms = aurora_proto::now_ms();
+        let pixels = Arc::new(source.capture_rgba(monitor_id)?);
+        let sample = Arc::new(CapturedPixels {
+            pixels,
+            timestamp_ms,
+            captured_at: Instant::now(),
+            scaled: Mutex::default(),
+        });
+        *latest = Some(sample.clone());
+        Ok(sample)
+    }
+}
+
+impl CapturedPixels {
+    pub(crate) fn delivery(&self, max_width: u32) -> Arc<RgbaImage> {
+        if self.pixels.width() <= max_width {
+            return self.pixels.clone();
+        }
+        self.scaled
+            .lock()
+            .entry(max_width)
+            .or_insert_with(|| Arc::new(downscale(&self.pixels, max_width).0))
+            .clone()
+    }
+}
+
 pub fn capture_rgba(target: &CaptureTarget) -> Result<(RgbaImage, u32, u32)> {
     let monitors = Monitor::all().context("无法重新枚举显示器")?;
     let monitor = monitors
@@ -228,13 +293,7 @@ pub fn downscale(rgba: &RgbaImage, max_width: u32) -> (RgbaImage, u32, u32) {
 /// hot capture path; 4K captures reach delivery size several times faster
 /// than the `image` crate's scalar triangle filter.
 fn resize_rgba(rgba: &RgbaImage, target_width: u32, target_height: u32) -> Option<RgbaImage> {
-    let src = Image::from_vec_u8(
-        rgba.width(),
-        rgba.height(),
-        rgba.as_raw().clone(),
-        PixelType::U8x4,
-    )
-    .ok()?;
+    let src = ImageRef::new(rgba.width(), rgba.height(), rgba.as_raw(), PixelType::U8x4).ok()?;
     let mut dst = Image::new(target_width, target_height, PixelType::U8x4);
     let mut resizer = Resizer::new();
     resizer

@@ -18,7 +18,7 @@ use axum::{
 use serde::Deserialize;
 use tokio::sync::watch;
 
-use super::{FramePacket, UiCommand, UiSnapshot};
+use super::{FrameImage, FramePacket, UiCommand, UiSnapshot};
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
@@ -29,6 +29,7 @@ const FRAME_WAIT: Duration = Duration::from_secs(1);
 pub struct SharedState {
     snapshot: RwLock<UiSnapshot>,
     frame: watch::Sender<Option<FramePacket>>,
+    jpeg_encoder: Arc<tokio::sync::Semaphore>,
     commands: Mutex<VecDeque<UiCommand>>,
     token: String,
     repaint: Arc<dyn Fn() + Send + Sync>,
@@ -39,6 +40,7 @@ impl SharedState {
         Self {
             snapshot: RwLock::new(UiSnapshot::default()),
             frame: watch::channel(None).0,
+            jpeg_encoder: Arc::new(tokio::sync::Semaphore::new(1)),
             commands: Mutex::new(VecDeque::new()),
             token: format!(
                 "{:016x}{:016x}",
@@ -308,6 +310,32 @@ async fn api_frame(
     let Some(frame) = frame else {
         return StatusCode::NO_CONTENT.into_response();
     };
+    let jpeg = match frame.image {
+        FrameImage::Jpeg(data) => data,
+        FrameImage::Rgba(rgba) => {
+            let Ok(permit) = state.jpeg_encoder.clone().try_acquire_owned() else {
+                return StatusCode::NO_CONTENT.into_response();
+            };
+            let (width, height) = (frame.width, frame.height);
+            let encoded = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut data = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 72)
+                    .encode(
+                        rgba.as_slice(),
+                        width,
+                        height,
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .map(|()| data)
+            })
+            .await;
+            let Ok(Ok(data)) = encoded else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            data.into()
+        }
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/jpeg")
@@ -316,7 +344,7 @@ async fn api_frame(
         .header("x-frame-seq", frame.seq.to_string())
         .header("x-frame-width", frame.width.to_string())
         .header("x-frame-height", frame.height.to_string())
-        .body(Body::from(frame.jpeg))
+        .body(Body::from(jpeg))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -456,7 +484,7 @@ mod tests {
             seq: 9_000,
             width: 1,
             height: 1,
-            jpeg: "old".into(),
+            image: FrameImage::Jpeg("old".into()),
         });
         assert_eq!(fetch(2, 0).await.status(), StatusCode::NO_CONTENT);
 
@@ -467,7 +495,7 @@ mod tests {
             seq: 2,
             width: 1,
             height: 1,
-            jpeg: "new".into(),
+            image: FrameImage::Jpeg("new".into()),
         });
         assert_eq!(fetch(1, 9_000).await.status(), StatusCode::NO_CONTENT);
         let response = fetch(2, 0).await;
@@ -499,7 +527,7 @@ mod tests {
                 seq: 10,
                 width: 1,
                 height: 1,
-                jpeg: "frame".into(),
+                image: FrameImage::Jpeg("frame".into()),
             });
         });
         assert_eq!(response.status(), StatusCode::OK);

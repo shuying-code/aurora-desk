@@ -280,6 +280,7 @@ dependencies = [
  "aurora-net",
  "aurora-p2p",
  "aurora-proto",
+ "aurora-video",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -337,6 +338,7 @@ dependencies = [
  "aurora-net",
  "aurora-p2p",
  "aurora-proto",
+ "aurora-video",
  "base64 0.22.1",
  "bytes",
  "clap",
@@ -430,6 +432,15 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+]
+
+[[package]]
+name = "aurora-video"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aurora-proto",
+ "log",
 ]
 
 [[package]]

@@ -25,6 +25,9 @@
   let expectedCode = "";
   let pendingFrame = null;
   let decodeBusy = false;
+  let advertisesH264 = false;
+  let h264Fallback = false;
+  let videoDecode = null;
   let displayPending = null;
   let screenRaf = 0;
   let lastDrawAt = 0;
@@ -292,8 +295,85 @@
   async function decodeJpeg(base64) {
     const bytes = b64ToBytes(base64);
     const blob = new Blob([bytes], { type: "image/jpeg" });
-    const bitmap = await createImageBitmap(blob);
-    return { bitmap, bytes: bytes.length };
+    if (typeof createImageBitmap === "function") return createImageBitmap(blob);
+    const url = URL.createObjectURL(blob);
+    try {
+      return await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error("JPEG 解码失败"));
+        image.src = url;
+      });
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function h264Config(codec) {
+    return { codec, hardwareAcceleration: "prefer-hardware", optimizeForLatency: true };
+  }
+
+  async function supportsH264() {
+    if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function"
+        || !wasm.exports.aurora_request_jpeg) return false;
+    try {
+      return (await VideoDecoder.isConfigSupported(h264Config("avc1.42E028"))).supported;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function avcCodec(bytes) {
+    for (let i = 0; i + 6 < bytes.length; i += 1) {
+      if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1
+          && (bytes[i + 3] & 31) === 7) {
+        return "avc1." + Array.from(bytes.subarray(i + 4, i + 7),
+          (byte) => byte.toString(16).padStart(2, "0")).join("");
+      }
+    }
+    throw new Error("H.264 画面缺少 SPS");
+  }
+
+  function clearVideoDecoder() {
+    const current = videoDecode;
+    videoDecode = null;
+    if (!current) return;
+    current.pending?.reject(new Error("H.264 解码已重置"));
+    if (current.decoder.state !== "closed") current.decoder.close();
+  }
+
+  function decodeH264(event) {
+    const data = b64ToBytes(event.h264_base64);
+    const codec = avcCodec(data);
+    const key = [codec, event.width, event.height].join("/");
+    if (videoDecode?.key !== key) {
+      clearVideoDecoder();
+      const current = { key, pending: null, decoder: null };
+      current.decoder = new VideoDecoder({
+        output: (frame) => {
+          if (current.pending) current.pending.resolve(frame);
+          else frame.close();
+        },
+        error: (error) => current.pending?.reject(error),
+      });
+      videoDecode = current;
+      current.decoder.configure(h264Config(codec));
+    }
+    const current = videoDecode;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => current.pending?.reject(new Error("H.264 解码超时")), 700);
+      const finish = (settle) => (value) => {
+        current.pending = null;
+        clearTimeout(timeout);
+        settle(value);
+      };
+      current.pending = { resolve: finish(resolve), reject: finish(reject) };
+      try {
+        current.decoder.decode(new EncodedVideoChunk({ type: "key", timestamp: event.seq, data }));
+      } catch (error) {
+        current.pending.reject(error);
+      }
+    });
   }
 
   function drawBitmap(bitmap, event) {
@@ -321,7 +401,6 @@
     } else {
       context.drawImage(bitmap, event.x, event.y, event.width, event.height);
     }
-    bitmap.close();
     $("canvas-empty").hidden = true;
   }
 
@@ -337,22 +416,29 @@
         if (!event) return;
         pendingFrame = null;
         const frameSocket = socket;
-        let decoded;
+        let bitmap;
         try {
-          decoded = await decodeJpeg(event.jpeg_base64);
+          if (event.codec === "h264") {
+            if (h264Fallback) continue;
+            bitmap = await decodeH264(event);
+          } else {
+            clearVideoDecoder();
+            bitmap = await decodeJpeg(event.jpeg_base64);
+          }
         } catch (_) {
+          if (event.codec === "h264" && socket === frameSocket && connected) {
+            clearVideoDecoder();
+            h264Fallback = true;
+            sendPayload(call0("aurora_request_jpeg").payload);
+          }
           continue;
         }
         if (socket !== frameSocket || !connected) {
-          decoded.bitmap.close();
+          bitmap.close?.();
           continue;
         }
-        if (displayPending) {
-          try {
-            displayPending.bitmap.close();
-          } catch (_) {}
-        }
-        displayPending = { bitmap: decoded.bitmap, event };
+        displayPending?.bitmap.close?.();
+        displayPending = { bitmap, event };
       }
     } finally {
       decodeBusy = false;
@@ -373,10 +459,10 @@
     }
   }
 
-  function nextDrawDue(now) {
+  function nextDrawDue() {
     if (lastDrawAt === 0) return 0;
     const due = lastDrawAt + Math.max(displayStep, 8);
-    return Math.min(due, now + 250);
+    return Math.min(due, lastDrawAt + 24);
   }
 
   function updateDisplayStep(event) {
@@ -399,10 +485,14 @@
     const entry = displayPending;
     if (entry) {
       const now = performance.now();
-      const due = nextDrawDue(now);
+      const due = entry.event.codec === "h264" ? 0 : nextDrawDue();
       if (now >= due) {
         displayPending = null;
-        drawBitmap(entry.bitmap, entry.event);
+        try {
+          drawBitmap(entry.bitmap, entry.event);
+        } finally {
+          entry.bitmap.close?.();
+        }
         currentMonitorId = entry.event.monitor_id;
         frameCount = entry.event.frames;
         state.frames = frameCount;
@@ -410,6 +500,7 @@
           width: entry.event.width,
           height: entry.event.height,
           jpegBytes: entry.event.jpeg_bytes,
+          codec: entry.event.codec,
           seq: entry.event.seq,
           monitorId: entry.event.monitor_id,
           timestamp: Date.now(),
@@ -430,10 +521,11 @@
   // drawn after a disconnect or into a new session.
   function clearDisplayState() {
     pendingFrame = null;
-    decodeBusy = false;
+    h264Fallback = false;
+    clearVideoDecoder();
     if (displayPending) {
       try {
-        displayPending.bitmap.close();
+        displayPending.bitmap.close?.();
       } catch (_) {}
       displayPending = null;
     }
@@ -445,7 +537,7 @@
   function handleHostPayload(base64) {
     const event = call1("aurora_open_host", base64);
     if (event.kind === "welcome") {
-      if (event.version !== 3) {
+      if (event.version !== (wasm.exports.aurora_protocol_version?.() ?? 3)) {
         throw new Error(`协议版本不匹配: ${event.version}`);
       }
       if (normalizeCode(event.session_code) !== expectedCode) {
@@ -507,7 +599,9 @@
     if (handshakeStage === "awaiting_msg2") {
       const result = call1("aurora_handshake2", base64);
       sendPayload(result.msg3);
-      const hello = call2("aurora_seal_hello", "Aurora Desk Browser", navigator.platform || "browser");
+      const platform = navigator.platform || "browser";
+      const hello = call2("aurora_seal_hello", "Aurora Desk Browser",
+        advertisesH264 ? platform + ";video=h264" : platform);
       sendPayload(hello.payload);
       handshakeStage = "awaiting_welcome";
       return;
@@ -576,6 +670,7 @@
     $("connect-button").textContent = "加载加密核心…";
     try {
       await loadCore();
+      advertisesH264 = await supportsH264();
       const start = call2("aurora_new_session", password, code);
       $("password-input").value = "";
       const url = relayWebSocketUrl(relay);

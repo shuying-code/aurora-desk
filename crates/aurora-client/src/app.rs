@@ -13,8 +13,8 @@ use eframe::egui::{
 use zeroize::Zeroize;
 
 use crate::background::{
-    self, BackgroundConfig, BackgroundRuntime, ControllerSnapshot, FramePacket, MonitorSnapshot,
-    NoticeSnapshot, ShareSnapshot, UiCommand, UiSnapshot,
+    self, BackgroundConfig, BackgroundRuntime, ControllerSnapshot, FrameImage, FramePacket,
+    MonitorSnapshot, NoticeSnapshot, ShareSnapshot, UiCommand, UiSnapshot,
 };
 use crate::input::{key_event_from_key, modifier_events, shortcut_modifier_active};
 use crate::session::{
@@ -555,7 +555,6 @@ impl AuroraApp {
             self.remote.size = canvas_size;
             self.remote.jpeg_bytes = frame.jpeg_bytes;
             let full = frame.is_full();
-            let jpeg = full.then(|| Bytes::from(std::mem::take(&mut frame.jpeg)));
             let needs_base = self.remote.canvas_size != Some(canvas_size);
             if full || !needs_base {
                 if full || needs_base {
@@ -610,7 +609,14 @@ impl AuroraApp {
                     seq: frame.seq,
                     width: frame.frame_width,
                     height: frame.frame_height,
-                    jpeg: jpeg.expect("full frames keep their jpeg payload"),
+                    image: match frame.codec {
+                        aurora_proto::Codec::Jpeg => {
+                            FrameImage::Jpeg(Bytes::from(std::mem::take(&mut frame.jpeg)))
+                        }
+                        aurora_proto::Codec::H264 => {
+                            FrameImage::Rgba(std::sync::Arc::new(std::mem::take(&mut frame.rgba)))
+                        }
+                    },
                 });
             }
         }

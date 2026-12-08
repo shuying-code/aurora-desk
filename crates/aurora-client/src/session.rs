@@ -19,7 +19,7 @@ use aurora_net::{latest, relay_preferences, IpFamily, RelayChoice, RelayEndpoint
 use aurora_p2p::{connect_controller, P2pDataStats};
 use aurora_proto::{
     decode_host, derive_p2p_session_id, encode_control, normalize_code, now_ms, AssembledFrame,
-    ControlMessage, FrameAssembler, FrameGate, HostInfo, HostMessage, KeyEvent, MessageWire,
+    Codec, ControlMessage, FrameAssembler, FrameGate, HostInfo, HostMessage, KeyEvent, MessageWire,
     MouseButton, MouseEventKind, NoticeLevel, ProtoError, QualityUpdate, SecureSession,
     FILE_DIGEST_PENDING, PROTOCOL_VERSION,
 };
@@ -191,10 +191,12 @@ pub struct RemoteFrame {
     /// Payload (full image or patch) height in pixels.
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub codec: Codec,
     /// Original JPEG payload, kept so the local browser UI can stream the
     /// encoded frame without re-encoding the decoded RGBA buffer.
     pub jpeg: Vec<u8>,
     pub received_at: Instant,
+    /// Encoded payload length, including H.264 when negotiated.
     pub jpeg_bytes: usize,
     /// True when this frame was assembled from the authenticated UDP P2P path.
     pub via_p2p: bool,
@@ -538,6 +540,11 @@ async fn connect_once(
         }
     })?;
 
+    let ffmpeg = aurora_video::ffmpeg_path();
+    let mut client_os = std::env::consts::OS.to_string();
+    if ffmpeg.is_some() {
+        client_os.push_str(aurora_proto::H264_HELLO_SUFFIX);
+    }
     let hello = ControlMessage::Hello {
         version: aurora_proto::PROTOCOL_VERSION,
         client_name: config.client_name.clone(),
@@ -565,7 +572,7 @@ async fn connect_once(
 
     match connected_loop(
         config, session, &mut wire, commands, events, frames, p2p_server, &code, route, endpoint,
-        session_id,
+        session_id, ffmpeg,
     )
     .await
     {
@@ -834,6 +841,7 @@ async fn connected_loop(
     mut route: RelayChoice,
     endpoint: RelayEndpoint,
     session_id: u64,
+    ffmpeg: Option<std::path::PathBuf>,
 ) -> Result<(), Failure> {
     emit_route(events, &route);
     let can_switch_family = !endpoint.is_ip_literal();
@@ -877,13 +885,20 @@ async fn connected_loop(
         .map_err(|err| Failure::Network(err.to_string()))?;
 
     let (decode_tx, decode_rx) = latest::channel();
+    let (fallback_tx, mut fallback_rx) = tokio::sync::oneshot::channel();
     let mut decoder = tokio::task::JoinSet::new();
     decoder.spawn(run_frame_decoder(
         decode_rx,
         events.clone(),
         frames.clone(),
         session_id,
+        NativeDecoder {
+            ffmpeg,
+            h264: None,
+            fallback: Some(fallback_tx),
+        },
     ));
+    let mut fallback_pending = true;
     let mut assembler = FrameAssembler::new();
     let mut gate = FrameGate::new();
     let mut p2p = ClientP2p::default();
@@ -929,6 +944,13 @@ async fn connected_loop(
             return Err(Failure::Network("中继连接已中断".into()));
         }
         tokio::select! {
+            fallback = &mut fallback_rx, if fallback_pending => {
+                fallback_pending = false;
+                if fallback.is_ok() {
+                    send_control(&mut session, wire, &ControlMessage::SetVideoCodec(Codec::Jpeg))
+                        .await.map_err(|error| Failure::Network(error.to_string()))?;
+                }
+            }
             command = async {
                 match buffered_command.take() {
                     Some(command) => Some(command),
@@ -1928,7 +1950,7 @@ fn send_control<'a>(
 /// Result of decoding one frame job.
 enum DecodeOutcome {
     Frame(RemoteFrame),
-    /// The JPEG payload was invalid; the frame was dropped deliberately.
+    /// The payload could not be decoded or was superseded.
     Skipped,
     /// The blocking pool task itself failed; the decoder cannot continue.
     TaskFailed,
@@ -1938,8 +1960,17 @@ async fn decode_job(
     job: FrameDecodeJob,
     session_id: u64,
     events: &mpsc::Sender<ControllerEvent>,
+    decoder: &Arc<std::sync::Mutex<NativeDecoder>>,
 ) -> DecodeOutcome {
-    match tokio::task::spawn_blocking(move || decode_frame(job, session_id)).await {
+    let decoder = decoder.clone();
+    match tokio::task::spawn_blocking(move || {
+        decoder
+            .lock()
+            .expect("video decoder mutex")
+            .decode(job, session_id)
+    })
+    .await
+    {
         Ok(Ok(frame)) => DecodeOutcome::Frame(frame),
         Ok(Err(error)) => {
             let _ = events.try_send(ControllerEvent::Notice(
@@ -1985,7 +2016,7 @@ fn display_delay(
     };
     let due = last_shown.checked_add(interval).unwrap_or(now);
     let delay = due.saturating_duration_since(now);
-    let cap = interval.saturating_mul(4).min(Duration::from_millis(400));
+    let cap = interval.min(Duration::from_millis(24));
     delay.min(cap)
 }
 
@@ -2024,7 +2055,9 @@ async fn run_frame_decoder(
     events: mpsc::Sender<ControllerEvent>,
     frames: FrameOutput,
     session_id: u64,
+    decoder: NativeDecoder,
 ) {
+    let decoder = Arc::new(std::sync::Mutex::new(decoder));
     let mut interval: Option<Duration> = None;
     let mut last_host: Option<(u64, u64)> = None;
     let mut show_at: Option<Instant> = None;
@@ -2035,11 +2068,15 @@ async fn run_frame_decoder(
                 Some(job) => job,
                 None => return,
             };
-            match decode_job(job, session_id, &events).await {
+            match decode_job(job, session_id, &events, &decoder).await {
                 DecodeOutcome::Frame(frame) => {
                     interval = smooth_interval(interval, last_host, frame.seq, frame.timestamp_ms);
                     last_host = Some((frame.seq, frame.timestamp_ms));
-                    let delay = display_delay(interval, show_at, Instant::now());
+                    let delay = if frame.codec == Codec::H264 {
+                        Duration::ZERO
+                    } else {
+                        display_delay(interval, show_at, Instant::now())
+                    };
                     if delay.is_zero() {
                         if !show_frame(&frames, frame) {
                             return;
@@ -2063,12 +2100,13 @@ async fn run_frame_decoder(
             biased;
             newer = jobs.recv() => {
                 let Some(newer) = newer else { return; };
-                match decode_job(newer, session_id, &events).await {
+                match decode_job(newer, session_id, &events, &decoder).await {
                     DecodeOutcome::Frame(new_frame) => {
                         interval =
                             smooth_interval(interval, last_host, new_frame.seq, new_frame.timestamp_ms);
                         last_host = Some((new_frame.seq, new_frame.timestamp_ms));
-                        let delay = display_delay(interval, show_at, Instant::now());
+                        let delay = if new_frame.codec == Codec::H264 { Duration::ZERO }
+                            else { display_delay(interval, show_at, Instant::now()) };
                         if delay.is_zero() {
                             // A newer frame supersedes the held one; show it now.
                             if !show_frame(&frames, new_frame) {
@@ -2099,63 +2137,122 @@ async fn run_frame_decoder(
     }
 }
 
-fn decode_frame(job: FrameDecodeJob, session_id: u64) -> Result<RemoteFrame, String> {
-    let FrameDecodeJob {
-        frame,
-        via_p2p,
-        received_at,
-    } = job;
-    if frame.width == 0 || frame.height == 0 || frame.data.len() > aurora_proto::MAX_FRAME_BYTES {
-        return Err("被控端画面尺寸无效".into());
-    }
-    let (rgba, width, height) = decode_jpeg_rgba(&frame.data)?;
-    let (frame_width, frame_height, x, y) = match frame.rect {
-        None => (width, height, 0, 0),
-        Some(rect) => {
-            if width != rect.width || height != rect.height {
-                return Err("局部画面尺寸与声明矩形不一致".into());
-            }
-            (rect.frame_width, rect.frame_height, rect.x, rect.y)
-        }
-    };
-    let jpeg_bytes = frame.data.len();
-    Ok(RemoteFrame {
-        session_id,
-        seq: frame.seq,
-        timestamp_ms: frame.timestamp_ms,
-        monitor_id: frame.monitor_id,
-        frame_width,
-        frame_height,
-        x,
-        y,
-        width,
-        height,
-        rgba,
-        jpeg: frame.data,
-        received_at,
-        jpeg_bytes,
-        via_p2p,
-    })
+struct NativeDecoder {
+    ffmpeg: Option<std::path::PathBuf>,
+    h264: Option<aurora_video::Decoder>,
+    fallback: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-/// Decodes a JPEG payload straight into RGBA8. `zune-jpeg` outputs RGB24 and
+impl NativeDecoder {
+    fn decode(&mut self, job: FrameDecodeJob, session_id: u64) -> Result<RemoteFrame, String> {
+        let FrameDecodeJob {
+            mut frame,
+            via_p2p,
+            received_at,
+        } = job;
+        if frame.width == 0 || frame.height == 0 || frame.data.len() > aurora_proto::MAX_FRAME_BYTES
+        {
+            return Err("被控端画面尺寸无效".into());
+        }
+        let jpeg_bytes = frame.data.len();
+        let (rgba, width, height) = match frame.codec {
+            Codec::Jpeg => {
+                self.h264.take();
+                decode_jpeg_rgba(&frame.data)?
+            }
+            Codec::H264 => {
+                if self.fallback.is_none() {
+                    return Err("已切换至 JPEG，正在等待新画面".into());
+                }
+                let packet = Arc::new(std::mem::take(&mut frame.data));
+                let (width, height) = (frame.width, frame.height);
+                match self.decode_h264(width, height, packet) {
+                    Ok(rgba) => (rgba, width, height),
+                    Err(error) => {
+                        self.h264.take();
+                        if let Some(fallback) = self.fallback.take() {
+                            let _ = fallback.send(());
+                        }
+                        return Err(format!("H.264 硬件解码不可用，已请求 JPEG: {error}"));
+                    }
+                }
+            }
+        };
+        let (frame_width, frame_height, x, y) = match frame.rect {
+            None => (width, height, 0, 0),
+            Some(rect) => {
+                if width != rect.width || height != rect.height {
+                    return Err("局部画面尺寸与声明矩形不一致".into());
+                }
+                (rect.frame_width, rect.frame_height, rect.x, rect.y)
+            }
+        };
+        Ok(RemoteFrame {
+            session_id,
+            seq: frame.seq,
+            timestamp_ms: frame.timestamp_ms,
+            monitor_id: frame.monitor_id,
+            frame_width,
+            frame_height,
+            x,
+            y,
+            width,
+            height,
+            rgba,
+            codec: frame.codec,
+            jpeg: frame.data,
+            received_at,
+            jpeg_bytes,
+            via_p2p,
+        })
+    }
+
+    fn decode_h264(
+        &mut self,
+        width: u32,
+        height: u32,
+        packet: Arc<Vec<u8>>,
+    ) -> anyhow::Result<Vec<u8>> {
+        if let Some(decoder) = self
+            .h264
+            .as_mut()
+            .filter(|decoder| (decoder.width, decoder.height) == (width, height))
+        {
+            return decoder.decode(packet);
+        }
+        self.h264.take();
+        let path = self
+            .ffmpeg
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("FFmpeg unavailable"))?;
+        let (decoder, pixels) = aurora_video::Decoder::open(path, width, height, packet)?;
+        self.h264 = Some(decoder);
+        Ok(pixels)
+    }
+}
+
+/// Decodes a JPEG payload straight into RGBA8. `zune-jpeg` writes RGBA without a separate RGB conversion pass and
 /// cuts decode latency several times versus the generic `image` decoder, which
 /// matters most on the polling frame path of mobile and low-end controllers.
 fn decode_jpeg_rgba(data: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     if data.len() < 4 {
         return Err("JPEG 画面无效".into());
     }
-    let mut decoder = zune_jpeg::JpegDecoder::new(data);
-    let rgb = decoder
+    use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(data, options);
+    let rgba = decoder
         .decode()
         .map_err(|_| "JPEG 画面解码失败".to_string())?;
     let (width, height) = decoder
         .dimensions()
         .ok_or_else(|| "JPEG 画面尺寸无效".to_string())?;
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for pixel in rgb.chunks_exact(3) {
-        rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-    }
+    let rgba = match rgba.len() {
+        len if len == width * height * 4 => rgba,
+        // zune retains a single channel for grayscale JPEGs.
+        len if len == width * height => rgba.into_iter().flat_map(|v| [v, v, v, 255]).collect(),
+        _ => return Err("JPEG 画面颜色格式无效".into()),
+    };
     Ok((rgba, width as u32, height as u32))
 }
 
@@ -2220,6 +2317,7 @@ mod tests {
             rgba: vec![0; 64],
             jpeg: Vec::new(),
             received_at: Instant::now(),
+            codec: Codec::Jpeg,
             jpeg_bytes: 0,
             via_p2p: false,
         };
@@ -2288,17 +2386,17 @@ mod tests {
         // Exactly on the cadence slot: nothing to wait.
         let due = now + interval;
         assert!(display_delay(Some(interval), Some(now), due) <= Duration::from_millis(1));
-        // A frame arriving very early is held at most 4 intervals.
+        // Early frames cannot spend more than 24 ms waiting for presentation.
         let early = now.checked_sub(Duration::from_secs(10)).unwrap();
         assert_eq!(
             display_delay(Some(interval), Some(now), early),
-            Duration::from_millis(200)
+            Duration::from_millis(24)
         );
-        // The absolute hold ceiling is 400 ms even for slow cadences.
+        // The same ceiling also applies to slow cadences.
         let wide = Duration::from_millis(200);
         assert_eq!(
             display_delay(Some(wide), Some(now), early),
-            Duration::from_millis(400)
+            Duration::from_millis(24)
         );
     }
 

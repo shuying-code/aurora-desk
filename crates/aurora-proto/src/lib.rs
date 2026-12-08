@@ -39,6 +39,10 @@ pub const FILE_DIGEST_PENDING: [u8; 32] = [0_u8; 32];
 /// Clipboard text travels in a single control message, so it must stay
 /// below [`MAX_CONTROL_MESSAGE`] after bincode framing.
 pub const MAX_TEXT_CLIPBOARD: usize = 12 * 1024;
+pub const MAX_ROOM_CLIENTS: usize = 4;
+/// Optional capability appended to Hello.client_os. Protocol v4 peers that
+/// predate hardware video ignore it and continue streaming JPEG.
+pub const H264_HELLO_SUFFIX: &str = ";video=h264";
 pub const DEFAULT_PORT: u16 = 8765;
 pub const ROOM_LIFETIME_SECS: u64 = 12 * 60 * 60;
 pub const SESSION_IDLE_SECS: u64 = 10 * 60;
@@ -100,6 +104,7 @@ impl fmt::Display for Role {
 #[serde(rename_all = "snake_case")]
 pub enum Codec {
     Jpeg,
+    H264,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -251,6 +256,7 @@ pub enum ControlMessage {
         sequence: u64,
     },
     Bye,
+    SetVideoCodec(Codec),
 }
 
 /// Messages sent from host to controller.
@@ -388,6 +394,15 @@ pub enum RelayError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum RelayClientMessage {
+    CreateShared {
+        code: String,
+        token: [u8; 32],
+    },
+    AttachHost {
+        code: String,
+        token: [u8; 32],
+        slot: usize,
+    },
     Create {
         code: String,
     },
@@ -954,6 +969,18 @@ impl FrameAssembler {
             ),
             _ => return Err(ProtoError::Protocol("not a frame payload".into())),
         };
+        if codec == Codec::H264
+            && (rect.is_some()
+                || !keyframe
+                || width % 2 != 0
+                || height % 2 != 0
+                || !(2..=3840).contains(&width)
+                || !(2..=4320).contains(&height))
+        {
+            return Err(ProtoError::Protocol(
+                "invalid H.264 keyframe metadata".into(),
+            ));
+        }
         if let Some(rect) = rect {
             if rect.frame_width == 0
                 || rect.frame_height == 0

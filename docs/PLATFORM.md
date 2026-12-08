@@ -77,6 +77,21 @@ cargo fmt --all -- --check
 
 本次结果：workspace 测试 165/165 全部通过、`cargo fmt --all -- --check` 通过。
 
+## GPU 视频与旧设备
+
+桌面 host 与原生客户端会在可执行文件旁或系统 PATH 中查找 FFmpeg。也可以在各端分别设置 AURORA_FFMPEG 为 FFmpeg 的绝对路径。设置 AURORA_FFMPEG=off 可强制使用 JPEG，适合对照测试或驱动兼容性排查。
+
+| 位置 | 优先尝试的硬件路径 |
+| --- | --- |
+| Windows host | Intel Quick Sync、NVIDIA NVENC、AMD AMF、Media Foundation 硬件编码 |
+| Windows 原生客户端 | D3D11VA、DXVA2、Intel Quick Sync、NVIDIA NVDEC/CUDA、D3D12VA |
+| Linux host / 客户端 | host 尝试 VAAPI、NVENC、QSV、AMF、V4L2M2M、RKMPP、OMX；客户端尝试 VAAPI、CUDA、QSV、V4L2M2M |
+| macOS host / 客户端 | VideoToolbox |
+| Web/PWA 客户端 | 安全上下文中的 WebCodecs，向浏览器请求优先硬件解码 |
+| Android 原生客户端 | JPEG，继续使用原生 GPU 渲染路径 |
+
+H.264 需要被控端和客户端共同协商。驱动、硬件或 FFmpeg 能力不足，以及编码或解码运行失败时，会自动使用 JPEG。H.264 帧可独立解码，发送及接收端可丢弃积压帧。采集和桌面渲染之间仍有像素复制，relay 只转发加密数据，无需 GPU。
+
 ## 浏览器（客户端与控制台）
 
 ### 已验证
@@ -89,7 +104,7 @@ cargo fmt --all -- --check
 ### 限制
 
 - 浏览器客户端只支持 relay 数据面，不支持 P2P、剪贴板、文件传输和显示器选择；默认使用第一个显示器。
-- 同一 host 同一时刻只允许 1 个 controller，不支持同一 host 多 controller。
+- 同一 host 可接入 1 个控制端及最多 3 个只读观看端。所有席位均需输入会话密码。
 - WASM/JS 内存清零能力弱于桌面 Rust `Zeroizing`；密码输入框会在握手后清空，但不能宣称同等内存保障。
 - 页面与 WASM 由 relay 同源提供；被攻陷的 relay 可以篡改前端代码。这是 Web 部署边界。
 

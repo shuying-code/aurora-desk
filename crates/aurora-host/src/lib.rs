@@ -23,12 +23,15 @@ use aurora_net::{connect_evaluated, latest, relay_preferences, RelayChoice, Rela
 use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
     decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
-    normalize_code, now_ms, redact_code, ControlMessage, FrameRectInfo, HostMessage, MessageWire,
-    ProtoError, QualityUpdate, RelayClientMessage, RelayServerMessage, SecureSession,
-    FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
+    normalize_code, redact_code, Codec, ControlMessage, FrameRectInfo, HostMessage, MessageWire,
+    ProtoError, QualityUpdate, RelayClientMessage, RelayError, RelayServerMessage, SecureSession,
+    FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_ROOM_CLIENTS, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION,
+    ROOM_LIFETIME_SECS,
 };
 use bytes::Bytes;
-use capture::{downscale, encode_raw_jpeg, host_info, map_to_screen, CaptureCache, CaptureTarget};
+use capture::{
+    encode_raw_jpeg, host_info, map_to_screen, CaptureCache, CaptureTarget, SharedCapture,
+};
 use dirty::{changed_region, rect_is_worth_encoding};
 use futures_util::{SinkExt, StreamExt};
 use input::InputInjector;
@@ -288,45 +291,152 @@ async fn serve_once(
     status: &watch::Sender<HostStatus>,
     attempt: &mut u32,
 ) -> Result<()> {
-    let (mut host_info, targets, injector) = tokio::task::spawn_blocking({
+    let (host_info, targets) = tokio::task::spawn_blocking({
         let device_name = config.device_name.clone();
         let allow_input = config.allow_input;
         move || -> Result<_> {
-            let (host, targets) = host_info(&device_name)?;
-            let injector = allow_input.then(|| InputInjector::new(true)).transpose()?;
-            Ok((host, targets, injector))
+            let monitors = host_info(&device_name)?;
+            if allow_input {
+                InputInjector::new(true)?;
+            }
+            Ok(monitors)
         }
     })
     .await
     .context("被控端初始化任务失败")??;
-    if targets.is_empty() {
-        bail!("没有可共享的显示器");
+    let room = Arc::new(RoomHost {
+        config: config.clone(),
+        code: code.to_owned(),
+        password: Zeroizing::new(password.to_owned()),
+        status: status.clone(),
+        targets,
+        host_info,
+        capture: Arc::new(SharedCapture::default()),
+        gpu: Arc::new(video::GpuEncoders::new()),
+    });
+    let mut token = [0; 32];
+    rand::thread_rng().fill(&mut token);
+    let (mut ws, _) = connect(&config.relay_url).await?;
+    send_relay(
+        &mut ws,
+        &RelayClientMessage::CreateShared {
+            code: code.to_owned(),
+            token,
+        },
+    )
+    .await?;
+    match wait_created(&mut ws).await? {
+        Ok(()) => {
+            *attempt = 0;
+            serve_shared(room, ws, token).await
+        }
+        Err(RelayError::Protocol(_)) => {
+            let (mut ws, _) = connect(&config.relay_url).await?;
+            send_relay(
+                &mut ws,
+                &RelayClientMessage::Create {
+                    code: code.to_owned(),
+                },
+            )
+            .await?;
+            wait_created(&mut ws)
+                .await?
+                .map_err(|error| anyhow!("创建房间失败: {error:?}"))?;
+            room.waiting();
+            *attempt = 0;
+            serve_peer(&room, HostWire { ws }, true).await
+        }
+        Err(error) => bail!("创建房间失败: {error:?}"),
     }
+}
+
+struct RoomHost {
+    config: HostConfig,
+    code: String,
+    password: Zeroizing<String>,
+    status: watch::Sender<HostStatus>,
+    targets: Vec<CaptureTarget>,
+    host_info: aurora_proto::HostInfo,
+    capture: Arc<SharedCapture>,
+    gpu: Arc<video::GpuEncoders>,
+}
+
+impl RoomHost {
+    fn waiting(&self) {
+        set_status(
+            &self.status,
+            HostStatus::WaitingPeer {
+                code: self.code.clone(),
+            },
+        );
+    }
+}
+
+async fn attach_slot(room: &RoomHost, token: [u8; 32], slot: usize) -> Result<HostWire> {
+    let (mut ws, _) = connect(&room.config.relay_url).await?;
+    send_relay(
+        &mut ws,
+        &RelayClientMessage::AttachHost {
+            code: room.code.clone(),
+            token,
+            slot,
+        },
+    )
+    .await?;
+    wait_created(&mut ws)
+        .await?
+        .map_err(|error| anyhow!("共享席位连接失败: {error:?}"))?;
+    Ok(HostWire { ws })
+}
+
+async fn serve_shared(room: Arc<RoomHost>, ws: Ws, token: [u8; 32]) -> Result<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    let primary = attach_slot(&room, token, 0).await?;
+    tasks.spawn(run_slot(room.clone(), token, 0, Some(primary)));
+    for slot in 1..MAX_ROOM_CLIENTS {
+        tasks.spawn(run_slot(room.clone(), token, slot, None));
+    }
+    room.waiting();
+    let mut wire = HostWire { ws };
+    wait_peer(&mut wire, true).await
+}
+
+async fn run_slot(room: Arc<RoomHost>, token: [u8; 32], slot: usize, mut first: Option<HostWire>) {
+    let primary = slot == 0;
+    loop {
+        let attached = match first.take() {
+            Some(wire) => Ok(wire),
+            None => attach_slot(&room, token, slot).await,
+        };
+        let delay = match attached {
+            Ok(wire) => {
+                if primary {
+                    room.waiting();
+                }
+                if let Err(error) = serve_peer(&room, wire, primary).await {
+                    debug!(slot, %error, "host client session ended");
+                }
+                Duration::from_millis(150)
+            }
+            Err(error) => {
+                debug!(slot, %error, "host slot reconnecting");
+                RECONNECT_BASE
+            }
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Result<()> {
+    let code = room.code.as_str();
+    let password = room.password.as_str();
+    let config = &room.config;
     let selected = config
         .monitor_id
-        .and_then(|id| targets.iter().find(|target| target.monitor.id == id))
-        .cloned()
-        .unwrap_or_else(|| targets[0].clone());
-    host_info.monitors = targets.iter().map(|target| target.monitor).collect();
-
-    let (mut ws, _route) = connect(&config.relay_url).await?;
-    ws.send(Message::text(serde_json::to_string(
-        &RelayClientMessage::Create {
-            code: code.to_string(),
-        },
-    )?))
-    .await?;
-    wait_created(&mut ws, code).await?;
-    set_status(
-        status,
-        HostStatus::WaitingPeer {
-            code: code.to_string(),
-        },
-    );
-    info!(code = %redact_code(code), "host waiting for controller");
-
-    let mut wire = HostWire { ws };
-    wait_peer(&mut wire).await?;
+        .and_then(|id| room.targets.iter().find(|target| target.monitor.id == id))
+        .unwrap_or(&room.targets[0])
+        .clone();
+    wait_peer(&mut wire, false).await?;
     let mut session = tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         aurora_proto::handshake_responder(password, code, &mut wire),
@@ -335,11 +445,13 @@ async fn serve_once(
     .map_err(|_| anyhow!("加密握手超时"))?
     .map_err(|_| anyhow!("认证失败：密码错误或客户端不兼容"))?;
 
-    let hello = recv_control(&mut session, &mut wire).await?;
+    let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, recv_control(&mut session, &mut wire))
+        .await
+        .context("等待控制端 Hello 超时")??;
     let ControlMessage::Hello {
         version,
         client_name,
-        ..
+        client_os,
     } = hello
     else {
         bail!("客户端未发送 Hello");
@@ -352,22 +464,43 @@ async fn serve_once(
         &mut wire,
         &HostMessage::Welcome {
             version: PROTOCOL_VERSION,
-            host: host_info,
+            host: room.host_info.clone(),
             session_code: code.to_string(),
         },
     )
     .await?;
-    *attempt = 0;
-    set_status(
-        status,
-        HostStatus::Connected {
-            peer: client_name.clone(),
-        },
-    );
-    info!(code = %redact_code(code), peer = %client_name, "controller authenticated");
+    if primary {
+        set_status(
+            &room.status,
+            HostStatus::Connected {
+                peer: client_name.clone(),
+            },
+        );
+    } else {
+        send_host(
+            &mut session,
+            &mut wire,
+            &HostMessage::Notice {
+                level: aurora_proto::NoticeLevel::Info,
+                text: "当前为只读观看，主控制端可操作键鼠。".into(),
+            },
+        )
+        .await?;
+    }
+    info!(code = %redact_code(code), peer = %client_name, primary, "controller authenticated");
 
+    let codec = if room.gpu.available() && client_os.ends_with(aurora_proto::H264_HELLO_SUFFIX) {
+        Codec::H264
+    } else {
+        Codec::Jpeg
+    };
+    let injector = if primary && config.allow_input {
+        Some(tokio::task::spawn_blocking(|| InputInjector::new(true)).await??)
+    } else {
+        None
+    };
     let mut shared = SharedState {
-        targets,
+        targets: room.targets.clone(),
         target: selected,
         quality: QualityUpdate {
             quality: config.quality.clamp(20, 92),
@@ -376,9 +509,13 @@ async fn serve_once(
             monitor_id: None,
         },
         injector,
-        allow_clipboard: config.allow_clipboard,
+        allow_clipboard: primary && config.allow_clipboard,
     };
-    let p2p_server = config.p2p_endpoint()?;
+    let p2p_server = if primary {
+        config.p2p_endpoint()?
+    } else {
+        None
+    };
     let mut link = HostLink::new(wire, session);
     stream_loop(
         &mut link,
@@ -386,9 +523,12 @@ async fn serve_once(
         p2p_server,
         code,
         password,
-        config.file_receive_dir.clone(),
-        config.file_share_dir.clone(),
+        primary.then(|| config.file_receive_dir.clone()).flatten(),
+        primary.then(|| config.file_share_dir.clone()).flatten(),
         config.file_receive_quota_bytes,
+        room.capture.clone(),
+        room.gpu.clone(),
+        codec,
     )
     .await
 }
@@ -411,7 +551,8 @@ struct CapturedFrame {
     timestamp_ms: u64,
     width: u32,
     height: u32,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
+    codec: Codec,
     capture_ms: u64,
     encode_ms: u64,
     /// `Some` marks a partial-region payload whose JPEG covers exactly the
@@ -426,7 +567,8 @@ struct PendingEncode {
     timestamp_ms: u64,
     /// Delivery-resolution canvas already downscaled; the encode stage only
     /// crops (for partial updates) and JPEG-encodes.
-    pixels: image::RgbaImage,
+    pixels: Arc<image::RgbaImage>,
+    codec: Codec,
     quality: QualityUpdate,
     capture_ms: u64,
     rect: Option<FrameRectInfo>,
@@ -604,17 +746,23 @@ async fn stream_loop(
     file_receive_dir: Option<PathBuf>,
     file_share_dir: Option<PathBuf>,
     file_receive_quota_bytes: Option<u64>,
+    shared_capture: Arc<SharedCapture>,
+    gpu: Arc<video::GpuEncoders>,
+    initial_codec: Codec,
 ) -> Result<()> {
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
     let (settings_tx, settings_rx) = watch::channel(state.quality.clone());
     let (nudge_tx, nudge_rx) = watch::channel(());
     let (force_tx, force_rx) = watch::channel(());
+    let (codec_tx, codec_rx) = watch::channel(initial_codec);
     let capture_initial = state.target.monitor.id;
     let (pending_tx, pending_rx) = latest::channel::<PendingEncode>();
     let encode_tx = capture_tx.clone();
     let capture_task = tokio::task::spawn_blocking(move || {
         capture_stage(
             capture_initial,
+            shared_capture,
+            codec_rx,
             settings_rx,
             nudge_rx,
             force_rx,
@@ -622,8 +770,9 @@ async fn stream_loop(
             pending_tx,
         );
     });
+    let encoder_codec = codec_tx.clone();
     let encode_task = tokio::task::spawn_blocking(move || {
-        encode_stage(pending_rx, encode_tx);
+        encode_stage(pending_rx, encode_tx, &encoder_codec, &gpu);
     });
     let mut video = AdaptiveVideo::new(Instant::now());
     let mut seq = 0_u64;
@@ -712,6 +861,9 @@ async fn stream_loop(
                                     "partial region frame sent"
                                 );
                             }
+                        }
+                        if replaced && frame_rect.is_some() {
+                            force_tx.send_replace(());
                         }
                         let send_pressure = video.observe(replaced, now);
                         let produce_pressure = video.observe_produce(produce_slow, now);
@@ -809,6 +961,14 @@ async fn stream_loop(
                             p2p.last_ack = Some(Instant::now());
                         }
                     }
+                    ControlMessage::SetVideoCodec(Codec::Jpeg) => {
+                        codec_tx.send_if_modified(|codec| {
+                            let changed = *codec != Codec::Jpeg;
+                            *codec = Codec::Jpeg;
+                            changed
+                        });
+                    }
+                    ControlMessage::SetVideoCodec(Codec::H264) => {}
                     ControlMessage::RequestKeyframe => {
                         let _ = force_tx.send_replace(());
                     }
@@ -1288,6 +1448,8 @@ enum CaptureWake {
 /// controller's retained canvas. Full keyframes resync the whole canvas.
 fn capture_stage(
     initial_monitor_id: u32,
+    shared_capture: Arc<SharedCapture>,
+    mut codec: watch::Receiver<Codec>,
     mut settings: watch::Receiver<QualityUpdate>,
     mut nudge: watch::Receiver<()>,
     mut force_full: watch::Receiver<()>,
@@ -1302,47 +1464,19 @@ fn capture_stage(
         }
     };
     let runtime = tokio::runtime::Handle::current();
-    let mut prev_raw: Option<(image::RgbaImage, Instant)> = None;
-    let mut prev_delivery: Option<image::RgbaImage> = None;
+    let mut prev_raw = None;
+    let mut prev_delivery: Option<Arc<image::RgbaImage>> = None;
     let mut monitor_id = initial_monitor_id;
     let mut partials_since_full: u32 = 0;
     let mut next_slot = Some(tokio::time::Instant::now());
     loop {
-        let quality = (*settings.borrow_and_update()).clone();
-        let requested = quality.monitor_id.unwrap_or(initial_monitor_id);
-        if requested != monitor_id {
-            monitor_id = requested;
-            prev_raw = None;
-            prev_delivery = None;
-            partials_since_full = 0;
-        }
-        let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
         let wake = runtime.block_on(async {
             tokio::select! {
                 biased;
-                changed = settings.changed() => {
-                    if changed.is_err() {
-                        // Sender dropped without session shutdown: park rather
-                        // than spin; events.closed() remains the exit path.
-                        tokio::time::sleep(Duration::from_secs(3600)).await;
-                    }
-                    let _ = settings.borrow_and_update();
-                    Some(CaptureWake::Settings)
-                }
-                changed = force_full.changed() => {
-                    if changed.is_err() {
-                        tokio::time::sleep(Duration::from_secs(3600)).await;
-                    }
-                    let _ = force_full.borrow_and_update();
-                    Some(CaptureWake::Keyframe)
-                }
-                changed = nudge.changed() => {
-                    if changed.is_err() {
-                        tokio::time::sleep(Duration::from_secs(3600)).await;
-                    }
-                    let _ = nudge.borrow_and_update();
-                    Some(CaptureWake::Input)
-                }
+                changed = codec.changed() => changed.ok().map(|()| CaptureWake::Settings),
+                changed = settings.changed() => changed.ok().map(|()| CaptureWake::Settings),
+                changed = force_full.changed() => changed.ok().map(|()| CaptureWake::Keyframe),
+                changed = nudge.changed() => changed.ok().map(|()| CaptureWake::Input),
                 _ = events.closed() => return None,
                 _ = async {
                     match next_slot {
@@ -1355,13 +1489,22 @@ fn capture_stage(
         let Some(wake) = wake else {
             return;
         };
+        let codec = *codec.borrow_and_update();
+        let quality = settings.borrow_and_update().clone();
+        let requested = quality.monitor_id.unwrap_or(initial_monitor_id);
+        if requested != monitor_id {
+            monitor_id = requested;
+            prev_raw = None;
+            prev_delivery = None;
+            partials_since_full = 0;
+        }
+        let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
         let tick_start = tokio::time::Instant::now();
         next_slot = Some(tick_start + interval);
         let started = Instant::now();
-        let timestamp_ms = now_ms();
-        let captured = source.capture_rgba(monitor_id);
+        let captured = shared_capture.sample(&mut source, monitor_id);
         let capture_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let pixels = match captured {
+        let sample = match captured {
             Ok(pixels) => pixels,
             Err(err) => {
                 let _ = events.try_send(CaptureEvent::Error(err.to_string()));
@@ -1370,24 +1513,25 @@ fn capture_stage(
         };
         // Identical full-resolution pixels can never produce a dirty tile, so
         // idle screens skip the downscale and both diffs entirely.
-        let static_now = prev_raw
-            .as_ref()
-            .is_some_and(|(previous, _)| pixels == *previous);
+        let static_now = prev_raw.replace(sample.clone()).is_some_and(
+            |previous: Arc<capture::CapturedPixels>| {
+                Arc::ptr_eq(&previous, &sample) || previous.pixels == sample.pixels
+            },
+        );
         let keyframe_requested = partials_since_full >= KEYFRAME_MAX_PARTIALS
             || matches!(wake, CaptureWake::Keyframe | CaptureWake::Settings);
         if static_now && !keyframe_requested {
-            let _ = prev_raw.insert((pixels, started));
             continue;
         }
-        let (delivery, delivery_width, delivery_height) = downscale(&pixels, quality.max_width);
-        let _ = prev_raw.insert((pixels, started));
+        let delivery = sample.delivery(quality.max_width);
+        let (delivery_width, delivery_height) = delivery.dimensions();
         let canvas_changed = prev_delivery.as_ref().is_none_or(|previous| {
             previous.width() != delivery_width || previous.height() != delivery_height
         });
-        let rect = if keyframe_requested || canvas_changed || prev_delivery.is_none() {
+        let rect = if codec == Codec::H264 || keyframe_requested || canvas_changed {
             None
         } else {
-            match changed_region(prev_delivery.as_ref(), &delivery) {
+            match changed_region(prev_delivery.as_deref(), &delivery) {
                 None => continue,
                 Some(dirty) => {
                     rect_is_worth_encoding(delivery_width, delivery_height, dirty).then_some(dirty)
@@ -1397,8 +1541,9 @@ fn capture_stage(
         if pending
             .replace(PendingEncode {
                 monitor_id,
-                timestamp_ms,
+                timestamp_ms: sample.timestamp_ms,
                 pixels: delivery.clone(),
+                codec,
                 quality: quality.clone(),
                 capture_ms,
                 rect,
@@ -1420,30 +1565,15 @@ fn capture_stage(
 /// the session loop while honoring its backpressure permit. Partial updates
 /// are cropped to their rectangle first, so the encoder only ever compresses
 /// the pixels the controller is missing.
-fn encode_stage(mut pending: latest::Receiver<PendingEncode>, events: mpsc::Sender<CaptureEvent>) {
+fn encode_stage(
+    mut pending: latest::Receiver<PendingEncode>,
+    events: mpsc::Sender<CaptureEvent>,
+    codec: &watch::Sender<Codec>,
+    gpu: &video::GpuEncoders,
+) {
     let runtime = tokio::runtime::Handle::current();
     while let Some(job) = runtime.block_on(pending.recv()) {
-        let started = Instant::now();
-        let cropped = job.rect.map(|rect| {
-            image::imageops::crop_imm(&job.pixels, rect.x, rect.y, rect.width, rect.height)
-                .to_image()
-        });
-        let pixels = cropped.as_ref().unwrap_or(&job.pixels);
-        let encoded = encode_raw_jpeg(pixels, job.quality.quality);
-        let encode_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let outcome = match encoded {
-            Ok(data) => Ok(CapturedFrame {
-                monitor_id: job.monitor_id,
-                timestamp_ms: job.timestamp_ms,
-                width: pixels.width(),
-                height: pixels.height(),
-                data,
-                capture_ms: job.capture_ms,
-                encode_ms,
-                rect: job.rect,
-            }),
-            Err(err) => Err(format!("JPEG 编码失败: {err}")),
-        };
+        let outcome = encode_job(job, codec, gpu).map_err(|error| error.to_string());
         match runtime.block_on(events.reserve()) {
             Ok(permit) => match outcome {
                 Ok(frame) => permit.send(CaptureEvent::Frame(frame)),
@@ -1452,6 +1582,61 @@ fn encode_stage(mut pending: latest::Receiver<PendingEncode>, events: mpsc::Send
             Err(_) => return,
         }
     }
+}
+
+fn encode_job(
+    job: PendingEncode,
+    selected: &watch::Sender<Codec>,
+    gpu: &video::GpuEncoders,
+) -> Result<CapturedFrame> {
+    let started = Instant::now();
+    let rect = job.rect;
+    let hardware = if job.codec == Codec::H264 && *selected.borrow() == Codec::H264 {
+        match gpu.encode(job.pixels.clone(), job.quality.quality) {
+            Ok(hardware) => Some(hardware),
+            Err(error) => {
+                tracing::warn!(%error, "hardware encoding unavailable; switching to JPEG");
+                selected.send_replace(Codec::Jpeg);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let steady_state = hardware.as_ref().is_none_or(|(_, _, _, fresh)| !fresh);
+    let (codec, width, height, data) = match hardware {
+        Some((width, height, data, _)) => (Codec::H264, width, height, data),
+        None => {
+            let cropped = rect.map(|rect| {
+                image::imageops::crop_imm(
+                    job.pixels.as_ref(),
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                )
+                .to_image()
+            });
+            let pixels = cropped.as_ref().unwrap_or(&job.pixels);
+            let data = Arc::new(encode_raw_jpeg(pixels, job.quality.quality)?);
+            (Codec::Jpeg, pixels.width(), pixels.height(), data)
+        }
+    };
+    Ok(CapturedFrame {
+        monitor_id: job.monitor_id,
+        timestamp_ms: job.timestamp_ms,
+        width,
+        height,
+        data,
+        codec,
+        capture_ms: job.capture_ms,
+        encode_ms: if steady_state {
+            started.elapsed().as_millis() as u64
+        } else {
+            0
+        },
+        rect,
+    })
 }
 
 async fn send_frame(
@@ -1512,7 +1697,7 @@ fn frame_chunks(seq: u64, generation: u32, frame: &CapturedFrame) -> Result<Vec<
                 seq,
                 generation,
                 monitor_id: frame.monitor_id,
-                codec: aurora_proto::Codec::Jpeg,
+                codec: frame.codec,
                 width: frame.width,
                 height: frame.height,
                 timestamp_ms: frame.timestamp_ms,
@@ -1525,7 +1710,7 @@ fn frame_chunks(seq: u64, generation: u32, frame: &CapturedFrame) -> Result<Vec<
                 seq,
                 generation,
                 monitor_id: frame.monitor_id,
-                codec: aurora_proto::Codec::Jpeg,
+                codec: frame.codec,
                 frame_width: rect.frame_width,
                 frame_height: rect.frame_height,
                 x: rect.x,
@@ -1613,22 +1798,27 @@ fn websocket_url(input: &str) -> Result<String> {
     Ok(url)
 }
 
-async fn wait_created(ws: &mut Ws, _code: &str) -> Result<()> {
+async fn send_relay(ws: &mut Ws, message: &RelayClientMessage) -> Result<()> {
+    ws.send(Message::text(serde_json::to_string(message)?))
+        .await?;
+    Ok(())
+}
+
+async fn wait_created(ws: &mut Ws) -> Result<Result<(), RelayError>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let message = tokio::time::timeout_at(deadline, next_relay(ws))
             .await
             .map_err(|_| anyhow!("创建房间超时"))??;
         match message {
-            RelayServerMessage::Created { .. } => return Ok(()),
-            RelayServerMessage::Error { error } => bail!("创建房间失败: {error:?}"),
-            RelayServerMessage::Joined { .. } => return Ok(()),
+            RelayServerMessage::Created { .. } => return Ok(Ok(())),
+            RelayServerMessage::Error { error } => return Ok(Err(error)),
             _ => {}
         }
     }
 }
 
-async fn wait_peer(wire: &mut HostWire) -> Result<()> {
+async fn wait_peer(wire: &mut HostWire, supervisor: bool) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(ROOM_LIFETIME_SECS);
     let mut last_inbound = tokio::time::Instant::now();
     let mut heartbeat = tokio::time::interval(RELAY_HEARTBEAT_INTERVAL);
@@ -1639,8 +1829,8 @@ async fn wait_peer(wire: &mut HostWire) -> Result<()> {
             message = wire.recv_event() => {
                 last_inbound = tokio::time::Instant::now();
                 match message? {
-                    RelayServerMessage::PeerJoined => return Ok(()),
-                    RelayServerMessage::PeerLeft => continue,
+                    RelayServerMessage::PeerJoined if !supervisor => return Ok(()),
+                    RelayServerMessage::PeerLeft => bail!("控制端已离开"),
                     RelayServerMessage::Error { error } => bail!("中继错误: {error:?}"),
                     _ => {}
                 }
@@ -1979,7 +2169,8 @@ mod tests {
             timestamp_ms: 123_456,
             width: 1280,
             height: 720,
-            data: vec![0xAB; MAX_FRAME_CHUNK * 2 + 123],
+            data: Arc::new(vec![0xAB; MAX_FRAME_CHUNK * 2 + 123]),
+            codec: Codec::Jpeg,
             capture_ms: 3,
             encode_ms: 5,
             rect: None,
@@ -2014,7 +2205,8 @@ mod tests {
             timestamp_ms: 654_321,
             width: 128,
             height: 128,
-            data: vec![0xCD; MAX_FRAME_CHUNK + 7],
+            data: Arc::new(vec![0xCD; MAX_FRAME_CHUNK + 7]),
+            codec: Codec::Jpeg,
             capture_ms: 2,
             encode_ms: 1,
             rect: Some(rect),

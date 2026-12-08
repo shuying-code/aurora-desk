@@ -112,7 +112,7 @@ flowchart LR
 - 管理员页面的远控表单把 host 会话码与密码一次性交接给同标签页 `/app`；配对密码不进入 URL 或 relay，浏览器仍在 WASM 内完成 Argon2id/Noise。`can_control` 仅在 host 存在且 controller 为空时为真。
 - 浏览器客户端 `/app` 是独立 controller：`app.js` 加载同源 WASM，WASM 内复用 `aurora-proto` 的 snow Noise、Argon2id PSK、bincode 与 `FrameAssembler`。密码只进入 WASM 的 Argon2id 调用，随后输入框清空；relay 的 `join/payload` JSON 中看不到密码或 PSK，只有 Noise 密文。
 - WASM 通过两个 JS import 与宿主交互：`aurora_random_fill`（`crypto.getRandomValues`）和 `aurora_now_ms`（`Date.now`）。不能在 WASM 内调用 `std::time::SystemTime::now()`，否则 wasm32-unknown-unknown 上会 trap；帧重组的时间戳由 JS 时钟提供。
-- 浏览器一期只实现 relay 数据面；不请求 P2P，不实现剪贴板、文件传输与显示器选择，默认使用 `monitors[0]`。同一 host 仍限制 1 个 controller，浏览器与桌面客户端可分别连接不同 host 并行使用。
+- 浏览器一期只实现 relay 数据面；不请求 P2P，不实现剪贴板、文件传输与显示器选择，默认使用 `monitors[0]`。同一房间可混用浏览器和桌面客户端，1 个席位可控制，其余席位只读观看。
 - `aurora_core.wasm` 可由 `scripts/build-web-core.ps1` 离线重建；脚本使用 `wasm32-unknown-unknown` target，构建后复制到 `crates/aurora-relay/assets/`。修改 `aurora-proto`/`aurora-web-core` 后必须重建 WASM 再构建 relay。
 - Web 信任边界：页面与 WASM 由 relay 同源提供，被攻陷的 relay 可以篡改 JS/WASM 或返回恶意页面。浏览器内 Noise 能防止 relay 解密数据，但不能防止 relay 主动投毒前端代码；正式部署应使用受控静态资源与 TLS 反向代理。
 
@@ -295,7 +295,7 @@ E:\Codex\2026-11-28\f-codex\outputs\aurora-gui-share.png
 - `/`、`/admin`：管理员登录与在线客户端控制台，3 秒轮询受保护快照；已在 Chromium/In-app Browser 真实验证登录、host/controller、完整会话码、接管按钮与从 `/admin` 进入 `/app` 的完整远控链路。
 - `/app`：同源浏览器 controller；已在 Edge 与 Firefox 161.0.1 上收到真实 `1600×900` JPEG 帧，Edge 额外验证鼠标移动、左键 down/up、Shift down/up 与 35 秒静置心跳。
 - 两个独立 Edge 实例同时打开控制台、两个 host + 桌面/浏览器两个 controller 并行会话已实测，`/api/status` 记录 `rooms=2, hosts=2, controllers=2`。
-- 浏览器客户端与桌面客户端互不影响；同一 host 同时只允许 1 个 controller，不支持同一 host 多 controller。
+- 更新 host 和 relay 后，每个房间可容纳 1 个控制端与最多 3 个观看端。各连接独立加密、排队和调节画质。
 
 ## 12. 性能与边界
 

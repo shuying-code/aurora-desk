@@ -60,7 +60,9 @@
 
 `RelayError` 无内部标签：单元变体序列化为字符串，`Protocol(String)` 序列化为 `{"protocol":"..."}`。错误必须放在独立的 `error` 字段，不能与 `RelayServerMessage` 共用 `type` 标签。该结构已由 `relay_error_frames_are_valid_json_without_duplicate_keys` 测试覆盖，断言每条消息只有一个 `type` 键并可往返解析。
 
-房间规则：1 个 host + 1 个 controller。`create` 建立 host 房间；第二个 `create` 同一码必须冲突；`join` 必须在 host 已存在且 controller 位为空时成功。`leave` 或断线后释放对应席位；host 离开会移除房间并通知 controller，controller 离开会保留房间并通知 host。
+旧房间规则：1 个 host + 1 个 controller。`create` 建立 host 房间；第二个 `create` 同一码必须冲突；`join` 必须在 host 已存在且 controller 位为空时成功。`leave` 或断线后释放对应席位；host 离开会移除房间并通知 controller，controller 离开会保留房间并通知 host。
+
+新版 host 以 create_shared 注册房间，并使用随机 32 字节令牌和 attach_host 挂接最多 4 条独立通道。join 结构保持一致，按可用席位顺序配对。第 0 席位可控制，其余席位只读。每个席位单独协商 Noise 密钥，退出后重新挂接该席位。新版 host 连到旧版 relay 时回退到 create。
 
 relay 已执行房间 12 小时寿命与“无 controller 时 10 分钟空闲”清理，清理任务每 30 秒运行一次。relay 还限制总房间数（默认 512，可由 `AURORA_MAX_ROOMS` 覆盖）和每连接消息速率。
 
@@ -432,7 +434,7 @@ relay 当前限制：
 - 浏览器 controller 必须处理的 host 消息：`Welcome`、`FrameChunk`、`FrameRect`、`Pong`、`Notice`、`Bye`；`P2pAccept/P2pReject/P2pStatus/P2pHeartbeat` 当前忽略。
 - 已实测：Edge/Chromium 与 Firefox 161.0.1 均能打开 `/app`，WASM 自检哈希一致，并收到真实 `1600×900` JPEG 帧（Firefox `169377` 字节、`frames=7`；Edge `169403` 字节、`frames>0`）。
 - Safari 未实机验收，当前不作兼容性承诺；`app.html` 不得写“Safari 可用”。
-- 同一 host 同时只允许 1 个 controller。桌面客户端与浏览器客户端可连接不同 host 组成两个独立会话并行运行。
+- 同一 host 可容纳 1 个控制端与最多 3 个只读观看端，桌面与浏览器客户端可混合连接。
 - 浏览器一期只支持 relay 数据面：无 P2P、无剪贴板、无文件传输、无显示器选择（默认 `monitors[0]`）。
 - WASM 与 JS 无法像 Rust 的 `Zeroizing` 一样保证内存清零；密码输入框在握手后清空，但不能把浏览器内存清零宣传成与桌面实现同等级别。
 

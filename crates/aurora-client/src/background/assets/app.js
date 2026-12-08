@@ -297,7 +297,7 @@
     $("frame-meta").textContent = controller.frame_width
       ? `${controller.frame_width} × ${controller.frame_height} · ${(controller.fps || 0).toFixed(1)} fps`
       : "等待首帧…";
-    $("frame-bytes").textContent = `JPEG ${Math.round((controller.jpeg_bytes || 0) / 1024)} KiB`;
+    $("frame-bytes").textContent = `视频 ${Math.round((controller.jpeg_bytes || 0) / 1024)} KiB`;
 
     const monitors = controller.monitors || [];
     const wrap = $("monitor-wrap");
@@ -761,7 +761,7 @@
     state.lastFrameSeq = seq;
     $("canvas-empty").hidden = true;
     $("frame-meta").textContent = `${bitmap.width} × ${bitmap.height} · ${(state.snapshot?.controller?.fps || 0).toFixed(1)} fps`;
-    $("frame-bytes").textContent = `JPEG ${Math.round(bytes / 1024)} KiB`;
+    $("frame-bytes").textContent = `视频 ${Math.round(bytes / 1024)} KiB`;
   }
 
   async function pollLoop() {

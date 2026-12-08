@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 
 use aurora_proto::{
-    decode_host, derive_psk, encode_control, normalize_code, AssembledFrame, ControlMessage,
+    decode_host, derive_psk, encode_control, normalize_code, AssembledFrame, Codec, ControlMessage,
     FrameAssembler, FrameGate, HostInfo, HostMessage, KeyEvent, MouseButton, MouseEventKind,
     NoiseInitiator, QualityUpdate, SecureSession, MAX_CONTROL_MESSAGE, NOISE_PARAMS,
     PROTOCOL_VERSION,
@@ -217,6 +217,16 @@ pub unsafe extern "C" fn aurora_seal_hello(
             },
         )
     })
+}
+
+#[no_mangle]
+pub extern "C" fn aurora_protocol_version() -> u16 {
+    PROTOCOL_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn aurora_request_jpeg() -> i32 {
+    with_session(|session| seal_control(session, &ControlMessage::SetVideoCodec(Codec::Jpeg)))
 }
 
 #[no_mangle]
@@ -463,7 +473,7 @@ fn frame_value(frame: &AssembledFrame, frames: u64, total_bytes: u64) -> Value {
         "kind": "frame",
         "seq": frame.seq,
         "monitor_id": frame.monitor_id,
-        "codec": "jpeg",
+        "codec": match frame.codec { Codec::Jpeg => "jpeg", Codec::H264 => "h264" },
         "width": frame.width,
         "height": frame.height,
         "frame_width": frame.rect.map_or(frame.width, |rect| rect.frame_width),
@@ -473,7 +483,8 @@ fn frame_value(frame: &AssembledFrame, frames: u64, total_bytes: u64) -> Value {
         "timestamp_ms": frame.timestamp_ms,
         "keyframe": frame.keyframe,
         "jpeg_bytes": frame.data.len(),
-        "jpeg_base64": STANDARD.encode(&frame.data),
+        "jpeg_base64": (frame.codec == Codec::Jpeg).then(|| STANDARD.encode(&frame.data)),
+        "h264_base64": (frame.codec == Codec::H264).then(|| STANDARD.encode(&frame.data)),
         "frames": frames,
         "total_frame_bytes": total_bytes,
     })

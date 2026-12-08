@@ -166,7 +166,7 @@ aurora-host --relay wss://desk.example.com --password-file <密码文件> `
 - 从管理员页面发起远控时，host 配对密码通过同标签页的 `sessionStorage` 一次性交接给 `/app`，60 秒内有效且读取后立即删除；不会进入 URL、referrer 或 relay JSON。
 - 密码只在浏览器内进入 WASM 的 Argon2id，不进 relay JSON；relay 只看到 Noise 密文。
 - 页面和 WASM 由 relay 同源提供，被攻陷的 relay 可以返回恶意 JS/WASM；Noise 保护传输内容，但不能阻止前端代码投毒。生产部署应限制 relay 主机访问、使用 HTTPS、保护发布产物。
-- 浏览器当前只支持 relay 数据面，不支持 P2P、剪贴板、文件传输和显示器选择；同一 host 仍只允许 1 个 controller。桌面客户端与浏览器客户端可连接不同 host 并行使用。
+- 浏览器当前只支持 relay 数据面，不支持 P2P、剪贴板、文件传输和显示器选择；使用更新后的 host 和 relay 时，同一会话最多 4 个客户端同时连接，其中 1 个可控制，其他只读观看。桌面和浏览器客户端可以混用。
 - 已实测 Chromium（Chrome/Edge）与 Firefox 161.0.1；Safari 未实机验收。不要宣传未验证的浏览器兼容性。
 
 WASM 资源已随仓库提供，正常部署直接用 `cargo build -p aurora-relay --release --offline` 即可。修改 `aurora-proto`/`aurora-web-core` 后必须先重建 WASM：
