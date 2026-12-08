@@ -56,13 +56,13 @@ jobs:
               ghcr_token="$(
                 curl -fsS -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
                   "https://ghcr.io/token?scope=repository:${REPO_LOWER}/aurora-relay:pull" \
-                  2>/dev/null || true | jq -r '.token // empty' 2>/dev/null || true
+                  2>/dev/null | jq -r '.token // empty' 2>/dev/null || true
               )"
               if [ -n "${ghcr_token:-}" ]; then
                 curl -fsS \
                   -H "Authorization: Bearer ${ghcr_token}" \
                   "https://ghcr.io/v2/${REPO_LOWER}/aurora-relay/tags/list" \
-                  2>/dev/null || true | jq -r '.tags[]? // empty' 2>/dev/null || true
+                  2>/dev/null | jq -r '.tags[]? // empty' 2>/dev/null || true
               fi
             } | grep -E '^v[0-9]+(\.[0-9]+)+$' | sort -uV || true
           )"
