@@ -1,0 +1,45 @@
+use anyhow::Result;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn check_host_access(allow_input: bool) -> Result<()> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+    }
+
+    // These APIs query the calling process. Requesting access lets macOS show
+    // its system prompt when the user starts sharing.
+    if !unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
+        anyhow::bail!("请在「系统设置 → 隐私与安全性 → 屏幕录制」授权，然后重启 Aurora Desk");
+    }
+    if allow_input && !unsafe { AXIsProcessTrusted() } {
+        anyhow::bail!(
+            "请在「系统设置 → 隐私与安全性 → 辅助功能」授权，或关闭「允许远程键鼠」仅共享屏幕"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_host_access(allow_input: bool) -> Result<()> {
+    let wayland = std::env::var("XDG_SESSION_TYPE")
+        .is_ok_and(|session| session.eq_ignore_ascii_case("wayland"))
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
+    if wayland && allow_input {
+        anyhow::bail!("Wayland 会话暂不支持远程键鼠。请登录 X11 会话，或关闭「允许远程键鼠」");
+    }
+    if !wayland && std::env::var_os("DISPLAY").is_none_or(|value| value.is_empty()) {
+        anyhow::bail!("未找到 X11 显示器（DISPLAY）。请在图形桌面会话中启动 Aurora Desk");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn check_host_access(_allow_input: bool) -> Result<()> {
+    Ok(())
+}

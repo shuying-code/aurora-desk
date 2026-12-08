@@ -105,7 +105,7 @@ cargo fmt --all -- --check
 
 - `xcap`/`enigo` 代码路径存在。
 - 没有 macOS 实机采集、注入或 GUI 验证。
-- 没有屏幕录制/辅助功能授权的自动引导。
+- 启动共享时检查屏幕录制权限，缺少时向系统发起授权请求。启用键鼠还会检查辅助功能权限。仅共享屏幕时可关闭「允许远程键鼠」，CLI 对应 `--no-input`。
 - 受保护内容、DRM 窗口可能无法采集。
 - 输入注入受辅助功能授权与安全输入限制。
 
@@ -127,13 +127,13 @@ cargo build --workspace --release --target aarch64-apple-darwin
 
 - `xcap` 代码路径存在，理论上可枚举/采集 X11 显示器。
 - `enigo` 代码路径存在，理论上可通过 XTest 注入。
-- 需要可访问的 `DISPLAY` 和桌面会话。
+- 需要可访问的 `DISPLAY` 和桌面会话。键鼠坐标映射回 X11 屏幕像素；macOS 使用 Quartz 桌面点坐标。
 - 当前没有 Linux 实机记录。
 
 ### Wayland
 
 - 屏幕采集通常依赖 xdg-desktop-portal ScreenCast，需要用户授权。
-- 输入注入受合成器安全策略限制，很多环境不允许全局注入。
+- 当前键鼠后端使用 X11。Wayland 中启用远程键鼠会在注册会话前提示切换到 X11。仅看画面仍取决于当前桌面环境的采集能力。
 - 当前没有 portal 适配代码，也没有 Wayland 实机记录。
 
 ### 构建依赖示例

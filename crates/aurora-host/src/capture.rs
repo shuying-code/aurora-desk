@@ -27,10 +27,12 @@ pub fn host_info(device_name: &str) -> Result<(HostInfo, Vec<CaptureTarget>)> {
             height: monitor.height().context("读取显示器高度失败")?,
             scale_factor: monitor.scale_factor().unwrap_or(1.0),
         };
-        let name = monitor
-            .friendly_name()
-            .or_else(|_| monitor.name())
-            .unwrap_or_else(|_| format!("Monitor {}", info.id));
+        // macOS friendly_name uses AppKit, but host_info runs on a worker thread.
+        #[cfg(target_os = "macos")]
+        let name = monitor.name();
+        #[cfg(not(target_os = "macos"))]
+        let name = monitor.friendly_name().or_else(|_| monitor.name());
+        let name = name.unwrap_or_else(|_| format!("Monitor {}", info.id));
         targets.push(CaptureTarget {
             monitor: info,
             primary,
@@ -253,13 +255,8 @@ pub fn encode_raw_jpeg(pixels: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Maps normalized coordinates inside the *captured frame* to the logical
-/// desktop coordinate space expected by `enigo`.
-///
-/// The frame may be downscaled before JPEG encoding, so its aspect ratio must
-/// match the monitor's aspect ratio rather than its pixel size. `enigo` on
-/// Windows uses logical pixels (`physical / scale_factor`), while `xcap`
-/// reports physical monitor bounds; this function performs that conversion.
+/// Maps a normalized position in the captured frame to the host desktop
+/// coordinates used by enigo. A downscaled JPEG keeps the same mapping.
 pub fn map_to_screen(
     monitor: &MonitorInfo,
     frame_width: u32,
@@ -283,20 +280,30 @@ pub fn map_to_screen(
             );
         }
     }
+    map_to_input_bounds(monitor, x, y, std::env::consts::OS)
+}
+
+fn map_to_input_bounds(monitor: &MonitorInfo, x: f64, y: f64, os: &str) -> (i32, i32) {
     let scale = if monitor.scale_factor.is_finite() && monitor.scale_factor > 0.0 {
         monitor.scale_factor as f64
     } else {
         1.0
     };
-    let logical_width = (monitor.width as f64 / scale).round().max(1.0) as i32;
-    let logical_height = (monitor.height as f64 / scale).round().max(1.0) as i32;
-    let logical_x = (monitor.x as f64 / scale).round() as i32;
-    let logical_y = (monitor.y as f64 / scale).round() as i32;
-    let nx = x.clamp(0.0, 1.0);
-    let ny = y.clamp(0.0, 1.0);
-    let px = (nx * (logical_width - 1) as f64).round() as i32;
-    let py = (ny * (logical_height - 1) as f64).round() as i32;
-    (logical_x.saturating_add(px), logical_y.saturating_add(py))
+    let factor = match os {
+        // xcap reports physical bounds and the Windows host injects in logical pixels.
+        "windows" => scale.recip(),
+        // xcap divides RandR bounds by Xft DPI, while XTest uses X server pixels.
+        "linux" => scale,
+        // xcap and Quartz mouse events both use desktop points on macOS.
+        _ => 1.0,
+    };
+    let width = (monitor.width as f64 * factor).round().max(1.0) as i32;
+    let height = (monitor.height as f64 * factor).round().max(1.0) as i32;
+    let origin_x = (monitor.x as f64 * factor).round() as i32;
+    let origin_y = (monitor.y as f64 * factor).round() as i32;
+    let px = (x.clamp(0.0, 1.0) * (width - 1) as f64).round() as i32;
+    let py = (y.clamp(0.0, 1.0) * (height - 1) as f64).round() as i32;
+    (origin_x.saturating_add(px), origin_y.saturating_add(py))
 }
 
 #[cfg(test)]
@@ -326,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn coordinate_mapping_uses_logical_pixels() {
+    fn windows_coordinates_use_logical_pixels() {
         let monitor = MonitorInfo {
             id: 2,
             x: 0,
@@ -335,8 +342,36 @@ mod tests {
             height: 2160,
             scale_factor: 1.5,
         };
-        assert_eq!(map_to_screen(&monitor, 1280, 720, 0.96, 0.93), (2457, 1338));
-        assert_eq!(map_to_screen(&monitor, 1280, 720, 1.0, 1.0), (2559, 1439));
+        assert_eq!(
+            map_to_input_bounds(&monitor, 0.96, 0.93, "windows"),
+            (2457, 1338)
+        );
+        assert_eq!(
+            map_to_input_bounds(&monitor, 1.0, 1.0, "windows"),
+            (2559, 1439)
+        );
+    }
+
+    #[test]
+    fn macos_and_x11_use_the_desktop_bounds_expected_by_their_input_backend() {
+        let monitor = MonitorInfo {
+            id: 2,
+            x: -1280,
+            y: 80,
+            width: 1280,
+            height: 720,
+            scale_factor: 1.5,
+        };
+        assert_eq!(
+            map_to_input_bounds(&monitor, 0.0, 0.0, "macos"),
+            (-1280, 80)
+        );
+        assert_eq!(map_to_input_bounds(&monitor, 1.0, 1.0, "macos"), (-1, 799));
+        assert_eq!(
+            map_to_input_bounds(&monitor, 0.0, 0.0, "linux"),
+            (-1920, 120)
+        );
+        assert_eq!(map_to_input_bounds(&monitor, 1.0, 1.0, "linux"), (-1, 1199));
     }
 
     #[test]

@@ -2,10 +2,7 @@ use anyhow::{bail, Result};
 use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
-/// Windows delivers wheel input in 120-unit notches. Trackpads and high
-/// resolution wheels can legitimately send larger deltas, so allow a generous
-/// range while rejecting values that would otherwise turn one event into
-/// thousands of injected scroll steps.
+/// Controller wheel deltas are scroll steps. Bound the amount of work per event.
 const MAX_WHEEL_DELTA: i32 = 2_400;
 
 pub struct InputInjector {
@@ -15,8 +12,11 @@ pub struct InputInjector {
 
 impl InputInjector {
     pub fn new(enabled: bool) -> Result<Self> {
-        let enigo = Enigo::new(&Settings::default())
-            .map_err(|err| anyhow::anyhow!("无法初始化输入注入: {err:?}"))?;
+        let enigo = Enigo::new(&Settings {
+            open_prompt_to_get_permissions: false,
+            ..Settings::default()
+        })
+        .map_err(|err| anyhow::anyhow!("无法初始化输入注入: {err:?}"))?;
         Ok(Self { enigo, enabled })
     }
 
@@ -116,7 +116,7 @@ fn parse_key(code: &str) -> Result<Key> {
         "Escape" => Key::Escape,
         "Tab" => Key::Tab,
         "Backspace" => Key::Backspace,
-        "Enter" => Key::Return,
+        "Enter" | "NumpadEnter" => Key::Return,
         "Insert" => {
             #[cfg(target_os = "macos")]
             {
@@ -133,17 +133,17 @@ fn parse_key(code: &str) -> Result<Key> {
         "PageUp" => Key::PageUp,
         "PageDown" => Key::PageDown,
         "Space" => Key::Space,
-        "Minus" => Key::Other(0xBD),
-        "Equal" => Key::Other(0xBB),
-        "BracketLeft" => Key::Other(0xDB),
-        "BracketRight" => Key::Other(0xDD),
-        "Backslash" => Key::Other(0xDC),
-        "Semicolon" => Key::Other(0xBA),
-        "Quote" => Key::Other(0xDE),
-        "Comma" => Key::Other(0xBC),
-        "Period" => Key::Other(0xBE),
-        "Slash" => Key::Other(0xBF),
-        "Backquote" => Key::Other(0xC0),
+        "Minus" => punctuation_key('-', 0xBD, 0x1B),
+        "Equal" => punctuation_key('=', 0xBB, 0x18),
+        "BracketLeft" => punctuation_key('[', 0xDB, 0x21),
+        "BracketRight" => punctuation_key(']', 0xDD, 0x1E),
+        "Backslash" => punctuation_key('\\', 0xDC, 0x2A),
+        "Semicolon" => punctuation_key(';', 0xBA, 0x29),
+        "Quote" => punctuation_key('\'', 0xDE, 0x27),
+        "Comma" => punctuation_key(',', 0xBC, 0x2B),
+        "Period" => punctuation_key('.', 0xBE, 0x2F),
+        "Slash" => punctuation_key('/', 0xBF, 0x2C),
+        "Backquote" => punctuation_key('`', 0xC0, 0x32),
         "ControlLeft" | "ControlRight" => Key::Control,
         "ShiftLeft" | "ShiftRight" => Key::Shift,
         "AltLeft" | "AltRight" => Key::Alt,
@@ -188,6 +188,9 @@ fn parse_key(code: &str) -> Result<Key> {
                     _ => bail!("不支持的功能键 {code}"),
                 }
             } else if let Some(hex) = code.strip_prefix("Virtual") {
+                if !cfg!(windows) {
+                    bail!("Virtual 键码仅用于 Windows 被控端");
+                }
                 let value =
                     u16::from_str_radix(hex, 16).map_err(|_| anyhow::anyhow!("无效虚拟键码"))?;
                 if value == 0 || value > 0xFF {
@@ -200,6 +203,14 @@ fn parse_key(code: &str) -> Result<Key> {
         }
     };
     Ok(key)
+}
+
+fn punctuation_key(character: char, windows_vk: u32, macos_keycode: u32) -> Key {
+    match std::env::consts::OS {
+        "windows" => Key::Other(windows_vk),
+        "macos" => Key::Other(macos_keycode),
+        _ => Key::Unicode(character),
+    }
 }
 
 #[cfg(test)]
@@ -218,6 +229,21 @@ mod tests {
         assert!(parse_key("DigitA").is_err());
         assert!(parse_key("Copy").is_err());
         assert!(parse_key("").is_err());
+    }
+
+    #[test]
+    fn punctuation_uses_the_host_platform_key_codes() {
+        let (slash, quote) = match std::env::consts::OS {
+            "windows" => (Key::Other(0xBF), Key::Other(0xDE)),
+            "macos" => (Key::Other(0x2C), Key::Other(0x27)),
+            _ => (Key::Unicode('/'), Key::Unicode('\'')),
+        };
+        assert_eq!(parse_key("Slash").unwrap(), slash);
+        assert_eq!(parse_key("Quote").unwrap(), quote);
+        assert_eq!(
+            parse_key("Virtual41").ok(),
+            cfg!(windows).then_some(Key::Other(0x41))
+        );
     }
 
     #[test]

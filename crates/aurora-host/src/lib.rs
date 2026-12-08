@@ -1,6 +1,7 @@
 pub mod capture;
 mod dirty;
 pub mod input;
+mod platform;
 mod video;
 
 use std::{
@@ -197,6 +198,7 @@ impl HostSession {
 
     pub fn start_on(runtime: &tokio::runtime::Handle, config: HostConfig) -> Result<Self> {
         config.validate()?;
+        platform::check_host_access(config.allow_input)?;
         let code = config.effective_code();
         let password = Zeroizing::new(config.effective_password());
         let (status_tx, status) = watch::channel(HostStatus::Starting);
@@ -286,12 +288,17 @@ async fn serve_once(
     status: &watch::Sender<HostStatus>,
     attempt: &mut u32,
 ) -> Result<()> {
-    let (mut host_info, targets) = tokio::task::spawn_blocking({
+    let (mut host_info, targets, injector) = tokio::task::spawn_blocking({
         let device_name = config.device_name.clone();
-        move || host_info(&device_name)
+        let allow_input = config.allow_input;
+        move || -> Result<_> {
+            let (host, targets) = host_info(&device_name)?;
+            let injector = allow_input.then(|| InputInjector::new(true)).transpose()?;
+            Ok((host, targets, injector))
+        }
     })
     .await
-    .context("采集初始化任务失败")??;
+    .context("被控端初始化任务失败")??;
     if targets.is_empty() {
         bail!("没有可共享的显示器");
     }
@@ -368,7 +375,7 @@ async fn serve_once(
             target_fps: config.target_fps.clamp(1, 30),
             monitor_id: None,
         },
-        allow_input: config.allow_input,
+        injector,
         allow_clipboard: config.allow_clipboard,
     };
     let p2p_server = config.p2p_endpoint()?;
@@ -390,7 +397,7 @@ struct SharedState {
     targets: Vec<CaptureTarget>,
     target: CaptureTarget,
     quality: QualityUpdate,
-    allow_input: bool,
+    injector: Option<InputInjector>,
     allow_clipboard: bool,
 }
 
@@ -598,12 +605,6 @@ async fn stream_loop(
     file_share_dir: Option<PathBuf>,
     file_receive_quota_bytes: Option<u64>,
 ) -> Result<()> {
-    let mut injector = {
-        let allow = state.allow_input;
-        tokio::task::spawn_blocking(move || InputInjector::new(allow))
-            .await
-            .context("输入初始化任务失败")??
-    };
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
     let (settings_tx, settings_rx) = watch::channel(state.quality.clone());
     let (nudge_tx, nudge_rx) = watch::channel(());
@@ -821,7 +822,7 @@ async fn stream_loop(
                         });
                     }
                     ControlMessage::PointerMove { monitor_id, x, y } => {
-                        if state.allow_input {
+                        if let Some(injector) = state.injector.as_mut() {
                             let target = state
                                 .targets
                                 .iter()
@@ -830,7 +831,6 @@ async fn stream_loop(
                                 warn!(monitor_id, "pointer rejected: non-finite coordinate");
                             } else if let Some(target) = target {
                                 let (px, py) = map_to_screen(&target.monitor, 0, 0, x, y);
-                                let injector = &mut injector;
                                 let result =
                                     tokio::task::block_in_place(|| injector.pointer(px, py));
                                 if let Err(err) = result {
@@ -847,7 +847,7 @@ async fn stream_loop(
                         }
                     }
                     ControlMessage::MouseButton { button, action } => {
-                        if state.allow_input {
+                        if let Some(injector) = state.injector.as_mut() {
                             let result = tokio::task::block_in_place(|| injector.button(button, action));
                             if let Err(err) = result {
                                 warn!(error = %err, "button injection failed");
@@ -860,7 +860,7 @@ async fn stream_loop(
                         }
                     }
                     ControlMessage::Wheel { horizontal, vertical } => {
-                        if state.allow_input {
+                        if let Some(injector) = state.injector.as_mut() {
                             let result = tokio::task::block_in_place(|| injector.wheel(horizontal, vertical));
                             if let Err(err) = result {
                                 warn!(error = %err, "wheel injection failed");
@@ -873,7 +873,7 @@ async fn stream_loop(
                         }
                     }
                     ControlMessage::Key(event) => {
-                        if state.allow_input {
+                        if let Some(injector) = state.injector.as_mut() {
                             let result = tokio::task::block_in_place(|| injector.key(&event));
                             if let Err(err) = result {
                                 warn!(error = %err, "key injection failed");

@@ -271,7 +271,7 @@ impl AuroraApp {
                 HostStatus::Starting => "正在启动被控端…".into(),
                 HostStatus::WaitingPeer { .. } => "被控端已就绪，正在等待主控端连接。".into(),
                 HostStatus::Connected { peer } => {
-                    format!("主控端 {peer} 已连接，屏幕与键鼠已授权。")
+                    format!("主控端 {peer} 已连接，正在共享屏幕。")
                 }
                 HostStatus::Error(error) => format!("被控端错误：{error}"),
                 HostStatus::Stopped => "被控端已停止。".into(),
@@ -320,6 +320,7 @@ impl AuroraApp {
             Err(error) => {
                 self.share_running = false;
                 self.share_message = format!("无法启动被控端：{error}");
+                self.host_status = Some(HostStatus::Error(error.to_string()));
             }
         }
     }
@@ -3907,13 +3908,13 @@ fn platform_notes() -> Vec<&'static str> {
         ]
     } else if cfg!(target_os = "macos") {
         vec![
-            "需在系统设置中授予屏幕录制与辅助功能权限",
-            "首次共享会触发系统授权弹窗",
+            "共享屏幕需要「屏幕录制」权限",
+            "开启远程键鼠还需要「辅助功能」权限",
         ]
     } else {
         vec![
-            "X11 可采集与注入；Wayland 需 portal 且注入受限",
-            "请确认桌面会话类型后再启用",
+            "远程键鼠需要从图形桌面登录到 X11 会话",
+            "Wayland 的屏幕采集取决于合成器",
         ]
     }
 }

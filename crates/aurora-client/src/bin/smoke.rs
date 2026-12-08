@@ -8,6 +8,7 @@ use aurora_client::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
     FileDirection, TransportStats,
 };
+#[cfg(windows)]
 use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
 
 #[cfg(windows)]
@@ -23,20 +24,10 @@ fn cursor_position() -> Result<(i32, i32), String> {
     Ok((point.x, point.y))
 }
 
-#[cfg(not(windows))]
-fn cursor_position() -> Result<(i32, i32), String> {
-    Ok((0, 0))
-}
-
 #[cfg(windows)]
 fn key_is_down(vk: i32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     ((unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000) != 0
-}
-
-#[cfg(not(windows))]
-fn key_is_down(_vk: i32) -> bool {
-    false
 }
 
 #[derive(Debug)]
@@ -56,6 +47,7 @@ struct Args {
     download: Option<String>,
     download_dir: PathBuf,
     hold: Option<Duration>,
+    frames_only: bool,
 }
 
 impl Args {
@@ -77,6 +69,7 @@ impl Args {
         let mut upload = None;
         let mut download = None;
         let mut hold = None;
+        let mut frames_only = false;
         let mut download_dir = std::env::var_os("AURORA_DOWNLOAD_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(aurora_file::default_download_dir);
@@ -90,6 +83,7 @@ impl Args {
                 "--password" => password = value("--password")?,
                 "--output" => output = PathBuf::from(value("--output")?),
                 "--reconnect" => reconnect = true,
+                "--frames-only" => frames_only = true,
                 "--marker" => marker = Some(PathBuf::from(value("--marker")?)),
                 "--quality" => {
                     quality = value("--quality")?
@@ -123,7 +117,7 @@ impl Args {
                 "-h" | "--help" => {
                     println!(
                         "aurora-smoke --relay URL --code CODE [--password PASSWORD] \
-                         [--output FILE] [--timeout SECS] [--reconnect] [--marker FILE] \
+                         [--output FILE] [--timeout SECS] [--frames-only] [--reconnect] [--marker FILE] \
                          [--quality 20-95] [--max-width PX] [--p2p IP:PORT] [--require-p2p]\n\
                          [--upload FILE] [--download NAME] [--download-dir DIR]\n\
                          也可通过 AURORA_RELAY / AURORA_CODE / AURORA_PASSWORD / AURORA_P2P / \
@@ -149,6 +143,9 @@ impl Args {
         {
             return Err("--require-p2p 需要同时提供 --p2p 或 AURORA_P2P".into());
         }
+        if !cfg!(windows) && !frames_only {
+            return Err("跨平台验收请加 --frames-only。默认键鼠检查需要主控端和被控端运行在同一个 Windows 桌面会话".into());
+        }
         Ok(Self {
             relay,
             code,
@@ -165,6 +162,7 @@ impl Args {
             download,
             download_dir,
             hold,
+            frames_only,
         })
     }
 }
@@ -191,7 +189,7 @@ async fn run() -> Result<(), String> {
         quality: args.quality,
         max_width: args.max_width,
         target_fps: 15,
-        input_enabled: true,
+        input_enabled: !args.frames_only,
         allow_clipboard: false,
         auto_reconnect: args.reconnect,
         download_dir: Some(args.download_dir.clone()),
@@ -200,6 +198,7 @@ async fn run() -> Result<(), String> {
     let mut session = ControllerSession::connect(&tokio::runtime::Handle::current(), config);
     let deadline = tokio::time::Instant::now() + args.timeout;
     let mut connected = false;
+    #[cfg(windows)]
     let mut monitor_info = None;
     let mut frame = None;
     let mut transport = TransportStats::default();
@@ -217,7 +216,10 @@ async fn run() -> Result<(), String> {
             }) => {
                 connected = true;
                 println!("connected host={host} os={os} monitors={}", monitors.len());
-                monitor_info = monitors.first().copied();
+                #[cfg(windows)]
+                {
+                    monitor_info = monitors.first().copied();
+                }
                 for monitor in &monitors {
                     println!(
                         "monitor id={} x={} y={} width={} height={} scale={}",
@@ -366,80 +368,11 @@ async fn run() -> Result<(), String> {
     }
     save_png(&args.output, &frame)?;
 
-    let before = cursor_position().unwrap_or_default();
-    let monitor = monitor_info.ok_or_else(|| "未收到显示器信息".to_string())?;
-    let (target_x, target_y) = pick_target(frame.width, frame.height, &monitor, before);
-    session
-        .commands
-        .send(ControllerCommand::PointerMove {
-            monitor_id: frame.monitor_id,
-            x: target_x as f64 / frame.width.max(1) as f64,
-            y: target_y as f64 / frame.height.max(1) as f64,
-        })
-        .await
-        .map_err(|_| "发送鼠标移动失败".to_string())?;
-    barrier(&mut session).await?;
-    let after_pointer = cursor_position().unwrap_or_default();
-
-    session
-        .commands
-        .send(ControllerCommand::MouseButton {
-            button: MouseButton::Left,
-            action: MouseEventKind::Up,
-        })
-        .await
-        .map_err(|_| "发送鼠标按键失败".to_string())?;
-    barrier(&mut session).await?;
-
-    session
-        .commands
-        .send(ControllerCommand::Key(KeyEvent::Down {
-            key: "ShiftLeft".into(),
-        }))
-        .await
-        .map_err(|_| "发送按键按下失败".to_string())?;
-    barrier(&mut session).await?;
-    let key_injected = key_is_down(0x10);
-    session
-        .commands
-        .send(ControllerCommand::Key(KeyEvent::Up {
-            key: "ShiftLeft".into(),
-        }))
-        .await
-        .map_err(|_| "发送按键抬起失败".to_string())?;
-    barrier(&mut session).await?;
-    let key_released = !key_is_down(0x10);
-
-    session
-        .commands
-        .send(ControllerCommand::Key(KeyEvent::Down {
-            key: "ControlLeft".into(),
-        }))
-        .await
-        .map_err(|_| "发送 Ctrl 按下失败".to_string())?;
-    session
-        .commands
-        .send(ControllerCommand::Key(KeyEvent::Down {
-            key: "KeyC".into(),
-        }))
-        .await
-        .map_err(|_| "发送 C 按下失败".to_string())?;
-    barrier(&mut session).await?;
-    let ctrl_c_down = key_is_down(0x11) && key_is_down(0x43);
-    session
-        .commands
-        .send(ControllerCommand::Key(KeyEvent::Up { key: "KeyC".into() }))
-        .await
-        .map_err(|_| "发送 C 抬起失败".to_string())?;
-    session
-        .commands
-        .send(ControllerCommand::Key(KeyEvent::Up {
-            key: "ControlLeft".into(),
-        }))
-        .await
-        .map_err(|_| "发送 Ctrl 抬起失败".to_string())?;
-    barrier(&mut session).await?;
-    let ctrl_c_released = !key_is_down(0x11) && !key_is_down(0x43);
+    #[cfg(windows)]
+    if !args.frames_only {
+        let monitor = monitor_info.ok_or_else(|| "未收到显示器信息".to_string())?;
+        verify_local_input(&mut session, &frame, &monitor).await?;
+    }
 
     if let Some(upload_path) = args.upload.clone() {
         let expected_sha = aurora_file::hash_file(&upload_path)
@@ -508,16 +441,18 @@ async fn run() -> Result<(), String> {
         let mut step = 0_f64;
         let mut observed = Vec::new();
         while Instant::now() < hold_deadline {
-            step += 1.0;
-            session
-                .commands
-                .send(ControllerCommand::PointerMove {
-                    monitor_id,
-                    x: (0.50 + (step * 0.9).sin() * 0.04).clamp(0.0, 1.0),
-                    y: (0.50 + (step * 0.7).cos() * 0.04).clamp(0.0, 1.0),
-                })
-                .await
-                .map_err(|_| "hold 阶段发送鼠标移动失败".to_string())?;
+            if !args.frames_only {
+                step += 1.0;
+                session
+                    .commands
+                    .send(ControllerCommand::PointerMove {
+                        monitor_id,
+                        x: (0.50 + (step * 0.9).sin() * 0.04).clamp(0.0, 1.0),
+                        y: (0.50 + (step * 0.7).cos() * 0.04).clamp(0.0, 1.0),
+                    })
+                    .await
+                    .map_err(|_| "hold 阶段发送鼠标移动失败".to_string())?;
+            }
             while let Ok(event) = session.events.try_recv() {
                 match event {
                     ControllerEvent::Status(ControllerStatus::Stopped(reason))
@@ -555,8 +490,6 @@ async fn run() -> Result<(), String> {
 
     session.stop();
 
-    let after = cursor_position().unwrap_or_default();
-    let moved = before != after_pointer || after_pointer != before;
     println!("frame seq={}", frame.seq);
     println!("frame size={}x{}", frame.width, frame.height);
     println!("frame monitor={}", frame.monitor_id);
@@ -575,9 +508,97 @@ async fn run() -> Result<(), String> {
         transport.fallback_reason
     );
     println!("elapsed ms={}", started.elapsed().as_millis());
+    if args.frames_only {
+        println!("input skipped (--frames-only)");
+    }
+    println!("png={}", args.output.display());
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn verify_local_input(
+    session: &mut ControllerSession,
+    frame: &aurora_client::RemoteFrame,
+    monitor: &aurora_proto::MonitorInfo,
+) -> Result<(), String> {
+    let before = cursor_position()?;
+    let (target_x, target_y) = pick_target(frame.width, frame.height, monitor, before);
+    session
+        .commands
+        .send(ControllerCommand::PointerMove {
+            monitor_id: frame.monitor_id,
+            x: target_x as f64 / frame.width.max(1) as f64,
+            y: target_y as f64 / frame.height.max(1) as f64,
+        })
+        .await
+        .map_err(|_| "发送鼠标移动失败".to_string())?;
+    barrier(session).await?;
+    let after_pointer = cursor_position()?;
+
+    session
+        .commands
+        .send(ControllerCommand::MouseButton {
+            button: MouseButton::Left,
+            action: MouseEventKind::Up,
+        })
+        .await
+        .map_err(|_| "发送鼠标按键失败".to_string())?;
+    barrier(session).await?;
+
+    session
+        .commands
+        .send(ControllerCommand::Key(KeyEvent::Down {
+            key: "ShiftLeft".into(),
+        }))
+        .await
+        .map_err(|_| "发送按键按下失败".to_string())?;
+    barrier(session).await?;
+    let key_injected = key_is_down(0x10);
+    session
+        .commands
+        .send(ControllerCommand::Key(KeyEvent::Up {
+            key: "ShiftLeft".into(),
+        }))
+        .await
+        .map_err(|_| "发送按键抬起失败".to_string())?;
+    barrier(session).await?;
+    let key_released = !key_is_down(0x10);
+
+    session
+        .commands
+        .send(ControllerCommand::Key(KeyEvent::Down {
+            key: "ControlLeft".into(),
+        }))
+        .await
+        .map_err(|_| "发送 Ctrl 按下失败".to_string())?;
+    session
+        .commands
+        .send(ControllerCommand::Key(KeyEvent::Down {
+            key: "KeyC".into(),
+        }))
+        .await
+        .map_err(|_| "发送 C 按下失败".to_string())?;
+    barrier(session).await?;
+    let ctrl_c_down = key_is_down(0x11) && key_is_down(0x43);
+    session
+        .commands
+        .send(ControllerCommand::Key(KeyEvent::Up { key: "KeyC".into() }))
+        .await
+        .map_err(|_| "发送 C 抬起失败".to_string())?;
+    session
+        .commands
+        .send(ControllerCommand::Key(KeyEvent::Up {
+            key: "ControlLeft".into(),
+        }))
+        .await
+        .map_err(|_| "发送 Ctrl 抬起失败".to_string())?;
+    barrier(session).await?;
+    let ctrl_c_released = !key_is_down(0x11) && !key_is_down(0x43);
+
+    let moved = before != after_pointer;
     println!(
         "input cursor_before={before:?} cursor_after_pointer={after_pointer:?} \
-         cursor_after={after:?} moved={moved} \
+         moved={moved} \
          key_injected={key_injected} key_released={key_released} \
          ctrl_c_down={ctrl_c_down} ctrl_c_released={ctrl_c_released}"
     );
@@ -596,7 +617,6 @@ async fn run() -> Result<(), String> {
     if !ctrl_c_released {
         return Err("真实 Ctrl+C 组合键抬起未被本机接收".into());
     }
-    println!("png={}", args.output.display());
     Ok(())
 }
 
@@ -761,6 +781,7 @@ async fn wait_for_file_completion(
     }
 }
 
+#[cfg(windows)]
 fn pick_target(
     frame_width: u32,
     frame_height: u32,
@@ -787,6 +808,7 @@ fn pick_target(
     (frame_width / 2, frame_height / 2)
 }
 
+#[cfg(windows)]
 async fn barrier(session: &mut ControllerSession) -> Result<(), String> {
     session
         .commands

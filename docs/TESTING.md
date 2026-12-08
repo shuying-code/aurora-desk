@@ -176,7 +176,7 @@ cargo run -p aurora-client --bin aurora-smoke --offline -- `
 `aurora-smoke` 参数：
 
 ```text
---relay --code --password --output --timeout --reconnect --marker --quality --max-width --p2p --require-p2p --upload --download --download-dir
+--relay --code --password --output --timeout --frames-only --reconnect --marker --quality --max-width --p2p --require-p2p --upload --download --download-dir
 ```
 
 也支持环境变量 `AURORA_RELAY`、`AURORA_CODE`、`AURORA_PASSWORD`、`AURORA_P2P`、`AURORA_REQUIRE_P2P`、`AURORA_SMOKE_OUTPUT`、`AURORA_DOWNLOAD_DIR`。它会：
@@ -200,6 +200,10 @@ jpeg bytes=45215
 input cursor_before=(1340, 948) cursor_after_pointer=(410, 316) moved=true
 key_injected=true key_released=true ctrl_c_down=true ctrl_c_released=true
 ```
+
+跨机器或使用 macOS/Linux 主控端时，请加 `--frames-only`。该模式验证认证、真实帧解码及 PNG 输出，键鼠全程不发送。被控端关闭键鼠的共享也可用此模式验收。默认键鼠自检读取主控端本地的 Windows 光标和按键状态，仅适用于主控端与被控端同机同桌面运行。
+
+跨系统键鼠请在被控端打开一个空白编辑器，以客户端依次测试输入文本及标点、拖动选择、横纵滚轮和鼠标点击。分别记录正向和反向连接的结果，并在高 DPI 屏幕检查四角定位。
 
 ### 3.4 已验证的回环记录
 
