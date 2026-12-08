@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1
+# 发布用多架构镜像（linux/amd64 + linux/arm64）。
+# 与 docker/Dockerfile 的区别：不在这里编译 Rust。relay 二进制由 CI 的
+# linux-x64 / linux-arm64 任务编译好后解包到 docker/bins/<平台>/aurora-relay，
+# buildx 按 TARGETARCH 直接 COPY 进镜像，避免在 QEMU 模拟下重新编译整套
+# Rust 依赖（这是 docker 任务耗时 30~60 分钟的主因）。
+# 本地单架构构建请继续使用 docker/Dockerfile。
+
+FROM debian:bookworm-slim
+ARG TARGETARCH
+# CA 证书：relay 对上游不做 TLS，但容器内运维与监控探针通常需要 HTTPS。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN useradd --system --uid 10001 --home-dir /nonexistent aurora
+COPY docker/bins/${TARGETARCH}/aurora-relay /usr/local/bin/aurora-relay
+USER aurora
+# 容器内默认监听所有接口；生产建议只发布 8765 端口，不放行 UDP。
+ENV AURORA_BIND=0.0.0.0:8765
+EXPOSE 8765 8766/udp
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/8765 && printf "GET /health HTTP/1.0\r\n\r\n" >&3 && grep -qm1 "200" <&3'
+ENTRYPOINT ["aurora-relay"]

@@ -9,6 +9,22 @@ name: Release Build
 #   手机与 Android TV 盒子可安装）
 # - web：relay PWA/浏览器客户端 bundle（iOS Safari「添加到主屏幕」等）
 # - docker：aurora-relay 双架构镜像（linux/amd64 + linux/arm64）+ OCI 归档
+#
+# 提速策略（解决 “打包 1 小时还没完成” 的问题）：
+# - 全部编译任务启用 Swatinem/rust-cache，target/ 与 crates.io 缓存跨运行复用。
+#   仓库改动后的首次运行仍需全量编译（qemu 任务约 40~90 分钟），之后的重试 /
+#   再发布只有工作区自身 10 个 crate 需要重编，arm 任务可降到 10~25 分钟。
+#   注意：GitHub Actions 缓存总量上限 10GB，若观察到缓存互相挤占，可先去掉
+#   windows / macos 两个任务的 rust-cache（它们本来就是原生编译）。
+# - linux-arm64：公开仓库优先使用 GitHub 原生 ARM64 runner（ubuntu-24.04-arm，
+#   原生编译 ~10 分钟）；私有仓库自动回退到 x64 + QEMU 容器模拟。
+# - linux-arm64 / linux-armv7 的 QEMU 回退路径关闭 LTO、放宽 codegen-units，
+#   arm 产物体积略大、优化略降，换来数倍编译提速；windows/macos/x64 保持原 profile。
+# - docker 镜像不再在 buildx+qemu 里重编 relay，改为直接复用 linux-x64 /
+#   linux-arm64 任务编译好的二进制按 TARGETARCH 拼装（docker/Dockerfile.release）。
+# - android 改用预编译的 cargo-apk（cargo-binstall），失败时回退源码安装。
+# - armv7 / docker 标记 continue-on-error：即使它们超时或失败，其余产物照常发布，
+#   避免一个慢任务卡死整个 Release。
 
 on:
   workflow_dispatch:
@@ -28,6 +44,7 @@ env:
 jobs:
   version:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
     steps:
@@ -83,9 +100,11 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Rebuild WASM core for relay embedding
         shell: pwsh
         run: |
@@ -114,9 +133,11 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build universal binaries
         run: |
           set -euo pipefail
@@ -172,9 +193,11 @@ jobs:
 
   linux-x64:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build and package (amd64)
         run: bash scripts/ci-build-linux.sh aurora-desk-linux-x64
       - uses: actions/upload-artifact@v4
@@ -183,16 +206,37 @@ jobs:
           path: dist/aurora-desk-linux-x64.tar.gz
 
   linux-arm64:
-    runs-on: ubuntu-latest
+    # 公开仓库直接用 GitHub 原生 ARM64 runner（原生编译），私有仓库回退到
+    # x64 + QEMU 容器模拟。两条路径共用同一份 rust-cache（相同的
+    # aarch64-unknown-linux-gnu 目标产物可以互相复用）。
+    runs-on: ${{ github.event.repository.private && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 120
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - name: Set up QEMU
+      - name: Install Rust toolchain (native arm64 runner)
+        if: ${{ !github.event.repository.private }}
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
+      - name: Set up QEMU (fallback path)
+        if: ${{ github.event.repository.private }}
         uses: docker/setup-qemu-action@v3
-      - name: Build and package (arm64, qemu container)
+      - name: Build and package (arm64, native runner)
+        if: ${{ !github.event.repository.private }}
+        run: bash scripts/ci-build-linux.sh aurora-desk-linux-arm64
+      - name: Build and package (arm64, qemu container fallback)
+        if: ${{ github.event.repository.private }}
         run: |
+          # QEMU 模拟编译是 arm 任务耗时的大头；关闭 LTO、放宽 codegen-units
+          # 可数倍缩短模拟编译时间。挂载宿主机 ~/.cargo 与工作区 target 目录，
+          # 配合 Swatinem/rust-cache 实现跨运行增量复用。
           docker run --rm --platform linux/arm64 \
             -v "$GITHUB_WORKSPACE:/app" -w /app \
+            -v "$HOME/.cargo:/usr/local/cargo" \
+            -e CARGO_PROFILE_RELEASE_LTO=off \
+            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             rust:1.89-bookworm \
             bash scripts/ci-build-linux.sh aurora-desk-linux-arm64
       - uses: actions/upload-artifact@v4
@@ -201,16 +245,25 @@ jobs:
           path: dist/aurora-desk-linux-arm64.tar.gz
 
   linux-armv7:
+    # 没有原生 armv7 runner，只能 QEMU 模拟。continue-on-error 保证即使超时
+    # （老旧板卡场景）也不会卡死整个 Release，其余平台产物照常发布。
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 150
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Build and package (armv7, qemu container)
         run: |
           docker run --rm --platform linux/arm/v7 \
             -v "$GITHUB_WORKSPACE:/app" -w /app \
+            -v "$HOME/.cargo:/usr/local/cargo" \
+            -e CARGO_PROFILE_RELEASE_LTO=off \
+            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             rust:1.89-bookworm \
             bash scripts/ci-build-linux.sh aurora-desk-linux-armv7
       - uses: actions/upload-artifact@v4
@@ -220,6 +273,7 @@ jobs:
 
   android:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       # NDK r26 已在本机 scripts/build-android.ps1 + cargo-apk 0.10.0 验证可用。
       ANDROID_NDK_VERSION: "26.1.10909125"
@@ -234,6 +288,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
       - name: Install Android SDK, build tools and NDK
         uses: android-actions/setup-android@v3
         with:
@@ -254,8 +309,17 @@ jobs:
             echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/aarch64-linux-android23-clang"
             echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$TOOLCHAIN/armv7a-linux-androideabi23-clang"
           } >> "$GITHUB_ENV"
-      - name: Install cargo-apk
-        run: cargo install cargo-apk --version 0.10.0
+      - name: Install cargo-apk (prebuilt, fallback to source)
+        run: |
+          set -euo pipefail
+          # cargo-apk 源码安装每次要编译几分钟，优先用官方预编译二进制；
+          # 找不到对应版本时回退 cargo install（保证任务不因此失败）。
+          curl -fsSL \
+            "https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-unknown-linux-musl.tgz" \
+            -o /tmp/cargo-binstall.tgz
+          tar -xzf /tmp/cargo-binstall.tgz -C /tmp
+          /tmp/cargo-binstall -y cargo-apk@0.10.0 \
+            || cargo install cargo-apk --version 0.10.0
       - name: Prepare signing keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -313,6 +377,7 @@ jobs:
 
   web:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -334,13 +399,40 @@ jobs:
           path: dist/aurora-web-mobile.zip
 
   docker:
+    # 不再在 buildx + qemu 里重编 relay：直接复用 linux-x64 / linux-arm64
+    # 已编译好的 relay 二进制，按 TARGETARCH 拼装镜像（见 docker/Dockerfile.release），
+    # 两个架构的镜像组装只花几分钟。continue-on-error 防止 arm 任务失败时阻塞发布。
     runs-on: ubuntu-latest
-    needs: version
+    needs: [version, linux-x64, linux-arm64]
+    timeout-minutes: 30
+    continue-on-error: true
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+      - name: Download relay binaries (x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: aurora-linux-x64
+          path: linux-x64
+      - name: Download relay binaries (arm64)
+        uses: actions/download-artifact@v4
+        with:
+          name: aurora-linux-arm64
+          path: linux-arm64
+      - name: Assemble per-arch image context
+        run: |
+          set -euo pipefail
+          mkdir -p docker/bins/amd64 docker/bins/arm64
+          tar -xzf linux-x64/aurora-desk-linux-x64.tar.gz \
+            --strip-components=1 \
+            -C docker/bins/amd64 \
+            aurora-desk-linux-x64/aurora-relay
+          tar -xzf linux-arm64/aurora-desk-linux-arm64.tar.gz \
+            --strip-components=1 \
+            -C docker/bins/arm64 \
+            aurora-desk-linux-arm64/aurora-relay
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
@@ -362,8 +454,7 @@ jobs:
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: docker/Dockerfile
+          file: docker/Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
@@ -373,15 +464,14 @@ jobs:
         # 仅为发布归档导出 OCI 镜像，不重复推送。
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: docker/Dockerfile
+          file: docker/Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: false
-          outputs: type=oci,dest=/tmp/aurora-relay-image.tar
+          outputs: type=oci,dest=${{ github.workspace }}/aurora-relay-image.tar
       - uses: actions/upload-artifact@v4
         with:
           name: aurora-docker
-          path: /tmp/aurora-relay-image.tar
+          path: aurora-relay-image.tar
 
   release:
     needs:
@@ -397,6 +487,7 @@ jobs:
         docker,
       ]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:

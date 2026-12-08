@@ -28,8 +28,18 @@
 
 GitHub Actions 手工触发 `Release Build`，输入 tag，等待 10 个 job（
 windows / macos / linux-x64 / linux-arm64 / linux-armv7 / android / web / docker
-+ release）。arm 与 docker 多架构构建依赖 QEMU 容器，比 x64 job 慢，
-已设置更长 timeout。
++ release）。为控制总耗时（此前 arm QEMU 模拟编译可拖到 1 小时以上）：
+
+- 所有编译任务带 `Swatinem/rust-cache` 缓存；除代码改动后首次全量编译外，
+  重复打包只有工作区自身 crate 需要重编。
+- `linux-arm64` 在公开仓库上用 GitHub 原生 ARM64 runner（`ubuntu-24.04-arm`）
+  原生编译，私有仓库自动回退到 x64 + QEMU 容器（该回退路径关闭 LTO、放宽
+  codegen-units 换编译速度）。
+- `docker` 镜像不再在 buildx + QEMU 里重编 relay，改用
+  `linux-x64` / `linux-arm64` 已编译的 relay 二进制按架构拼装
+  （见 `docker/Dockerfile.release`）。
+- `linux-armv7` 仍是 QEMU 模拟并标记 `continue-on-error`，超时不影响其余
+  平台产物发布。
 
 ### 本机
 
