@@ -1,5 +1,5 @@
 pub mod capture;
-mod dirty;
+pub(crate) mod dirty;
 pub mod input;
 mod platform;
 mod video;
@@ -30,7 +30,8 @@ use aurora_proto::{
 };
 use bytes::Bytes;
 use capture::{
-    encode_raw_jpeg, host_info, map_to_screen, CaptureCache, CaptureTarget, SharedCapture,
+    delivery_size, downscale_region, encode_raw_jpeg, host_info, map_rect_to_delivery,
+    map_to_screen, CaptureCache, CaptureTarget, SharedCapture,
 };
 use dirty::{changed_region, rect_is_worth_encoding};
 use futures_util::{SinkExt, StreamExt};
@@ -1465,7 +1466,7 @@ fn capture_stage(
     };
     let runtime = tokio::runtime::Handle::current();
     let mut prev_raw = None;
-    let mut prev_delivery: Option<Arc<image::RgbaImage>> = None;
+    let mut prev_delivery_size: Option<(u32, u32)> = None;
     let mut monitor_id = initial_monitor_id;
     let mut partials_since_full: u32 = 0;
     let mut next_slot = Some(tokio::time::Instant::now());
@@ -1495,7 +1496,7 @@ fn capture_stage(
         if requested != monitor_id {
             monitor_id = requested;
             prev_raw = None;
-            prev_delivery = None;
+            prev_delivery_size = None;
             partials_since_full = 0;
         }
         let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
@@ -1511,30 +1512,63 @@ fn capture_stage(
                 continue;
             }
         };
-        // Identical full-resolution pixels can never produce a dirty tile, so
-        // idle screens skip the downscale and both diffs entirely.
-        let static_now = prev_raw.replace(sample.clone()).is_some_and(
-            |previous: Arc<capture::CapturedPixels>| {
-                Arc::ptr_eq(&previous, &sample) || previous.pixels == sample.pixels
-            },
-        );
+        let previous = prev_raw.replace(sample.clone());
         let keyframe_requested = partials_since_full >= KEYFRAME_MAX_PARTIALS
             || matches!(wake, CaptureWake::Keyframe | CaptureWake::Settings);
-        if static_now && !keyframe_requested {
-            continue;
-        }
-        let delivery = sample.delivery(quality.max_width);
-        let (delivery_width, delivery_height) = delivery.dimensions();
-        let canvas_changed = prev_delivery.as_ref().is_none_or(|previous| {
-            previous.width() != delivery_width || previous.height() != delivery_height
-        });
-        let rect = if codec == Codec::H264 || keyframe_requested || canvas_changed {
+        let full_width = sample.pixels.width();
+        let full_height = sample.pixels.height();
+        let (delivery_width, delivery_height) =
+            delivery_size(full_width, full_height, quality.max_width);
+        let canvas_changed = prev_delivery_size
+            .is_none_or(|(width, height)| width != delivery_width || height != delivery_height);
+        let full_frame = codec == Codec::H264 || keyframe_requested || canvas_changed;
+        // A full-resolution tile diff doubles as the idle-screen check: when no
+        // tile differs the frame is skipped before any downscale. When only a
+        // small region changed, only that region is downscaled and encoded, so
+        // cursor and typing updates no longer pay for a full-canvas resize.
+        let full_dirty = if full_frame {
             None
         } else {
-            match changed_region(prev_delivery.as_deref(), &delivery) {
-                None => continue,
-                Some(dirty) => {
-                    rect_is_worth_encoding(delivery_width, delivery_height, dirty).then_some(dirty)
+            match previous.as_ref() {
+                Some(previous) if !Arc::ptr_eq(previous, &sample) => {
+                    changed_region(Some(&previous.pixels), &sample.pixels)
+                }
+                _ => None,
+            }
+        };
+        let (delivery, rect) = if full_frame {
+            (sample.delivery(quality.max_width), None)
+        } else {
+            match full_dirty {
+                None => {
+                    let size_changed = previous.as_ref().is_some_and(|previous| {
+                        previous.pixels.dimensions() != sample.pixels.dimensions()
+                    });
+                    if previous.is_none() || size_changed {
+                        (sample.delivery(quality.max_width), None)
+                    } else {
+                        continue;
+                    }
+                }
+                Some(full_rect) => {
+                    let delivery_rect = map_rect_to_delivery(
+                        full_rect,
+                        full_width,
+                        full_height,
+                        delivery_width,
+                        delivery_height,
+                    );
+                    if !rect_is_worth_encoding(delivery_width, delivery_height, delivery_rect) {
+                        (sample.delivery(quality.max_width), None)
+                    } else {
+                        let (patch, patch_rect) = downscale_region(
+                            &sample.pixels,
+                            full_rect,
+                            delivery_width,
+                            delivery_height,
+                        );
+                        (Arc::new(patch), Some(patch_rect))
+                    }
                 }
             }
         };
@@ -1552,7 +1586,7 @@ fn capture_stage(
         {
             return;
         }
-        prev_delivery = Some(delivery);
+        prev_delivery_size = Some((delivery_width, delivery_height));
         partials_since_full = if rect.is_some() {
             partials_since_full.saturating_add(1)
         } else {
@@ -1562,9 +1596,9 @@ fn capture_stage(
 }
 
 /// Encode stage: JPEG-encodes the newest pending capture and pushes it into
-/// the session loop while honoring its backpressure permit. Partial updates
-/// are cropped to their rectangle first, so the encoder only ever compresses
-/// the pixels the controller is missing.
+/// the session loop while honoring its backpressure permit. The capture stage
+/// already cropped partial updates to their rectangle, so the encoder only
+/// ever compresses the pixels the controller is missing.
 fn encode_stage(
     mut pending: latest::Receiver<PendingEncode>,
     events: mpsc::Sender<CaptureEvent>,
@@ -1607,19 +1641,8 @@ fn encode_job(
     let (codec, width, height, data) = match hardware {
         Some((width, height, data, _)) => (Codec::H264, width, height, data),
         None => {
-            let cropped = rect.map(|rect| {
-                image::imageops::crop_imm(
-                    job.pixels.as_ref(),
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                )
-                .to_image()
-            });
-            let pixels = cropped.as_ref().unwrap_or(&job.pixels);
-            let data = Arc::new(encode_raw_jpeg(pixels, job.quality.quality)?);
-            (Codec::Jpeg, pixels.width(), pixels.height(), data)
+            let data = Arc::new(encode_raw_jpeg(&job.pixels, job.quality.quality)?);
+            (Codec::Jpeg, job.pixels.width(), job.pixels.height(), data)
         }
     };
     Ok(CapturedFrame {
@@ -2187,7 +2210,7 @@ mod tests {
                 assembled = Some(frame);
             }
         }
-        assert_eq!(assembled.unwrap().data, frame.data);
+        assert_eq!(assembled.unwrap().data.as_slice(), frame.data.as_slice());
     }
 
     #[test]
@@ -2236,7 +2259,7 @@ mod tests {
             }
         }
         let ready = assembled.unwrap();
-        assert_eq!(ready.data, frame.data);
+        assert_eq!(ready.data.as_slice(), frame.data.as_slice());
         assert_eq!(ready.width, 128);
         assert_eq!(ready.height, 128);
         assert_eq!(ready.rect, Some(rect));

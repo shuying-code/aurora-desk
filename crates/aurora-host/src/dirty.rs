@@ -10,8 +10,10 @@
 use aurora_proto::FrameRectInfo;
 use image::RgbaImage;
 
-/// Tile edge length in delivery-frame pixels. 64 is divisible by 8 (JPEG
-/// block size) and keeps cursor-sized changes down to one or a few tiles.
+/// Tile edge length in pixels. 64 is divisible by 8 (JPEG block size) and
+/// keeps cursor-sized changes down to one or a few tiles. The capture stage
+/// walks this grid at full resolution so a small change maps to a small
+/// delivery-frame patch instead of paying for a whole-canvas downscale.
 pub const DIRTY_TILE: u32 = 64;
 
 /// A partial update may cover at most this percentage of the canvas before a

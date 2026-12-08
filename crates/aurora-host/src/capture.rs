@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use aurora_proto::{HostInfo, MonitorInfo};
+use aurora_proto::{FrameRectInfo, HostInfo, MonitorInfo};
 use fast_image_resize::{
     images::{Image, ImageRef},
     FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
@@ -289,6 +289,79 @@ pub fn downscale(rgba: &RgbaImage, max_width: u32) -> (RgbaImage, u32, u32) {
     }
 }
 
+/// Maps a full-resolution, tile-aligned rectangle to delivery-frame
+/// coordinates. The scale is uniform per axis so the mapped box stays aligned
+/// with the downscaled canvas.
+pub fn map_rect_to_delivery(
+    rect: FrameRectInfo,
+    full_width: u32,
+    full_height: u32,
+    delivery_width: u32,
+    delivery_height: u32,
+) -> FrameRectInfo {
+    let sx = delivery_width as f64 / full_width as f64;
+    let sy = delivery_height as f64 / full_height as f64;
+    let x = (rect.x as f64 * sx).round() as u32;
+    let y = (rect.y as f64 * sy).round() as u32;
+    let x1 = ((rect.x + rect.width) as f64 * sx).round() as u32;
+    let y1 = ((rect.y + rect.height) as f64 * sy).round() as u32;
+    FrameRectInfo {
+        frame_width: delivery_width,
+        frame_height: delivery_height,
+        x,
+        y,
+        width: x1.saturating_sub(x).max(1),
+        height: y1.saturating_sub(y).max(1),
+    }
+}
+
+/// Downscales only the dirty region of a full-resolution capture to its
+/// delivery size. The crop is expanded by a small margin so the bilinear
+/// filter samples real neighbouring pixels instead of clamping at the region
+/// edge, which would otherwise leave a visible seam on the controller canvas.
+pub fn downscale_region(
+    full: &RgbaImage,
+    rect: FrameRectInfo,
+    delivery_width: u32,
+    delivery_height: u32,
+) -> (RgbaImage, FrameRectInfo) {
+    const MARGIN: u32 = 16;
+    let x0 = rect.x.saturating_sub(MARGIN);
+    let y0 = rect.y.saturating_sub(MARGIN);
+    let x1 = (rect.x + rect.width)
+        .saturating_add(MARGIN)
+        .min(full.width());
+    let y1 = (rect.y + rect.height)
+        .saturating_add(MARGIN)
+        .min(full.height());
+    let crop_width = x1 - x0;
+    let crop_height = y1 - y0;
+    let cropped = image::imageops::crop_imm(full, x0, y0, crop_width, crop_height).to_image();
+    let sx = delivery_width as f64 / full.width() as f64;
+    let sy = delivery_height as f64 / full.height() as f64;
+    let dx = (x0 as f64 * sx).round() as u32;
+    let dy = (y0 as f64 * sy).round() as u32;
+    let target_width = ((x1 as f64 * sx).round() as u32).saturating_sub(dx).max(1);
+    let target_height = ((y1 as f64 * sy).round() as u32).saturating_sub(dy).max(1);
+    let patch = resize_rgba(&cropped, target_width, target_height).unwrap_or_else(|| {
+        image::imageops::resize(
+            &cropped,
+            target_width,
+            target_height,
+            image::imageops::FilterType::Triangle,
+        )
+    });
+    let rect = FrameRectInfo {
+        frame_width: delivery_width,
+        frame_height: delivery_height,
+        x: dx,
+        y: dy,
+        width: patch.width(),
+        height: patch.height(),
+    };
+    (patch, rect)
+}
+
 /// SIMD downscale via `fast_image_resize` (bilinear convolution) used on the
 /// hot capture path; 4K captures reach delivery size several times faster
 /// than the `image` crate's scalar triangle filter.
@@ -487,5 +560,114 @@ mod tests {
         assert!(same
             .pixels()
             .all(|pixel| *pixel == Rgba([40, 120, 200, 255])));
+    }
+
+    #[test]
+    #[ignore = "manual micro-benchmark for the capture hot path"]
+    fn benchmark_hot_path() {
+        use std::time::Instant;
+        // Simulate a 4K capture downscaled to 1600x900, then JPEG-encoded.
+        let full = RgbaImage::from_pixel(3840, 2160, Rgba([120, 80, 40, 255]));
+        let mut noisy = full.clone();
+        for y in (0..2160).step_by(7) {
+            for x in (0..3840).step_by(7) {
+                noisy.put_pixel(x, y, Rgba([(x % 256) as u8, (y % 256) as u8, 200, 255]));
+            }
+        }
+        let rounds = 10;
+        let mut downscale_ms = 0_u128;
+        let mut region_ms = 0_u128;
+        let mut encode_ms = 0_u128;
+        let mut dirty_ms = 0_u128;
+        let mut delivery = None;
+        for _ in 0..rounds {
+            let t = Instant::now();
+            let d = downscale(&noisy, 1600).0;
+            downscale_ms += t.elapsed().as_millis();
+            delivery = Some(d);
+        }
+        let delivery = delivery.unwrap();
+        let cursor_rect = FrameRectInfo {
+            frame_width: 3840,
+            frame_height: 2160,
+            x: 1600,
+            y: 900,
+            width: 128,
+            height: 128,
+        };
+        for _ in 0..rounds {
+            let t = Instant::now();
+            let _ = downscale_region(&noisy, cursor_rect, 1600, 900);
+            region_ms += t.elapsed().as_millis();
+        }
+        for _ in 0..rounds {
+            let t = Instant::now();
+            let _ = encode_raw_jpeg(&delivery, 72).unwrap();
+            encode_ms += t.elapsed().as_millis();
+        }
+        let mut prev = delivery.clone();
+        for y in (0..900).step_by(3) {
+            for x in (0..1600).step_by(3) {
+                prev.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        for _ in 0..rounds {
+            let t = Instant::now();
+            let _ = super::super::dirty::changed_region(Some(&prev), &delivery);
+            dirty_ms += t.elapsed().as_millis();
+        }
+        println!(
+            "downscale 3840x2160->1600x900: {} ms/iter; region downscale (128x128): {} ms/iter; jpeg encode 1600x900 q72: {} ms/iter; dirty detect: {} ms/iter",
+            downscale_ms / rounds,
+            region_ms / rounds,
+            encode_ms / rounds,
+            dirty_ms / rounds
+        );
+    }
+
+    #[test]
+    fn map_rect_to_delivery_scales_each_axis() {
+        let rect = FrameRectInfo {
+            frame_width: 1280,
+            frame_height: 720,
+            x: 128,
+            y: 64,
+            width: 256,
+            height: 128,
+        };
+        let mapped = map_rect_to_delivery(rect, 1280, 720, 640, 360);
+        assert_eq!(
+            (
+                mapped.frame_width,
+                mapped.frame_height,
+                mapped.x,
+                mapped.y,
+                mapped.width,
+                mapped.height
+            ),
+            (640, 360, 64, 32, 128, 64)
+        );
+    }
+
+    #[test]
+    fn downscale_region_crops_with_margin_and_preserves_content() {
+        let full = RgbaImage::from_pixel(1280, 720, Rgba([10, 20, 30, 255]));
+        let rect = FrameRectInfo {
+            frame_width: 1280,
+            frame_height: 720,
+            x: 128,
+            y: 64,
+            width: 256,
+            height: 128,
+        };
+        let (patch, patch_rect) = downscale_region(&full, rect, 640, 360);
+        assert_eq!(patch_rect.frame_width, 640);
+        assert_eq!(patch_rect.frame_height, 360);
+        assert_eq!(patch.dimensions(), (patch_rect.width, patch_rect.height));
+        assert!(patch_rect.width > 0 && patch_rect.height > 0);
+        // A solid-color source stays solid after the downscale.
+        assert!(patch
+            .pixels()
+            .all(|pixel| *pixel == Rgba([10, 20, 30, 255])));
     }
 }

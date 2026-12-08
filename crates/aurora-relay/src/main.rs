@@ -2449,7 +2449,7 @@ mod tests {
             .unwrap_or_default()
             .starts_with("text/javascript"));
         let worker = worker.text().await.unwrap();
-        assert!(worker.contains("aurora-web-v1"));
+        assert!(worker.contains("aurora-web-v2"));
         assert!(worker.contains("/app"));
         assert!(worker.contains("/assets/aurora_core.wasm"));
 
