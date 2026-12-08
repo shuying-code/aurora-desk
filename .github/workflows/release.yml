@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach artifacts to (e.g. v2026.11.28)"
-        required: true
-        default: "v2026.11.28"
+        description: "Optional release tag override. Leave empty to auto-increment the latest packaging version (e.g. v2026.12.08)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -26,6 +26,61 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Resolve release tag (auto-increment)
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # 手动指定时优先使用
+          if [ -n "${TAG_INPUT:-}" ]; then
+            echo "tag=${TAG_INPUT}" >> "$GITHUB_OUTPUT"
+            echo "::notice::release tag 使用手动输入: ${TAG_INPUT}"
+            exit 0
+          fi
+
+          # 收集历史打包版本：git tags + ghcr 镜像 tags。
+          # 打包失败的运行同样会推 docker 镜像，纳入比较可保证
+          # “每次打包版本 +1”在失败重试后不会回退跳号。
+          REPO_LOWER="${GITHUB_REPOSITORY,,}"
+          tags="$(
+            {
+              gh api "repos/${GITHUB_REPOSITORY}/tags?per_page=100" \
+                --jq '.[].name' 2>/dev/null || true
+              ghcr_token="$(
+                curl -fsS -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+                  "https://ghcr.io/token?scope=repository:${REPO_LOWER}/aurora-relay:pull" \
+                  2>/dev/null || true | jq -r '.token // empty' 2>/dev/null || true
+              )"
+              if [ -n "${ghcr_token:-}" ]; then
+                curl -fsS \
+                  -H "Authorization: Bearer ${ghcr_token}" \
+                  "https://ghcr.io/v2/${REPO_LOWER}/aurora-relay/tags/list" \
+                  2>/dev/null || true | jq -r '.tags[]? // empty' 2>/dev/null || true
+              fi
+            } | grep -E '^v[0-9]+(\.[0-9]+)+$' | sort -uV || true
+          )"
+
+          latest="$(printf '%s\n' "${tags}" | sed '/^$/d' | sort -uV | tail -1 || true)"
+          if [ -z "${latest:-}" ]; then
+            next="v0.0.1"
+          else
+            ver="${latest#v}"
+            head="${ver%.*}"
+            last="${ver##*.}"
+            # 10# 前缀避免 bash 把 08/09 当作八进制解析报错；
+            # %02d 保持 v2026.12.08 这类两位日期风格
+            next="v$(printf '%s.%02d' "${head}" "$((10#$last + 1))")"
+          fi
+          echo "tag=${next}" >> "$GITHUB_OUTPUT"
+          echo "::notice::自动生成 release tag: ${next}（上次打包版本: ${latest:-无}）"
+
   windows:
     runs-on: windows-latest
     steps:
@@ -207,7 +262,9 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
-          KS="crates/aurora-client/android/aurora-desk.jks"
+          # cargo-apk 在 target/release/apk/ 下调用 apksigner，相对路径会找不到
+          # keystore，必须使用工作区绝对路径。
+          KS="${GITHUB_WORKSPACE}/crates/aurora-client/android/aurora-desk.jks"
           mkdir -p "$(dirname "$KS")"
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
             # 使用仓库 Secret 固定的 release keystore：CARGO_APK_RELEASE_* 优先于
@@ -278,6 +335,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    needs: version
     permissions:
       contents: read
       packages: write
@@ -299,7 +357,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}/aurora-relay
           tags: |
-            type=raw,value=${{ inputs.tag }}
+            type=raw,value=${{ needs.version.outputs.tag }}
             type=raw,value=latest
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
@@ -328,6 +386,7 @@ jobs:
   release:
     needs:
       [
+        version,
         windows,
         macos,
         linux-x64,
@@ -349,8 +408,8 @@ jobs:
           find . -type f ! -path '*/SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag }}
-          name: ${{ inputs.tag }}
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ${{ needs.version.outputs.tag }}
           generate_release_notes: true
           files: |
             assets/*

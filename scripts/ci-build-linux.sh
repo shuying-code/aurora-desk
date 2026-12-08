@@ -17,6 +17,8 @@ $APT update
 $APT install -y --no-install-recommends \
     ca-certificates \
     pkg-config \
+    clang \
+    libclang-dev \
     libxcb1-dev \
     libxrandr-dev \
     libdbus-1-dev \
