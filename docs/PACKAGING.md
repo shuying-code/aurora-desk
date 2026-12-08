@@ -147,7 +147,7 @@ relay 自身不终止 TLS，公网必须放在 Caddy/Nginx 后面并只发布
 
 Android 发布签名：CI 优先使用仓库 Secrets `ANDROID_KEYSTORE_BASE64`（JKS 文件的
 base64）与 `ANDROID_KEYSTORE_PASSWORD` 签名，两个 Secret 通过
-`CARGO_APK_RELEASE_KEYSTORE` / `CARGO_APK_RELEASE_PASSWORD` 环境变量传给 cargo-apk，
+`CARGO_APK_RELEASE_KEYSTORE` / `CARGO_APK_RELEASE_KEYSTORE_PASSWORD` 环境变量传给 cargo-apk，
 保证每个 release 签名密钥一致、已装用户可覆盖升级。未配置 Secret 时 CI 用一次性
 dev keystore 签名，产物不能覆盖安装到此前的版本。生成固定 release keystore 示例
 （JDK 17）：

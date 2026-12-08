@@ -215,7 +215,7 @@ jobs:
             # 签名相同，已装用户可覆盖升级。
             printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "$KS"
             echo "CARGO_APK_RELEASE_KEYSTORE=${KS}" >> "$GITHUB_ENV"
-            echo "CARGO_APK_RELEASE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
             echo "::notice::APK 将使用 ANDROID_KEYSTORE_BASE64 提供的 release keystore 签名"
           else
             # android/aurora-desk.jks 被 *.jks gitignore 排除；未配置发布密钥时只能
