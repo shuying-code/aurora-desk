@@ -12,7 +12,7 @@
 | Windows 10/11 | `aurora-desk-windows-x64.zip` | x86_64 | client + host + relay + p2p，已本机验证 |
 | macOS 12+ | `aurora-desk-macos-universal.tar.gz` | universal（x86_64 + arm64） | GUI 为 `Aurora Desk.app` bundle（ad-hoc 签名）；需屏幕录制/辅助功能授权，未实机验证 |
 | Linux X11 | `aurora-desk-linux-x64.tar.gz` | x86_64 | 同上；X11 代码路径，未实机验证 |
-| Linux ARM（SBC/树莓派/刷 Linux 的电视盒子与 NAS） | `aurora-desk-linux-arm64.tar.gz`、`aurora-desk-linux-armv7.tar.gz` | aarch64 / armv7 | host + relay 常驻设备的首选 |
+| Linux ARM（SBC/树莓派/刷 Linux 的电视盒子与 NAS） | `aurora-desk-linux-arm64.tar.gz`、`aurora-desk-linux-armv7.tar.gz` | aarch64 / armv7 | relay + p2p 常驻设备的首选（无头场景） |
 | Android 手机 / Android TV 盒子 | `aurora-desk-viewer-arm64.apk`、`aurora-desk-viewer-armeabi-v7a.apk` | arm64-v8a / armeabi-v7a | controller 端（查看并控制其他设备），不能作为被控端 |
 | iOS / iPadOS / 任意带浏览器的电视盒子 | `aurora-web-mobile.zip`（PWA） | 浏览器 | Safari「添加到主屏幕」安装，浏览器 controller |
 | 服务器 / NAS | `ghcr.io/<owner>/<repo>/aurora-relay:latest` | linux/amd64 + linux/arm64 | relay 常驻服务，含同源 Web 控制台与 `/app` |
@@ -28,22 +28,20 @@
 
 GitHub Actions 手工触发 `Release Build`，输入 tag，等待 10 个 job（
 windows / macos / linux-x64 / linux-arm64 / linux-armv7 / android / web / docker
-+ release）。为控制总耗时（此前 arm QEMU 模拟编译可拖到 1 小时以上）：
++ release）。为控制总耗时（此前 arm QEMU 模拟编译可拖到 2 小时以上并超时）：
 
 - 所有编译任务带 `Swatinem/rust-cache` 缓存；除代码改动后首次全量编译外，
   重复打包只有工作区自身 crate 需要重编。
-- `linux-arm64` 在公开仓库上用 GitHub 原生 ARM64 runner（`ubuntu-24.04-arm`）
-  原生编译，私有仓库自动回退到 x64 + QEMU 容器（该回退路径关闭 LTO、放宽
-  codegen-units 换编译速度）。
-- `linux-arm64` / `linux-armv7` 的包默认不打包 GUI 主控端 `aurora-client`：
-  ARM 定位是无头 host/relay 常驻设备，主控端由 Windows/macOS/Android/浏览器
-  承担；跳过 eframe/egui/glow/winit/gtk3 这整套重依赖能显著缩短 QEMU 编译时间。
-  需要带显示器的 ARM 薄客户端时，用 `AURORA_BUILD_CLIENT=1` 强制包含。
+- `linux-arm64` / `linux-armv7` 改为在 x64 runner 上交叉编译
+  （`aarch64-unknown-linux-gnu` / `armv7-unknown-linux-gnueabihf`），
+  编译时间从 2 小时以上降到几分钟。
+- ARM 包只包含 `aurora-relay` + `aurora-p2p`：ARM 定位是无头 relay 常驻设备
+  （NAS/电视盒子/服务器），被控端 `aurora-host` 依赖 xcap/enigo
+  （X11/Wayland/pipewire 系统库）难以可靠交叉编译，且无头设备也用不到屏幕采集；
+  主控端 GUI `aurora-client` 同样跳过，由 Windows/macOS/Android/浏览器承担。
 - `docker` 镜像不再在 buildx + QEMU 里重编 relay，改用
   `linux-x64` / `linux-arm64` 已编译的 relay 二进制按架构拼装
   （见 `docker/Dockerfile.release`）。
-- `linux-armv7` 仍是 QEMU 模拟并标记 `continue-on-error`，超时不影响其余
-  平台产物发布。
 
 ### 本机
 
