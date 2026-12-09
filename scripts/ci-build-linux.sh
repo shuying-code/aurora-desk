@@ -50,12 +50,21 @@ rustup target add wasm32-unknown-unknown
 cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
 
-cargo build --release -p aurora-host --bin aurora-host
-cargo build --release -p aurora-relay --bin aurora-relay
+# 把所有二进制放进同一次 cargo build：逐个 `-p` 编译会让 Cargo 每次重新解析并统一
+# feature，导致 tokio/serde/quinn/aurora-proto 等共享依赖在不同包之间被重复编译。
+# 在 QEMU 模拟下，这种重复编译正是 ARM 任务超时（2 小时以上）的主因。
 if [ "$skip_client" = "0" ]; then
-  cargo build --release -p aurora-client --bin aurora-client
+  cargo build --release \
+    -p aurora-host --bin aurora-host \
+    -p aurora-relay --bin aurora-relay \
+    -p aurora-client --bin aurora-client \
+    -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
+else
+  cargo build --release \
+    -p aurora-host --bin aurora-host \
+    -p aurora-relay --bin aurora-relay \
+    -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
 fi
-cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
 
 mkdir -p "dist/$pkg"
 if [ "$skip_client" = "0" ]; then

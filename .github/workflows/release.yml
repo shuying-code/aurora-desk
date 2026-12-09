@@ -206,66 +206,37 @@ jobs:
           path: dist/aurora-desk-linux-x64.tar.gz
 
   linux-arm64:
-    # 公开仓库直接用 GitHub 原生 ARM64 runner（原生编译），私有仓库回退到
-    # x64 + QEMU 容器模拟。两条路径共用同一份 rust-cache（相同的
-    # aarch64-unknown-linux-gnu 目标产物可以互相复用）。
-    runs-on: ${{ github.event.repository.private && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 120
+    # 在 x64 runner 上交叉编译 aarch64。相比 QEMU 模拟（2 小时以上），
+    # 原生交叉编译只需几分钟，彻底解决 ARM 任务超时问题。
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust toolchain (native arm64 runner)
-        if: ${{ !github.event.repository.private }}
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
-      - name: Set up QEMU (fallback path)
-        if: ${{ github.event.repository.private }}
-        uses: docker/setup-qemu-action@v3
-      - name: Build and package (arm64, native runner)
-        if: ${{ !github.event.repository.private }}
-        run: bash scripts/ci-build-linux.sh aurora-desk-linux-arm64
-      - name: Build and package (arm64, qemu container fallback)
-        if: ${{ github.event.repository.private }}
-        run: |
-          # QEMU 模拟编译是 arm 任务耗时的大头；关闭 LTO、放宽 codegen-units
-          # 可数倍缩短模拟编译时间。挂载宿主机 ~/.cargo 与工作区 target 目录，
-          # 配合 Swatinem/rust-cache 实现跨运行增量复用。
-          docker run --rm --platform linux/arm64 \
-            -v "$GITHUB_WORKSPACE:/app" -w /app \
-            -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
-            -e CARGO_PROFILE_RELEASE_LTO=off \
-            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-            rust:1.89-bookworm \
-            bash scripts/ci-build-linux.sh aurora-desk-linux-arm64
+      - name: Build and package (arm64, cross-compile)
+        run: bash scripts/ci-cross-build-linux.sh aarch64-unknown-linux-gnu aurora-desk-linux-arm64
       - uses: actions/upload-artifact@v4
         with:
           name: aurora-linux-arm64
           path: dist/aurora-desk-linux-arm64.tar.gz
 
   linux-armv7:
-    # 没有原生 armv7 runner，只能 QEMU 模拟。continue-on-error 保证即使超时
-    # （老旧板卡场景）也不会卡死整个 Release，其余平台产物照常发布。
+    # 同样在 x64 runner 上交叉编译 armv7，替代 QEMU 模拟。
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 30
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-      - name: Build and package (armv7, qemu container)
-        run: |
-          docker run --rm --platform linux/arm/v7 \
-            -v "$GITHUB_WORKSPACE:/app" -w /app \
-            -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
-            -e CARGO_PROFILE_RELEASE_LTO=off \
-            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-            rust:1.89-bookworm \
-            bash scripts/ci-build-linux.sh aurora-desk-linux-armv7
+      - name: Build and package (armv7, cross-compile)
+        run: bash scripts/ci-cross-build-linux.sh armv7-unknown-linux-gnueabihf aurora-desk-linux-armv7
       - uses: actions/upload-artifact@v4
         with:
           name: aurora-linux-armv7
