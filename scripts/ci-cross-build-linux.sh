@@ -16,10 +16,12 @@ pkg="${2:?package name required}"
 case "$target" in
   aarch64-unknown-linux-gnu)
     gcc_pkg="gcc-aarch64-linux-gnu"
+    libc_pkg="libc6-dev-arm64-cross"
     linker="aarch64-linux-gnu-gcc"
     ;;
   armv7-unknown-linux-gnueabihf)
     gcc_pkg="gcc-arm-linux-gnueabihf"
+    libc_pkg="libc6-dev-armhf-cross"
     linker="arm-linux-gnueabihf-gcc"
     ;;
   *)
@@ -34,9 +36,10 @@ if [ "$(id -u)" -ne 0 ]; then
   APT="sudo apt-get"
 fi
 
-# 交叉编译器：作为链接器，并用于 ring 等内嵌 C 代码的编译
+# 交叉编译器 + 交叉 libc 头文件：gcc 作为链接器，libc6-dev-*-cross 提供
+# ring 等内嵌 C 代码编译所需的 <bits/libc-header-start.h> 等目标架构头文件
 $APT update
-$APT install -y --no-install-recommends "$gcc_pkg" pkg-config
+$APT install -y --no-install-recommends "$gcc_pkg" "$libc_pkg" pkg-config
 
 rustup target add "$target"
 
