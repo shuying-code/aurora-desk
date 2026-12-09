@@ -7,6 +7,18 @@ set -euo pipefail
 
 pkg="${1:-aurora-desk-linux-$(uname -m)}"
 
+# ARM（SBC/NAS/电视盒子）是无头 host/relay 设备，GUI 主控端 aurora-client 在
+# 这些设备上不是首选使用方式，却会引入 eframe/egui/glow/winit/gtk3 一整套重依赖，
+# 是 QEMU 模拟编译耗时的大头。arm 包默认跳过它，只保留 host + relay + p2p。
+# 设置 AURORA_BUILD_CLIENT=1 可强制包含（例如带显示器的树莓派做薄客户端）。
+skip_client=0
+case "$pkg" in
+  *arm64*|*armv7*|*aarch64*) skip_client=1 ;;
+esac
+if [ "${AURORA_BUILD_CLIENT:-0}" = "1" ]; then
+  skip_client=0
+fi
+
 export DEBIAN_FRONTEND=noninteractive
 # GitHub 托管 runner 上的普通用户对 apt 锁无写权限，需要 sudo；qemu 容器内是 root
 APT="apt-get"
@@ -40,11 +52,15 @@ cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-rela
 
 cargo build --release -p aurora-host --bin aurora-host
 cargo build --release -p aurora-relay --bin aurora-relay
-cargo build --release -p aurora-client --bin aurora-client
+if [ "$skip_client" = "0" ]; then
+  cargo build --release -p aurora-client --bin aurora-client
+fi
 cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
 
 mkdir -p "dist/$pkg"
-cp target/release/aurora-client "dist/$pkg/"
+if [ "$skip_client" = "0" ]; then
+  cp target/release/aurora-client "dist/$pkg/"
+fi
 cp target/release/aurora-host "dist/$pkg/"
 cp target/release/aurora-relay "dist/$pkg/"
 cp target/release/aurora-p2p-server "dist/$pkg/"

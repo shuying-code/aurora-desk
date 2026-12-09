@@ -35,6 +35,10 @@ windows / macos / linux-x64 / linux-arm64 / linux-armv7 / android / web / docker
 - `linux-arm64` 在公开仓库上用 GitHub 原生 ARM64 runner（`ubuntu-24.04-arm`）
   原生编译，私有仓库自动回退到 x64 + QEMU 容器（该回退路径关闭 LTO、放宽
   codegen-units 换编译速度）。
+- `linux-arm64` / `linux-armv7` 的包默认不打包 GUI 主控端 `aurora-client`：
+  ARM 定位是无头 host/relay 常驻设备，主控端由 Windows/macOS/Android/浏览器
+  承担；跳过 eframe/egui/glow/winit/gtk3 这整套重依赖能显著缩短 QEMU 编译时间。
+  需要带显示器的 ARM 薄客户端时，用 `AURORA_BUILD_CLIENT=1` 强制包含。
 - `docker` 镜像不再在 buildx + QEMU 里重编 relay，改用
   `linux-x64` / `linux-arm64` 已编译的 relay 二进制按架构拼装
   （见 `docker/Dockerfile.release`）。
