@@ -466,6 +466,7 @@ jobs:
         with:
           path: assets
           merge-multiple: true
+          pattern: aurora-*
       - name: Generate checksums
         run: |
           cd assets
