@@ -425,6 +425,7 @@ jobs:
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6
         with:
+          context: .
           file: docker/Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
@@ -435,6 +436,7 @@ jobs:
         # 仅为发布归档导出 OCI 镜像，不重复推送。
         uses: docker/build-push-action@v6
         with:
+          context: .
           file: docker/Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: false
