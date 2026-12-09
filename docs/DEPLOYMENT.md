@@ -2,6 +2,156 @@
 
 本文给出当前 `0.1.0` 的最小公网部署路径。relay 自身不终止 TLS，必须放在成熟反向代理后面。未完成真实 `wss://` 验收前，只能把本页当作部署说明，不能当作已验收的生产方案。
 
+## 快速部署流程（从零到上线）
+
+下面第 1–6 步把「取得产物 → 启动 relay → TLS 反代 → 管理员登录 → 两端接入」串成一条完整上线路径，第 7 步是发布前验收。拓扑、Caddy/Nginx 配置、UDP rendezvous、Docker 与验收清单的细节见后文对应小节；本文所有命令中的 `desk.example.com`、`<owner>/<repo>` 与实际密码都只是占位符。
+
+### 前置条件
+
+- 一台有公网 IP 的 Linux 服务器（x86_64 或 arm64 均可）和已解析到它的域名 `desk.example.com`；relay 进程只监听回环或私网地址。
+- 防火墙放行 `80/443 TCP`（Caddy/ACME 自动申请证书），仅在启用 P2P rendezvous 时放行 `8766 UDP`；relay 明文端口 `8765` 不对公网开放。
+- 被控端主机只需要出站 `443/TCP` 就能走 relay 数据面；允许双向 UDP 时才有 P2P 直连的机会。
+- relay、host 与 controller 使用同一次 Release 构建的产物；`Hello.version` 与 `Welcome.version` 不匹配时握手会被拒绝，不要混用不同打包版本。
+
+### 第 1 步：取得 relay 产物
+
+| 方式 | 说明 |
+| --- | --- |
+| Docker 镜像（推荐） | `docker pull ghcr.io/<owner>/<repo>/aurora-relay:latest`；linux/amd64 + linux/arm64 双架构，镜像内置同源 Web 控制台、`/app` 与 `/health` 健康检查，非 root 运行 |
+| Release 产物包 | GitHub Actions 手动触发 `Release Build` 后下载 `aurora-server-linux-x64.tar.gz`（arm64/armv7 对应 `-arm64`/`-armv7`），内含 `aurora-relay` 与 `aurora-p2p-server`；`aurora-p2p-probe` 诊断工具在客户端包（ARM 仅有服务端包，probe 随服务端包），产物矩阵见 PACKAGING.md |
+| 本地编译 | 改过 `aurora-proto`/`aurora-web-core` 时先重建 WASM，再编译 relay |
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
+cargo build -p aurora-relay --release --offline
+```
+
+只把 `aurora-relay` 这单个二进制拷贝到服务器运行目录，不要把 `target` 目录或源码带上服务器。
+
+### 第 2 步：启动 relay
+
+先准备环境文件（权限收紧，不要把密码提交进仓库）：
+
+```ini
+# /etc/aurora-desk/relay.env
+AURORA_BIND=127.0.0.1:8765
+AURORA_MAX_ROOMS=512
+AURORA_ADMIN_USERNAME=admin
+AURORA_ADMIN_PASSWORD=<至少 12 位，且与 host 配对密码不同>
+AURORA_TRUST_PROXY=1
+AURORA_P2P_BIND=0.0.0.0:8766
+RUST_LOG=aurora_relay=info,warn
+```
+
+方式 A：systemd 托管裸二进制（无 Docker 的主机）。
+
+```ini
+# /etc/systemd/system/aurora-relay.service
+[Unit]
+Description=Aurora Desk relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=aurora
+EnvironmentFile=/etc/aurora-desk/relay.env
+ExecStart=/opt/aurora-desk/aurora-relay
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin aurora
+sudo mkdir -p /opt/aurora-desk /etc/aurora-desk
+sudo install -m 0755 aurora-relay /opt/aurora-desk/aurora-relay
+sudo install -m 0600 relay.env /etc/aurora-desk/relay.env
+sudo systemctl daemon-reload
+sudo systemctl enable --now aurora-relay
+systemctl status aurora-relay
+```
+
+方式 B：Docker 容器。
+
+```bash
+docker run -d --name aurora-relay --restart unless-stopped \
+  --env-file /etc/aurora-desk/relay.env \
+  -p 127.0.0.1:8765:8765 \
+  -p 8766:8766/udp \
+  ghcr.io/<owner>/<repo>/aurora-relay:latest
+```
+
+`8766/udp` 仅在启用 P2P 时发布，且必须对双方客户端可达；与反向代理同网络的完整 compose 见下文「Docker 多架构部署」小节。Windows 服务器没有 Docker 时可直接跑 `aurora-relay.exe` 并用任务计划程序或 NSSM 托管开机自启。
+
+relay 全部环境变量（同一份适用于裸二进制与容器）：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `AURORA_BIND` | `127.0.0.1:8765` | 只应监听回环/私网地址；非回环明文地址会打警告 |
+| `AURORA_MAX_ROOMS` | `512` | 活跃房间上限 |
+| `AURORA_ADMIN_USERNAME` | `admin` | 管理员账号，1–64 字符 |
+| `AURORA_ADMIN_PASSWORD` | 未设置 | 12–128 字符；未设置时 `/admin` 登录禁用、受保护接口全部拒绝 |
+| `AURORA_TRUST_PROXY` | 未设置 | 仅在 `8765` 只接受可信反向代理访问时置 `1`；启用后按 `X-Real-IP`/`X-Forwarded-For` 限流，`X-Forwarded-Proto: https` 会给管理员 Cookie 加 `Secure` |
+| `AURORA_RELAY_RATE_LIMIT_BPS` | `16777216`（16 MiB/s） | 单连接按字节限流速率 |
+| `AURORA_RELAY_RATE_BURST_BYTES` | `25165824`（24 MiB） | 单连接突发额度 |
+| `AURORA_ALLOWED_ORIGINS` | 空 | 额外允许的跨源 WebSocket Origin，逗号分隔；同源与不带 Origin 的桌面客户端始终允许 |
+| `AURORA_P2P_BIND` | 未设置 | 设为 `0.0.0.0:8766` 时同进程启动 UDP rendezvous；不需要 P2P 就保持未设置 |
+| `AURORA_P2P_MAX_ROOMS` | `1024` | 打洞房间上限 |
+| `AURORA_P2P_ROOM_TTL_SECS` | `120` | 打洞房间过期秒数 |
+| `RUST_LOG` | `aurora_relay=info,warn` | 日志过滤（独立 `aurora-p2p-server` 默认 `aurora_p2p=info,warn`） |
+
+启动后先确认端口归属：`8765` 只有回环/私网监听，UDP 在需要 P2P 时才存在。
+
+### 第 3 步：TLS 反向代理
+
+relay 自身不终止 TLS。按下文 Caddy（自动证书，推荐）或 Nginx 小节把 `desk.example.com` 的 `443` 转发到 relay，必须透传 WebSocket Upgrade，`/ws` 的读超时至少 3600 秒（见 Nginx 小节）。放行端口：
+
+```bash
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw allow 8766/udp   # 仅启用 P2P rendezvous 时
+```
+
+完成后 `https://desk.example.com/health` 应返回 200。Docker compose 场景中反代 upstream 是服务名 `aurora-relay:8765`，不是宿主机回环地址，见下文 compose 示例。
+
+### 第 4 步：健康检查与管理员登录
+
+```bash
+curl -s https://desk.example.com/health
+curl -s https://desk.example.com/api/status
+```
+
+浏览器打开 `https://desk.example.com/admin`，用 `AURORA_ADMIN_USERNAME`/`AURORA_ADMIN_PASSWORD` 登录。能看到 host 上线、完整会话码与在线成员即说明链路正常。管理员密码与控制台路由的边界见下文「Web 控制台与浏览器客户端」小节；它与 host 配对密码是两套独立秘密，不可复用。
+
+### 第 5 步：被控端接入 host
+
+在被控机器上二选一。GUI：解压 `aurora-client-windows-x64.zip` 运行 `aurora-client.exe`，在「设置」页填 relay `wss://desk.example.com`（P2P 地址与文件传输目录可选），切到「允许被控」点「启动被控」。headless CLI：
+
+```powershell
+'<配对密码>' | .\aurora-host.exe --relay wss://desk.example.com `
+  --password-stdin --quality 72 --max-width 1600 --fps 20 `
+  --p2p <P2P服务IP:8766> `
+  --receive-dir D:\AuroraDesk\receive --share-dir D:\AuroraDesk\share
+```
+
+`--p2p`、`--receive-dir`/`--share-dir` 都可省略（省略即纯 relay 数据面、文件传输关闭）。把 host 输出的会话码与配对密码通过可信渠道交给控制方；完整密码只在 `--show-password` 或安全传参时可见，不要贴进公开日志。
+
+### 第 6 步：主控端接入 controller
+
+- 桌面客户端：控制端 `aurora-client.exe` 在「设置」页填 `wss://desk.example.com`（可选 P2P 地址），「连接远程」输入会话码与密码。
+- 浏览器：`https://desk.example.com/app` 填 relay、会话码、密码，或从 `/admin` 控制台「接管此会话」一键交接。浏览器客户端只走 relay 数据面，不使用 P2P。
+
+### 第 7 步：发布前验收
+
+按文末「验收清单」逐项执行，重点是：真实 `wss://` Noise 握手、错误密码拒绝、断线重连、管理员登录与 `/app` 接管、日志无秘密泄漏。要对外承诺 P2P 可用，还必须在两台不同网络的主机上运行 `aurora-p2p-probe` 与 `aurora-smoke --p2p --require-p2p` 并看到 `frame via_p2p=true`；否则只能按「P2P 失败自动回退 relay」声明。
+
 ## 1. 拓扑
 
 ```text
