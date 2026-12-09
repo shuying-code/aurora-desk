@@ -308,6 +308,8 @@ cargo run -p aurora-client --offline
 
 启动后默认同时开启本地浏览器工作台。在「设置 → 后台与窗口」可配置后台行为、浏览器端口和全局快捷键；浏览器直接打开 `http://127.0.0.1:17865/`（端口被修改时用新端口）即可使用。关闭原生窗口或关闭浏览器标签页都不会结束后台进程；客户端里的「彻底退出 Aurora Desk」和浏览器中的「彻底退出」是仅有的正常退出入口。用 `aurora-client --hidden` 启动时原生窗口从不出现，进程作为纯后台运行，浏览器照常可用，全局快捷键或浏览器里的「召唤客户端」仍可唤出原生窗口。
 
+被控/主控两步完整操作、设置项逐项说明、文件传输、剪贴板、托盘与 headless host 用法见 [用户操作手册](docs/USER_GUIDE.md)。
+
 ## 功能矩阵
 
 | 功能 | 状态 | 说明 |
@@ -389,6 +391,7 @@ aurora-desk/
 │  ├─ ROADMAP.md
 │  ├─ PLATFORM.md
 │  ├─ DEPLOYMENT.md
+│  ├─ USER_GUIDE.md
 │  └─ TESTING.md
 ├─ scripts/
 │  └─ build-web-core.ps1   # 离线重建浏览器 WASM 核心
@@ -420,6 +423,7 @@ aurora-desk/
 
 ## 文档
 
+- [用户操作手册](docs/USER_GUIDE.md)
 - [协议契约](docs/PROTOCOL.md)
 - [安全模型](docs/SECURITY.md)
 - [架构设计](docs/ARCHITECTURE.md)
