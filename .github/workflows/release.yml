@@ -234,7 +234,7 @@ jobs:
           # 配合 Swatinem/rust-cache 实现跨运行增量复用。
           docker run --rm --platform linux/arm64 \
             -v "$GITHUB_WORKSPACE:/app" -w /app \
-            -v "$HOME/.cargo:/usr/local/cargo" \
+            -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
             -e CARGO_PROFILE_RELEASE_LTO=off \
             -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             rust:1.89-bookworm \
@@ -261,7 +261,7 @@ jobs:
         run: |
           docker run --rm --platform linux/arm/v7 \
             -v "$GITHUB_WORKSPACE:/app" -w /app \
-            -v "$HOME/.cargo:/usr/local/cargo" \
+            -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
             -e CARGO_PROFILE_RELEASE_LTO=off \
             -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             rust:1.89-bookworm \

@@ -30,7 +30,8 @@ $APT install -y --no-install-recommends \
     libx11-dev \
     libxi-dev \
     libxcursor-dev \
-    libxinerama-dev
+    libxinerama-dev \
+    libxdo-dev
 
 # relay 内嵌最新的 aurora-core WASM，先重建再编译 relay，避免打包过期的浏览器客户端
 rustup target add wasm32-unknown-unknown
