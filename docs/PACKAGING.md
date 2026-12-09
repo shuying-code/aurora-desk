@@ -10,17 +10,21 @@
 | 目标端 | 产物 | 架构 | 定位 |
 | --- | --- | --- | --- |
 | Windows 10/11 | `aurora-server-windows-x64.zip` / `aurora-client-windows-x64.zip` | x86_64 | 服务端 / 客户端分开发包，已本机验证 |
+| Windows ARM64 | `aurora-server-windows-arm64.zip` / `aurora-client-windows-arm64.zip` | aarch64 | 实验性变体，编译失败不阻塞发布（Job 标注告警） |
 | macOS 12+ | `aurora-server-macos-universal.tar.gz` / `aurora-client-macos-universal.tar.gz` | universal（x86_64 + arm64） | GUI 为客户端包内的 `Aurora Desk.app` bundle（ad-hoc 签名）；需屏幕录制/辅助功能授权，未实机验证 |
 | Linux X11 | `aurora-server-linux-x64.tar.gz` / `aurora-client-linux-x64.tar.gz` | x86_64 | 同上；X11 代码路径，未实机验证 |
-| Linux ARM（SBC/树莓派/刷 Linux 的电视盒子与 NAS） | `aurora-server-linux-arm64.tar.gz`、`aurora-server-linux-armv7.tar.gz` | aarch64 / armv7 | 仅服务端包，relay + p2p 常驻设备的首选（无头场景） |
+| Linux x64（静态 musl） | `aurora-server-linux-x64-musl.tar.gz` | x86_64（静态链接） | 服务端包，可直接搬到无 glibc 的最小发行版 / 容器外运行 |
+| Linux ARM（SBC/树莓派/刷 Linux 的电视盒子与 NAS） | `aurora-server-linux-arm64.tar.gz`、`aurora-server-linux-armv7.tar.gz` | aarch64 / armv7 | 服务端包，relay + p2p 常驻设备的首选（无头场景） |
+| Linux ARM 客户端（实验性） | `aurora-client-linux-arm64.tar.gz`、`aurora-client-linux-armv7.tar.gz` | aarch64 / armv7 | 交叉编译 GUI + host + probe；缺 arm 交叉 GUI 库则缺席，不阻塞发布 |
 | Android 手机 / Android TV 盒子 | `aurora-desk-viewer-arm64.apk`、`aurora-desk-viewer-armeabi-v7a.apk` | arm64-v8a / armeabi-v7a | controller 端（查看并控制其他设备），不能作为被控端 |
 | iOS / iPadOS / 任意带浏览器的电视盒子 | `aurora-web-mobile.zip`（PWA） | 浏览器 | Safari「添加到主屏幕」安装，浏览器 controller |
 | 服务器 / NAS | `ghcr.io/<owner>/<repo>/aurora-relay:latest` | linux/amd64 + linux/arm64 | relay 常驻服务，含同源 Web 控制台与 `/app` |
 
 服务端包 = `aurora-relay`（内嵌 Web 控制台、浏览器客户端与 P2P rendezvous）+
 `aurora-p2p-server`（独立 UDP 打洞服务）；客户端包 = `aurora-client`（控制端 GUI）+
-`aurora-host`（被控端）+ `aurora-p2p-probe`（P2P 连通性诊断）。ARM 平台没有客户端包，
-`aurora-p2p-probe` 放入服务端包，便于在无头设备上诊断 NAT 打洞连通性。
+`aurora-host`（被控端）+ `aurora-p2p-probe`（P2P 连通性诊断）。ARM 服务端包内的
+`aurora-p2p-probe` 便于在无头设备上诊断 NAT 打洞连通性；ARM 客户端包为实验变体，
+交叉编译缺库时缺席但不影响其余产物。
 
 所有 artifacts 由 [.github/workflows/release.yml](../.github/workflows/release.yml)
 以 workflow_dispatch 手动触发（无需任何输入）。release tag 使用 `vMM.mm.pp`
@@ -34,9 +38,11 @@
 ### CI（推荐）
 
 GitHub Actions 手工触发 `Release Build`（点击 Run workflow 即可，无需填写任何
-参数），等待 windows / macos / linux-x64 / linux-arm64 / linux-armv7 / android /
-web / docker + release 各 job 完成。为控制总耗时（此前 arm QEMU 模拟编译可拖到
-2 小时以上并超时）：
+参数），等待 windows / windows-arm64 / macos / linux-x64 / linux-musl-x64 /
+linux-arm64 / linux-armv7 / android / web / docker + release 各 job 完成。
+`windows-arm64`、`linux-musl-x64` 与 ARM 客户端步骤为实验变体，标记
+`continue-on-error`：能编译则产物进发布，失败仅缺该变体、不阻塞发布。
+为控制总耗时（此前 arm QEMU 模拟编译可拖到 2 小时以上并超时）：
 
 - 所有编译任务带 `Swatinem/rust-cache` 缓存；除代码改动后首次全量编译外，
   重复打包只有工作区自身 crate 需要重编。

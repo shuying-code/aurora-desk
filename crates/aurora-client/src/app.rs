@@ -2330,9 +2330,9 @@ impl AuroraApp {
                                 if settings_text_row(
                                     ui,
                                     "中继地址",
-                                    "WebSocket 中继服务",
+                                    "IP:端口 或 wss://域名；裸 IP 自动补 ws://（缺省端口 8765）",
                                     &mut self.settings.relay_url,
-                                    "ws://127.0.0.1:8765",
+                                    "192.168.1.10:8765",
                                     232.0,
                                 ) {
                                     self.schedule_save();

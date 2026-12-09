@@ -25,7 +25,13 @@ pub fn websocket_url(input: &str) -> Result<String> {
     } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
         trimmed.to_string()
     } else {
-        format!("ws://{trimmed}")
+        // 裸地址：直接填服务端 IP/域名（可带端口），不带端口时补默认 8765。
+        let bare = if trimmed.contains(':') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{DEFAULT_PORT}")
+        };
+        format!("ws://{bare}")
     };
     let mut url = base.trim_end_matches('/').to_string();
     if !url.contains("/ws") {
@@ -211,6 +217,22 @@ mod tests {
         assert_eq!(
             websocket_url("127.0.0.1:8765").unwrap(),
             "ws://127.0.0.1:8765/ws"
+        );
+        assert_eq!(
+            websocket_url("127.0.0.1").unwrap(),
+            "ws://127.0.0.1:8765/ws"
+        );
+        assert_eq!(
+            websocket_url("192.168.1.10:18765").unwrap(),
+            "ws://192.168.1.10:18765/ws"
+        );
+        assert_eq!(
+            websocket_url("desk.example.com").unwrap(),
+            "ws://desk.example.com:8765/ws"
+        );
+        assert_eq!(
+            websocket_url("[::1]:8765").unwrap(),
+            "ws://[::1]:8765/ws"
         );
         assert_eq!(
             websocket_url("http://example.com").unwrap(),

@@ -140,6 +140,56 @@ jobs:
           name: aurora-client-windows
           path: dist/aurora-client-windows-x64.zip
 
+  # 实验性：Windows ARM64（服务端 + 客户端）。编译失败不阻塞发布，
+  # 仅该变体缺席并在 run 上产生告警标注。
+  windows-arm64:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
+      - name: Rebuild WASM core for relay embedding (arm64)
+        shell: pwsh
+        run: |
+          rustup target add wasm32-unknown-unknown aarch64-pc-windows-msvc
+          cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
+          Copy-Item target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm -Force
+      - name: Build release binaries (arm64)
+        run: |
+          cargo build --release --target aarch64-pc-windows-msvc -p aurora-host --bin aurora-host
+          cargo build --release --target aarch64-pc-windows-msvc -p aurora-relay --bin aurora-relay
+          cargo build --release --target aarch64-pc-windows-msvc -p aurora-client --bin aurora-client
+          cargo build --release --target aarch64-pc-windows-msvc -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
+      - name: Package (arm64, client / server split)
+        shell: pwsh
+        run: |
+          $packages = @(
+            @{ Name = "aurora-server-windows-arm64"; Bins = @("aurora-relay.exe", "aurora-p2p-server.exe") },
+            @{ Name = "aurora-client-windows-arm64"; Bins = @("aurora-client.exe", "aurora-host.exe", "aurora-p2p-probe.exe") }
+          )
+          foreach ($pkg in $packages) {
+            $dir = "dist/$($pkg.Name)"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            Copy-Item -Path ($pkg.Bins | ForEach-Object { "target/aarch64-pc-windows-msvc/release/$_" }) -Destination $dir
+            Copy-Item README.md $dir
+            Copy-Item -Recurse docs "$dir/docs"
+            Compress-Archive -Path "$dir/*" -DestinationPath "dist/$($pkg.Name).zip" -Force
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-server-windows-arm64
+          path: dist/aurora-server-windows-arm64.zip
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-client-windows-arm64
+          path: dist/aurora-client-windows-arm64.zip
+          if-no-files-found: ignore
+
   macos:
     runs-on: macos-latest
     timeout-minutes: 60
@@ -241,6 +291,47 @@ jobs:
           name: aurora-client-linux-x64
           path: dist/aurora-client-linux-x64.tar.gz
 
+  # 实验性：静态链接的 musl 服务端包（relay + p2p，可搬到无 glibc 的
+  # 最小发行版/容器外直接运行）。编译失败不阻塞发布。
+  linux-musl-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build WASM core + static server binaries
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown x86_64-unknown-linux-musl
+          cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
+          cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
+          cargo build --release --target x86_64-unknown-linux-musl \
+            -p aurora-relay --bin aurora-relay \
+            -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
+      - name: Package musl server bundle
+        run: |
+          set -euo pipefail
+          pkg=aurora-server-linux-x64-musl
+          mkdir -p "dist/$pkg"
+          cp target/x86_64-unknown-linux-musl/release/aurora-relay "dist/$pkg/"
+          cp target/x86_64-unknown-linux-musl/release/aurora-p2p-server "dist/$pkg/"
+          cp target/x86_64-unknown-linux-musl/release/aurora-p2p-probe "dist/$pkg/"
+          chmod +x "dist/$pkg"/*
+          cp README.md "dist/$pkg/"
+          cp -R docs "dist/$pkg/docs"
+          tar -czf "dist/$pkg.tar.gz" -C dist "$pkg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-server-linux-x64-musl
+          path: dist/aurora-server-linux-x64-musl.tar.gz
+          if-no-files-found: ignore
+
   linux-arm64:
     # 在 x64 runner 上交叉编译 aarch64。相比 QEMU 模拟（2 小时以上），
     # 原生交叉编译只需几分钟，彻底解决 ARM 任务超时问题。
@@ -259,6 +350,50 @@ jobs:
         with:
           name: aurora-server-linux-arm64
           path: dist/aurora-server-linux-arm64.tar.gz
+      # 以下为实验性：跨架构编译 ARM 客户端（GUI + host + probe），
+      # 需要整套 multiarch GTK/X11/pipewire 交叉开发库，失败仅缺该变体。
+      - name: Install cross GUI deps (arm64)
+        continue-on-error: true
+        run: |
+          sudo dpkg --add-architecture arm64
+          sudo apt-get update || true
+          sudo apt-get install -y --no-install-recommends clang libclang-dev \
+            libx11-dev:arm64 libxcb1-dev:arm64 libxrandr-dev:arm64 \
+            libxkbcommon-dev:arm64 libxdo-dev:arm64 libgtk-3-dev:arm64 \
+            libpipewire-0.3-dev:arm64 libdbus-1-dev:arm64 libgbm-dev:arm64 \
+            libgl1-mesa-dev:arm64 libxi-dev:arm64 libxcursor-dev:arm64 \
+            libxinerama-dev:arm64 libwayland-dev:arm64 || true
+      - name: Build client binaries (arm64, experimental)
+        continue-on-error: true
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig
+        run: |
+          cargo build --release --target aarch64-unknown-linux-gnu \
+            -p aurora-host --bin aurora-host \
+            -p aurora-client --bin aurora-client \
+            -p aurora-p2p --bin aurora-p2p-probe
+      - name: Package client bundle (arm64, experimental)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          pkg=aurora-client-linux-arm64
+          mkdir -p "dist/$pkg"
+          cp target/aarch64-unknown-linux-gnu/release/aurora-client "dist/$pkg/"
+          cp target/aarch64-unknown-linux-gnu/release/aurora-host "dist/$pkg/"
+          cp target/aarch64-unknown-linux-gnu/release/aurora-p2p-probe "dist/$pkg/"
+          chmod +x "dist/$pkg"/*
+          cp README.md "dist/$pkg/"
+          cp -R docs "dist/$pkg/docs"
+          tar -czf "dist/$pkg.tar.gz" -C dist "$pkg"
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: aurora-client-linux-arm64
+          path: dist/aurora-client-linux-arm64.tar.gz
+          if-no-files-found: ignore
 
   linux-armv7:
     # 同样在 x64 runner 上交叉编译 armv7，替代 QEMU 模拟。
@@ -277,6 +412,49 @@ jobs:
         with:
           name: aurora-server-linux-armv7
           path: dist/aurora-server-linux-armv7.tar.gz
+      # 实验性：同 arm64，交叉编译 armv7（armhf）客户端，失败仅缺该变体。
+      - name: Install cross GUI deps (armv7)
+        continue-on-error: true
+        run: |
+          sudo dpkg --add-architecture armhf
+          sudo apt-get update || true
+          sudo apt-get install -y --no-install-recommends clang libclang-dev \
+            libx11-dev:armhf libxcb1-dev:armhf libxrandr-dev:armhf \
+            libxkbcommon-dev:armhf libxdo-dev:armhf libgtk-3-dev:armhf \
+            libpipewire-0.3-dev:armhf libdbus-1-dev:armhf libgbm-dev:armhf \
+            libgl1-mesa-dev:armhf libxi-dev:armhf libxcursor-dev:armhf \
+            libxinerama-dev:armhf libwayland-dev:armhf || true
+      - name: Build client binaries (armv7, experimental)
+        continue-on-error: true
+        env:
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/arm-linux-gnueabihf/pkgconfig
+        run: |
+          cargo build --release --target armv7-unknown-linux-gnueabihf \
+            -p aurora-host --bin aurora-host \
+            -p aurora-client --bin aurora-client \
+            -p aurora-p2p --bin aurora-p2p-probe
+      - name: Package client bundle (armv7, experimental)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          pkg=aurora-client-linux-armv7
+          mkdir -p "dist/$pkg"
+          cp target/armv7-unknown-linux-gnueabihf/release/aurora-client "dist/$pkg/"
+          cp target/armv7-unknown-linux-gnueabihf/release/aurora-host "dist/$pkg/"
+          cp target/armv7-unknown-linux-gnueabihf/release/aurora-p2p-probe "dist/$pkg/"
+          chmod +x "dist/$pkg"/*
+          cp README.md "dist/$pkg/"
+          cp -R docs "dist/$pkg/docs"
+          tar -czf "dist/$pkg.tar.gz" -C dist "$pkg"
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: aurora-client-linux-armv7
+          path: dist/aurora-client-linux-armv7.tar.gz
+          if-no-files-found: ignore
 
   android:
     runs-on: ubuntu-latest
@@ -487,8 +665,10 @@ jobs:
       [
         version,
         windows,
+        windows-arm64,
         macos,
         linux-x64,
+        linux-musl-x64,
         linux-arm64,
         linux-armv7,
         android,
