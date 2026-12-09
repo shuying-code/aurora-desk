@@ -4,10 +4,12 @@
 #   bash scripts/ci-cross-build-linux.sh <target> <包名>
 #   <target> = aarch64-unknown-linux-gnu | armv7-unknown-linux-gnueabihf
 #
-# ARM 包只包含 aurora-relay + aurora-p2p（纯 Rust + 内嵌 C 的 ring，可干净地
+# 产物为服务端包（同 ci-build-linux.sh 的 ARM 约定）：aurora-relay +
+# aurora-p2p-server + aurora-p2p-probe（纯 Rust + 内嵌 C 的 ring，可干净地
 # 交叉编译）。aurora-host 依赖 xcap/enigo（X11/Wayland/pipewire 等系统库），
 # 交叉编译这些库成本高且易碎；而 ARM 设备（NAS/电视盒子/服务器）本来就以
 # 无头 relay 常驻为主，被控端 host 由 Windows/macOS/Linux x64 承担。
+# 包名建议传入 aurora-server-linux-arm64 / aurora-server-linux-armv7。
 set -euo pipefail
 
 target="${1:?target triple required}"

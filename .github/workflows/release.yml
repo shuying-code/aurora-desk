@@ -1,10 +1,12 @@
 name: Release Build
 
-# 多端发布矩阵：
-# - windows x64（zip）
-# - macos universal（tar.gz，lipo 合并 x86_64 + aarch64）
-# - linux x64 / arm64 / armv7（tar.gz；arm 用 qemu 容器原生构建，覆盖树莓派、
+# 多端发布矩阵（客户端 / 服务端分开发包）：
+# - windows x64（zip ×2）
+# - macos universal（tar.gz ×2，lipo 合并 x86_64 + aarch64）
+# - linux x64（tar.gz ×2）、arm64 / armv7（仅服务端 tar.gz，覆盖树莓派、
 #   刷了 Linux 的电视盒子 / NAS / SBC）
+# 服务端包 = aurora-relay（内嵌 Web 控制台/浏览器客户端）+ aurora-p2p-server；
+# 客户端包 = aurora-client（控制端 GUI）+ aurora-host（被控端）+ aurora-p2p-probe。
 # - android：aurora-client 打包为 controller 端 APK（arm64-v8a + armeabi-v7a，
 #   手机与 Android TV 盒子可安装）
 # - web：relay PWA/浏览器客户端 bundle（iOS Safari「添加到主屏幕」等）
@@ -27,12 +29,9 @@ name: Release Build
 #   避免一个慢任务卡死整个 Release。
 
 on:
+  # 手动触发，无需任何输入：每次打包自动生成 release tag，
+  # 版本号在上次打包版本（git tag + ghcr 镜像 tag）基础上自动 +1
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Optional release tag override. Leave empty to auto-increment the latest packaging version (e.g. v2026.12.08)"
-        required: false
-        default: ""
 
 permissions:
   contents: write
@@ -52,16 +51,8 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_INPUT: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          # 手动指定时优先使用
-          if [ -n "${TAG_INPUT:-}" ]; then
-            echo "tag=${TAG_INPUT}" >> "$GITHUB_OUTPUT"
-            echo "::notice::release tag 使用手动输入: ${TAG_INPUT}"
-            exit 0
-          fi
-
           # 收集历史打包版本：git tags + ghcr 镜像 tags。
           # 打包失败的运行同样会推 docker 镜像，纳入比较可保证
           # “每次打包版本 +1”在失败重试后不会回退跳号。
@@ -117,19 +108,30 @@ jobs:
           cargo build --release -p aurora-relay --bin aurora-relay
           cargo build --release -p aurora-client --bin aurora-client
           cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
-      - name: Package
+      - name: Package (client / server split)
         shell: pwsh
         run: |
-          $pkg = "dist/aurora-desk-windows-x64"
-          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
-          Copy-Item -Path target/release/aurora-client.exe,target/release/aurora-host.exe,target/release/aurora-relay.exe,target/release/aurora-p2p-server.exe,target/release/aurora-p2p-probe.exe -Destination $pkg
-          Copy-Item README.md $pkg
-          Copy-Item -Recurse docs $pkg/docs
-          Compress-Archive -Path "$pkg/*" -DestinationPath "dist/aurora-desk-windows-x64.zip" -Force
+          # 服务端：relay（内嵌 Web 控制台/浏览器客户端）+ 独立 UDP 打洞服务
+          $packages = @(
+            @{ Name = "aurora-server-windows-x64"; Bins = @("aurora-relay.exe", "aurora-p2p-server.exe") },
+            @{ Name = "aurora-client-windows-x64"; Bins = @("aurora-client.exe", "aurora-host.exe", "aurora-p2p-probe.exe") }
+          )
+          foreach ($pkg in $packages) {
+            $dir = "dist/$($pkg.Name)"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            Copy-Item -Path ($pkg.Bins | ForEach-Object { "target/release/$_" }) -Destination $dir
+            Copy-Item README.md $dir
+            Copy-Item -Recurse docs "$dir/docs"
+            Compress-Archive -Path "$dir/*" -DestinationPath "dist/$($pkg.Name).zip" -Force
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: aurora-windows
-          path: dist/aurora-desk-windows-x64.zip
+          name: aurora-server-windows
+          path: dist/aurora-server-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-client-windows
+          path: dist/aurora-client-windows-x64.zip
 
   macos:
     runs-on: macos-latest
@@ -152,22 +154,36 @@ jobs:
             cargo build --release -p aurora-client --bin aurora-client --target "$target"
             cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe --target "$target"
           done
-          pkg="dist/aurora-desk-macos-universal"
-          mkdir -p "$pkg"
-          for bin in aurora-client aurora-host aurora-relay aurora-p2p-server aurora-p2p-probe; do
+          server="dist/aurora-server-macos-universal"
+          client="dist/aurora-client-macos-universal"
+          mkdir -p "$server" "$client"
+          # 服务端：relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）
+          # + 独立 UDP 打洞服务 p2p-server
+          for bin in aurora-relay aurora-p2p-server; do
             lipo -create \
-              -output "$pkg/$bin" \
+              -output "$server/$bin" \
               "target/aarch64-apple-darwin/release/$bin" \
               "target/x86_64-apple-darwin/release/$bin"
-            chmod +x "$pkg/$bin"
+            chmod +x "$server/$bin"
           done
-          cp README.md "$pkg/"
-          cp -R docs "$pkg/docs"
+          # 客户端：被控端 host 与 P2P 连通性诊断 probe 为裸二进制，
+          # 控制端 GUI 打包成 .app bundle（见下方注释）
+          for bin in aurora-host aurora-p2p-probe; do
+            lipo -create \
+              -output "$client/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" \
+              "target/x86_64-apple-darwin/release/$bin"
+            chmod +x "$client/$bin"
+          done
           # GUI 客户端打包成 .app bundle：macOS TCC「屏幕录制/辅助功能」授权对无 bundle
           # 的裸二进制不稳定；ad-hoc 签名保证同一构建内一致（正式发布仍需 Developer ID）
-          app="$pkg/Aurora Desk.app"
+          app="$client/Aurora Desk.app"
           mkdir -p "$app/Contents/MacOS"
-          mv "$pkg/aurora-client" "$app/Contents/MacOS/aurora-client"
+          lipo -create \
+            -output "$app/Contents/MacOS/aurora-client" \
+            "target/aarch64-apple-darwin/release/aurora-client" \
+            "target/x86_64-apple-darwin/release/aurora-client"
+          chmod +x "$app/Contents/MacOS/aurora-client"
           cat > "$app/Contents/Info.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -185,11 +201,20 @@ jobs:
           </plist>
           PLIST
           codesign --force -s - "$app"
-          tar -czf dist/aurora-desk-macos-universal.tar.gz -C dist aurora-desk-macos-universal
+          cp README.md "$server/"
+          cp -R docs "$server/docs"
+          cp README.md "$client/"
+          cp -R docs "$client/docs"
+          tar -czf dist/aurora-server-macos-universal.tar.gz -C dist aurora-server-macos-universal
+          tar -czf dist/aurora-client-macos-universal.tar.gz -C dist aurora-client-macos-universal
       - uses: actions/upload-artifact@v4
         with:
-          name: aurora-macos
-          path: dist/aurora-desk-macos-universal.tar.gz
+          name: aurora-server-macos
+          path: dist/aurora-server-macos-universal.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-client-macos
+          path: dist/aurora-client-macos-universal.tar.gz
 
   linux-x64:
     runs-on: ubuntu-latest
@@ -198,12 +223,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build and package (amd64)
-        run: bash scripts/ci-build-linux.sh aurora-desk-linux-x64
+      - name: Build and package (amd64, client / server split)
+        run: bash scripts/ci-build-linux.sh linux-x64
       - uses: actions/upload-artifact@v4
         with:
-          name: aurora-linux-x64
-          path: dist/aurora-desk-linux-x64.tar.gz
+          name: aurora-server-linux-x64
+          path: dist/aurora-server-linux-x64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurora-client-linux-x64
+          path: dist/aurora-client-linux-x64.tar.gz
 
   linux-arm64:
     # 在 x64 runner 上交叉编译 aarch64。相比 QEMU 模拟（2 小时以上），
@@ -217,12 +246,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
-      - name: Build and package (arm64, cross-compile)
-        run: bash scripts/ci-cross-build-linux.sh aarch64-unknown-linux-gnu aurora-desk-linux-arm64
+      - name: Build and package (arm64, server-only cross-compile)
+        run: bash scripts/ci-cross-build-linux.sh aarch64-unknown-linux-gnu aurora-server-linux-arm64
       - uses: actions/upload-artifact@v4
         with:
-          name: aurora-linux-arm64
-          path: dist/aurora-desk-linux-arm64.tar.gz
+          name: aurora-server-linux-arm64
+          path: dist/aurora-server-linux-arm64.tar.gz
 
   linux-armv7:
     # 同样在 x64 runner 上交叉编译 armv7，替代 QEMU 模拟。
@@ -235,12 +264,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
-      - name: Build and package (armv7, cross-compile)
-        run: bash scripts/ci-cross-build-linux.sh armv7-unknown-linux-gnueabihf aurora-desk-linux-armv7
+      - name: Build and package (armv7, server-only cross-compile)
+        run: bash scripts/ci-cross-build-linux.sh armv7-unknown-linux-gnueabihf aurora-server-linux-armv7
       - uses: actions/upload-artifact@v4
         with:
-          name: aurora-linux-armv7
-          path: dist/aurora-desk-linux-armv7.tar.gz
+          name: aurora-server-linux-armv7
+          path: dist/aurora-server-linux-armv7.tar.gz
 
   android:
     runs-on: ubuntu-latest
@@ -385,25 +414,25 @@ jobs:
       - name: Download relay binaries (x64)
         uses: actions/download-artifact@v4
         with:
-          name: aurora-linux-x64
+          name: aurora-server-linux-x64
           path: linux-x64
       - name: Download relay binaries (arm64)
         uses: actions/download-artifact@v4
         with:
-          name: aurora-linux-arm64
+          name: aurora-server-linux-arm64
           path: linux-arm64
       - name: Assemble per-arch image context
         run: |
           set -euo pipefail
           mkdir -p docker/bins/amd64 docker/bins/arm64
-          tar -xzf linux-x64/aurora-desk-linux-x64.tar.gz \
+          tar -xzf linux-x64/aurora-server-linux-x64.tar.gz \
             --strip-components=1 \
             -C docker/bins/amd64 \
-            aurora-desk-linux-x64/aurora-relay
-          tar -xzf linux-arm64/aurora-desk-linux-arm64.tar.gz \
+            aurora-server-linux-x64/aurora-relay
+          tar -xzf linux-arm64/aurora-server-linux-arm64.tar.gz \
             --strip-components=1 \
             -C docker/bins/arm64 \
-            aurora-desk-linux-arm64/aurora-relay
+            aurora-server-linux-arm64/aurora-relay
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx

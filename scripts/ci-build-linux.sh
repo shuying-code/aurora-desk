@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# 在 Linux CI 容器内构建并打包 Linux x64 二进制（同样适用于 qemu 模拟的
-# arm64 / armv7 容器）。用法：
-#   bash scripts/ci-build-linux.sh [包名]
-# 包名默认携带架构信息，例如 aurora-desk-linux-arm64。
+# 在 Linux CI 容器内构建 Linux 二进制，并分「服务端 / 客户端」两个包打包
+# （同样适用于 qemu 模拟的 arm64 / armv7 容器）。用法：
+#   bash scripts/ci-build-linux.sh [平台后缀]
+# 平台后缀默认取 uname -m，例如 linux-x64 / linux-arm64。产物：
+#   dist/aurora-server-<平台>.tar.gz   relay + p2p-server（ARM 另附 p2p-probe）
+#   dist/aurora-client-<平台>.tar.gz   client + host + p2p-probe（ARM 默认不产出）
 set -euo pipefail
 
-pkg="${1:-aurora-desk-linux-$(uname -m)}"
+base="${1:-linux-$(uname -m)}"
+server_pkg="aurora-server-${base}"
+client_pkg="aurora-client-${base}"
 
-# ARM（SBC/NAS/电视盒子）是无头 host/relay 设备，GUI 主控端 aurora-client 在
-# 这些设备上不是首选使用方式，却会引入 eframe/egui/glow/winit/gtk3 一整套重依赖，
-# 是 QEMU 模拟编译耗时的大头。arm 包默认跳过它，只保留 host + relay + p2p。
+# ARM（SBC/NAS/电视盒子）是无头 relay 常驻设备，控制端 GUI aurora-client 与
+# 被控端 aurora-host 在这些设备上不是首选使用方式，却会引入 eframe/egui/glow/
+# winit/gtk3、xcap/enigo 等一整套重系统依赖，是 QEMU 模拟编译耗时的大头。
+# arm 包默认跳过它们，只出服务端包。
 # 设置 AURORA_BUILD_CLIENT=1 可强制包含（例如带显示器的树莓派做薄客户端）。
 skip_client=0
-case "$pkg" in
+case "$base" in
   *arm64*|*armv7*|*aarch64*) skip_client=1 ;;
 esac
 if [ "${AURORA_BUILD_CLIENT:-0}" = "1" ]; then
@@ -61,22 +66,34 @@ if [ "$skip_client" = "0" ]; then
     -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
 else
   cargo build --release \
-    -p aurora-host --bin aurora-host \
     -p aurora-relay --bin aurora-relay \
     -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
 fi
 
-mkdir -p "dist/$pkg"
-if [ "$skip_client" = "0" ]; then
-  cp target/release/aurora-client "dist/$pkg/"
+# 服务端包：relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）
+# + 独立 UDP 打洞服务 p2p-server。ARM 无客户端包，p2p-probe 一并放进服务端包，
+# 便于在无头设备上诊断 NAT 打洞连通性。
+mkdir -p "dist/$server_pkg"
+cp target/release/aurora-relay "dist/$server_pkg/"
+cp target/release/aurora-p2p-server "dist/$server_pkg/"
+if [ "$skip_client" = "1" ]; then
+  cp target/release/aurora-p2p-probe "dist/$server_pkg/"
 fi
-cp target/release/aurora-host "dist/$pkg/"
-cp target/release/aurora-relay "dist/$pkg/"
-cp target/release/aurora-p2p-server "dist/$pkg/"
-cp target/release/aurora-p2p-probe "dist/$pkg/"
-chmod +x "dist/$pkg"/*
-cp README.md "dist/$pkg/"
-cp -R docs "dist/$pkg/docs"
-tar -czf "dist/$pkg.tar.gz" -C dist "$pkg"
+chmod +x "dist/$server_pkg"/*
+cp README.md "dist/$server_pkg/"
+cp -R docs "dist/$server_pkg/docs"
+tar -czf "dist/$server_pkg.tar.gz" -C dist "$server_pkg"
+echo "packaged: dist/$server_pkg.tar.gz"
 
-echo "packaged: dist/$pkg.tar.gz"
+# 客户端包：控制端 GUI aurora-client + 被控端 aurora-host + P2P 诊断 aurora-p2p-probe
+if [ "$skip_client" = "0" ]; then
+  mkdir -p "dist/$client_pkg"
+  cp target/release/aurora-client "dist/$client_pkg/"
+  cp target/release/aurora-host "dist/$client_pkg/"
+  cp target/release/aurora-p2p-probe "dist/$client_pkg/"
+  chmod +x "dist/$client_pkg"/*
+  cp README.md "dist/$client_pkg/"
+  cp -R docs "dist/$client_pkg/docs"
+  tar -czf "dist/$client_pkg.tar.gz" -C dist "$client_pkg"
+  echo "packaged: dist/$client_pkg.tar.gz"
+fi
