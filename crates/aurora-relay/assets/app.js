@@ -538,14 +538,18 @@
     const event = call1("aurora_open_host", base64);
     if (event.kind === "welcome") {
       if (event.version !== (wasm.exports.aurora_protocol_version?.() ?? 3)) {
-        throw new Error(`协议版本不匹配: ${event.version}`);
+        const expectedVer = wasm.exports.aurora_protocol_version?.() ?? 3;
+        throw new Error(
+          `版本不一致，被控端为 ${event.app_version || "unknown"}（协议 v${event.version}），` +
+          `当前客户端协议 v${expectedVer}，请使用相同版本`
+        );
       }
       if (normalizeCode(event.session_code) !== expectedCode) {
         throw new Error("会话码校验失败，已拒绝此主机");
       }
       state.hostName = event.device_name || "远程桌面";
       $("host-name").textContent = `${event.device_name || "远程桌面"} · ${event.os || ""}`;
-      $("frame-meta").textContent = `协议 v${event.version} · ${event.monitors?.length || 0} 个显示器`;
+      $("frame-meta").textContent = `v${event.app_version || ""} · 协议 v${event.version} · ${event.monitors?.length || 0} 个显示器`;
       showViewer();
       const monitorId = event.monitors && event.monitors.length ? event.monitors[0].id : 0;
       currentMonitorId = monitorId;

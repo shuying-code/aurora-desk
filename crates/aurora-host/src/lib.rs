@@ -515,7 +515,19 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         bail!("客户端未发送 Hello");
     };
     if version != PROTOCOL_VERSION {
-        bail!("协议版本不兼容: {version}");
+        let msg = format!(
+            "版本不一致，请使用 aurora-desk v{} 版本（协议 v{}），当前客户端协议版本为 v{}",
+            env!("CARGO_PKG_VERSION"),
+            PROTOCOL_VERSION,
+            version
+        );
+        let _ = send_host(
+            &mut session,
+            &mut wire,
+            &HostMessage::Bye { reason: msg.clone() },
+        )
+        .await;
+        bail!("{msg}");
     }
     send_host(
         &mut session,

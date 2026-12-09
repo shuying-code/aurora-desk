@@ -560,7 +560,8 @@ async fn connect_once(
     let (welcome_version, welcome, welcome_code) = wait_welcome(&mut session, &mut wire)
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
-    validate_welcome(welcome_version, &welcome_code, &code).map_err(Failure::Auth)?;
+    validate_welcome(welcome_version, &welcome.app_version, &welcome_code, &code)
+        .map_err(Failure::Auth)?;
     *reconnect = ReconnectState::default();
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     events
@@ -588,11 +589,18 @@ async fn connect_once(
 
 fn validate_welcome(
     version: u16,
+    host_version: &str,
     session_code: &str,
     expected_code: &str,
 ) -> std::result::Result<(), String> {
     if version != PROTOCOL_VERSION {
-        return Err(format!("被控端协议版本不兼容: {version}"));
+        return Err(format!(
+            "版本不一致，被控端为 aurora-desk v{}（协议 v{}），当前客户端为 v{}（协议 v{}），请使用相同版本",
+            host_version,
+            version,
+            env!("CARGO_PKG_VERSION"),
+            PROTOCOL_VERSION
+        ));
     }
     if session_code != expected_code {
         return Err("被控端会话码不匹配".into());
@@ -2499,9 +2507,33 @@ mod tests {
 
     #[test]
     fn welcome_requires_matching_protocol_and_session_code() {
-        assert!(validate_welcome(PROTOCOL_VERSION, "ABC-DEF-GHJ", "ABC-DEF-GHJ").is_ok());
-        assert!(validate_welcome(PROTOCOL_VERSION + 1, "ABC-DEF-GHJ", "ABC-DEF-GHJ").is_err());
-        assert!(validate_welcome(PROTOCOL_VERSION, "ABC-DEF-GHK", "ABC-DEF-GHJ").is_err());
+        assert!(
+            validate_welcome(
+                PROTOCOL_VERSION,
+                env!("CARGO_PKG_VERSION"),
+                "ABC-DEF-GHJ",
+                "ABC-DEF-GHJ"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_welcome(
+                PROTOCOL_VERSION + 1,
+                "0.2.0",
+                "ABC-DEF-GHJ",
+                "ABC-DEF-GHJ"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_welcome(
+                PROTOCOL_VERSION,
+                env!("CARGO_PKG_VERSION"),
+                "ABC-DEF-GHK",
+                "ABC-DEF-GHJ"
+            )
+            .is_err()
+        );
     }
 
     #[test]
