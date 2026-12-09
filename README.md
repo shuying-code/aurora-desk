@@ -132,7 +132,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 
 ## 最近验证
 
-核对日期：`2026-12-07`，Windows 11 `10.0.26200`，Rust `1.97.1`。
+核对日期：`2026-12-09`，Windows 11 `10.0.26200`，Rust `1.97.1`。
 
 ```text
 cargo check --workspace --offline
@@ -147,6 +147,8 @@ cargo fmt --all -- --check
 cargo build --workspace --release --offline
   -> 通过
 ```
+
+打包复验（`2026-12-09`）：三端产物从当前 HEAD 全量重建——Windows x64 服务端 / 客户端两个 zip（`build-all-split.ps1 -Offline`，包内 relay 自检 `/health`、`/api/status`、`/app`、`aurora_core.wasm`、PWA manifest 全部 200，内嵌 P2P rendezvous 启停正常）、Android arm64 / armeabi-v7a 两个 APK（`build-android.ps1 -Abi all`，apksigner 校验签名通过）与 Web PWA `aurora-web-mobile.zip`；顺带修复 `-Offline` 参数在 Windows PowerShell 5.1 下被展开成单字符的缺陷，并为含中文注释的打包脚本补充 UTF-8 BOM。
 
 UDP rendezvous 本机验收（`2026-12-04`）：独立 `aurora-p2p-server` + 两个真实 `aurora-p2p-probe` 进程连续 3 轮双端 `punch_ok`；relay 设置 `AURORA_P2P_BIND` 后 `/health` 的 `p2p.rooms/probes` 正常增长。该结果只覆盖同机 UDP 回环，不代表真实 NAT 穿透。
 

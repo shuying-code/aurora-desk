@@ -230,10 +230,7 @@ mod tests {
             websocket_url("desk.example.com").unwrap(),
             "ws://desk.example.com:8765/ws"
         );
-        assert_eq!(
-            websocket_url("[::1]:8765").unwrap(),
-            "ws://[::1]:8765/ws"
-        );
+        assert_eq!(websocket_url("[::1]:8765").unwrap(), "ws://[::1]:8765/ws");
         assert_eq!(
             websocket_url("http://example.com").unwrap(),
             "ws://example.com/ws"

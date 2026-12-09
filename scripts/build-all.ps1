@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     # 跳过 WASM 重建（aurora_core.wasm 已是最新时可用）
     [switch]$SkipWebCore,
@@ -19,7 +19,8 @@ $env:CARGO_TARGET_DIR = $TargetDir
 
 Push-Location $repoRoot
 try {
-    $offlineArgs = if ($Offline) { @('--offline') } else { @() }
+    $offlineArgs = @()
+    if ($Offline) { $offlineArgs = @('--offline') }
     Write-Host "==> cargo build --workspace --release"
     cargo build --workspace --release @offlineArgs
     if ($LASTEXITCODE -ne 0) {

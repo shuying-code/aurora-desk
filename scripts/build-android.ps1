@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     # 要构建的 ABI：arm64 / armv7 / all（默认 all）
     [ValidateSet('arm64', 'armv7', 'all')]
