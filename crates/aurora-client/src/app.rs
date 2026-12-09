@@ -28,12 +28,16 @@ use crate::ui::{
     glass, icons, widgets,
 };
 
+// 由 build.rs 生成：docs/USER_GUIDE.md 与 docs/DEPLOYMENT.md 的完整内容。
+include!(concat!(env!("OUT_DIR"), "/embedded_docs.rs"));
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Connect,
     #[cfg(not(target_os = "android"))]
     Share,
     Settings,
+    Help,
 }
 
 struct RemoteView {
@@ -1429,6 +1433,7 @@ impl AuroraApp {
                     #[cfg(not(target_os = "android"))]
                     (Page::Share, icons::Icon::Broadcast, "允许被控"),
                     (Page::Settings, icons::Icon::Sliders, "设置"),
+                    (Page::Help, icons::Icon::Info, "帮助"),
                 ] {
                     if widgets::nav_tab(ui, icon, label, self.page == page).clicked() {
                         self.page = page;
@@ -2738,6 +2743,157 @@ impl AuroraApp {
             });
     }
 
+    fn help_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("帮助与文档")
+                .size(30.0)
+                .strong()
+                .color(theme::text_hi()),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "用户操作手册与服务端部署文档已内嵌到客户端，完全离线可用；完整内容见下方折叠区。",
+            )
+            .size(12.5)
+            .color(theme::text_low()),
+        );
+        ui.add_space(16.0);
+
+        // 三张快速上手卡片：被控 / 主控 / 服务端部署
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let card_w = ((ui.available_width() - 28.0) / 3.0).max(240.0);
+            glass::panel(ui, false, |ui| {
+                ui.set_width(card_w);
+                ui.label(RichText::new("被控端").size(14.0).strong());
+                ui.label(
+                    RichText::new("让这台电脑被远程控制")
+                        .size(10.5)
+                        .color(theme::text_mid()),
+                );
+                ui.add_space(6.0);
+                for (index, step) in [
+                    "「设置 → 网络与中继」填中继地址（公网为 wss://）",
+                    "「允许被控」点「启动被控」",
+                    "把会话码与密码通过可信渠道发给对方",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} ", index + 1))
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::accent()),
+                        );
+                        ui.label(RichText::new(*step).size(11.0).color(theme::text_hi()));
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+            glass::panel(ui, true, |ui| {
+                ui.set_width(card_w);
+                ui.label(RichText::new("控制端").size(14.0).strong());
+                ui.label(
+                    RichText::new("远程操作对方电脑")
+                        .size(10.5)
+                        .color(theme::text_mid()),
+                );
+                ui.add_space(6.0);
+                for (index, step) in [
+                    "「设置 → 网络与中继」填与对方一致的中继地址",
+                    "「连接远程」填会话码与密码，回车建立安全连接",
+                    "画面内直接键鼠操作；Ctrl+Alt+Shift+Q 快速断开",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} ", index + 1))
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::accent()),
+                        );
+                        ui.label(RichText::new(*step).size(11.0).color(theme::text_hi()));
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+            glass::panel(ui, false, |ui| {
+                ui.set_width(card_w);
+                ui.label(RichText::new("服务端").size(14.0).strong());
+                ui.label(
+                    RichText::new("部署 relay + TLS 反向代理")
+                        .size(10.5)
+                        .color(theme::text_mid()),
+                );
+                ui.add_space(6.0);
+                for (index, step) in [
+                    "取得 relay 产物（Docker 镜像 / Release 包 / 本地编译）",
+                    "启动 relay 并只监听回环，配置 Caddy/Nginx 反代",
+                    "放行 80/443 TCP；可选 UDP 8766 启用 P2P 打洞",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} ", index + 1))
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::accent()),
+                        );
+                        ui.label(RichText::new(*step).size(11.0).color(theme::text_hi()));
+                    });
+                    ui.add_space(2.0);
+                }
+                ui.add_space(6.0);
+                for (label, url) in [
+                    (
+                        "打开部署文档",
+                        "https://github.com/shuying-code/aurora-desk/blob/main/docs/DEPLOYMENT.md",
+                    ),
+                    (
+                        "打开操作手册",
+                        "https://github.com/shuying-code/aurora-desk/blob/main/docs/USER_GUIDE.md",
+                    ),
+                ] {
+                    if widgets::secondary_button(ui, label, 148.0, 28.0).clicked() {
+                        if let Err(error) = background::open_url(url) {
+                            self.push_notice(format!("无法打开文档链接：{error}"), theme::danger());
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.add_space(14.0);
+        egui::CollapsingHeader::new(
+            RichText::new("用户操作手册 · 完整内容（客户端用法 / 文件 / 剪贴板 / 常见问题）")
+                .size(14.0)
+                .strong(),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            md_view(ui, DOC_USER_GUIDE);
+        });
+        egui::CollapsingHeader::new(
+            RichText::new("服务端部署文档 · 完整内容（拓扑 / Caddy / Nginx / Docker / 验收）")
+                .size(14.0)
+                .strong(),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            md_view(ui, DOC_DEPLOYMENT);
+        });
+    }
+
     fn remote_session_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(2.0);
         let (host, os) = match &self.status {
@@ -3972,8 +4128,10 @@ impl eframe::App for AuroraApp {
             )
             .show(ctx, |ui| {
                 let remote_live = self.page == Page::Connect && self.status.is_live();
-                let scrollable =
-                    !remote_live && self.page != Page::Settings && ui.available_height() < 620.0;
+                let scrollable = !remote_live
+                    && self.page != Page::Settings
+                    && self.page != Page::Help
+                    && ui.available_height() < 620.0;
                 if scrollable {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -3982,6 +4140,7 @@ impl eframe::App for AuroraApp {
                             #[cfg(not(target_os = "android"))]
                             Page::Share => self.share_page(ui),
                             Page::Settings => self.settings_page(ui),
+                            Page::Help => self.help_page(ui),
                         });
                 } else {
                     match self.page {
@@ -3989,6 +4148,7 @@ impl eframe::App for AuroraApp {
                         #[cfg(not(target_os = "android"))]
                         Page::Share => self.share_page(ui),
                         Page::Settings => self.settings_page(ui),
+                        Page::Help => self.help_page(ui),
                     }
                 }
             });
@@ -4174,6 +4334,148 @@ fn security_badge(ui: &mut egui::Ui) {
         FontId::proportional(8.0),
         theme::text_low(),
     );
+}
+
+/// 极简 Markdown 渲染：标题、列表、编号、代码块、表格行（等宽原文）与
+/// 行内 `code` / **加粗**。仅服务于内嵌文档，不追求完整 Markdown 兼容。
+fn md_view(ui: &mut egui::Ui, text: &str) {
+    let mut fence: Option<String> = None;
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if let Some(buffer) = &mut fence {
+            if line.trim() == "```" {
+                let content = std::mem::take(buffer);
+                fence = None;
+                md_code_block(ui, &content);
+            } else {
+                buffer.push('\n');
+                buffer.push_str(line);
+            }
+            continue;
+        }
+        if line.trim() == "```" {
+            fence = Some(String::new());
+        } else if line.is_empty() {
+            ui.add_space(3.0);
+        } else if let Some(heading) = line.strip_prefix("### ") {
+            ui.add_space(8.0);
+            md_spans(ui, heading, 13.0, theme::text_hi(), true);
+        } else if let Some(heading) = line.strip_prefix("## ") {
+            ui.add_space(10.0);
+            md_spans(ui, heading, 15.5, theme::text_hi(), true);
+        } else if let Some(heading) = line.strip_prefix("# ") {
+            ui.add_space(12.0);
+            md_spans(ui, heading, 18.0, theme::accent_ice(), true);
+        } else if let Some(body) = line.strip_prefix("- ") {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.0;
+                ui.label(
+                    RichText::new("· ")
+                        .size(11.5)
+                        .strong()
+                        .color(theme::accent()),
+                );
+                md_spans(ui, body, 11.5, theme::text_hi(), false);
+            });
+        } else if line == "---" {
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(2.0);
+        } else if line.trim_start().starts_with('|') {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(line)
+                        .monospace()
+                        .size(10.0)
+                        .color(theme::text_mid()),
+                );
+            });
+        } else if let Some((number, rest)) = line.split_once(". ").filter(|(number, _)| {
+            !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit())
+        }) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.0;
+                ui.label(
+                    RichText::new(format!("{number} "))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme::accent()),
+                );
+                md_spans(ui, rest, 11.5, theme::text_hi(), false);
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                md_spans(ui, line, 11.5, theme::text_hi(), false);
+            });
+        }
+    }
+    if let Some(content) = fence {
+        md_code_block(ui, &content);
+    }
+}
+
+/// 在当前布局中逐段输出行内文本：`code`、**加粗** 与普通文本。
+fn md_spans(ui: &mut egui::Ui, line: &str, size: f32, color: Color32, heading: bool) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for (index, segment) in line.split('`').enumerate() {
+        if index % 2 == 1 {
+            ui.label(
+                RichText::new(segment)
+                    .monospace()
+                    .size(size)
+                    .color(theme::accent_ice()),
+            );
+            continue;
+        }
+        let mut rest = segment;
+        loop {
+            let Some(start) = rest.find("**") else {
+                if !rest.is_empty() {
+                    let text = RichText::new(rest).size(size).color(color);
+                    ui.label(if heading { text.strong() } else { text });
+                }
+                break;
+            };
+            if !rest[..start].is_empty() {
+                let text = RichText::new(&rest[..start]).size(size).color(color);
+                ui.label(if heading { text.strong() } else { text });
+            }
+            rest = &rest[start + 2..];
+            match rest.find("**") {
+                Some(end) => {
+                    ui.label(
+                        RichText::new(&rest[..end])
+                            .size(size)
+                            .strong()
+                            .color(theme::accent()),
+                    );
+                    rest = &rest[end + 2..];
+                }
+                None => {
+                    let text = RichText::new(rest).size(size).color(color);
+                    ui.label(if heading { text.strong() } else { text });
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn md_code_block(ui: &mut egui::Ui, content: &str) {
+    Frame::new()
+        .fill(theme::panel())
+        .stroke(Stroke::new(1.0_f32, theme::border()))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(content.trim_end())
+                    .monospace()
+                    .size(10.0)
+                    .color(theme::text_mid()),
+            );
+        });
+    ui.add_space(4.0);
 }
 
 fn compact_endpoint(value: &str) -> String {

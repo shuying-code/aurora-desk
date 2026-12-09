@@ -30,7 +30,8 @@ name: Release Build
 
 on:
   # 手动触发，无需任何输入：每次打包自动生成 release tag，
-  # 版本号在上次打包版本（git tag + ghcr 镜像 tag）基础上自动 +1
+  # 版本号格式 vMM.mm.pp，从 v00.00.01 开始逐次 +1，末段逢 10 进位到上一段
+  # （上一段同样逢 10 进位）；历史版本取 git tag + ghcr 镜像 tag 中的最大值。
   workflow_dispatch:
 
 permissions:
@@ -53,9 +54,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # 收集历史打包版本：git tags + ghcr 镜像 tags。
-          # 打包失败的运行同样会推 docker 镜像，纳入比较可保证
-          # “每次打包版本 +1”在失败重试后不会回退跳号。
+          # 收集历史打包版本（仅统计 vMM.mm.pp 格式）：git tags + ghcr 镜像 tags。
+          # 打包失败的运行同样会推 docker 镜像，纳入比较可保证版本递增在失败重试后
+          # 不会回退跳号。旧格式（如 v2026.12.x）不参与比较。
           REPO_LOWER="${GITHUB_REPOSITORY,,}"
           tags="$(
             {
@@ -72,19 +73,25 @@ jobs:
                   "https://ghcr.io/v2/${REPO_LOWER}/aurora-relay/tags/list" \
                   2>/dev/null | jq -r '.tags[]? // empty' 2>/dev/null || true
               fi
-            } | grep -E '^v[0-9]+(\.[0-9]+)+$' | sort -uV || true
+            } | grep -E '^v[0-9]{2}\.[0-9]{2}\.[0-9]{2}$' | sort -uV || true
           )"
 
           latest="$(printf '%s\n' "${tags}" | sed '/^$/d' | sort -uV | tail -1 || true)"
           if [ -z "${latest:-}" ]; then
-            next="v0.0.1"
+            next="v00.00.01"
           else
             ver="${latest#v}"
-            head="${ver%.*}"
-            last="${ver##*.}"
-            # 10# 前缀避免 bash 把 08/09 当作八进制解析报错；
-            # %02d 保持 v2026.12.08 这类两位日期风格
-            next="v$(printf '%s.%02d' "${head}" "$((10#$last + 1))")"
+            major="${ver%%.*}"
+            rest="${ver#*.}"
+            minor="${rest%%.*}"
+            patch="${rest#*.}"
+            # 10# 前缀避免 bash 把 08/09 当作八进制解析报错；各段两位十进制，
+            # 末段 +1，逢 10 归零并向上进位，中段同样处理，首段天然两位增长
+            m=$((10#$major)); n=$((10#$minor)); p=$((10#$patch))
+            p=$((p + 1))
+            if [ "$p" -ge 10 ]; then p=0; n=$((n + 1)); fi
+            if [ "$n" -ge 10 ]; then n=0; m=$((m + 1)); fi
+            next="v$(printf '%02d.%02d.%02d' "$m" "$n" "$p")"
           fi
           echo "tag=${next}" >> "$GITHUB_OUTPUT"
           echo "::notice::自动生成 release tag: ${next}（上次打包版本: ${latest:-无}）"

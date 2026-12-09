@@ -23,8 +23,9 @@
 `aurora-p2p-probe` 放入服务端包，便于在无头设备上诊断 NAT 打洞连通性。
 
 所有 artifacts 由 [.github/workflows/release.yml](../.github/workflows/release.yml)
-以 workflow_dispatch 手动触发（无需任何输入），每次运行自动生成 release tag 并在
-上次打包版本基础上 +1，release job 汇总统一定稿并生成
+以 workflow_dispatch 手动触发（无需任何输入）。release tag 使用 `vMM.mm.pp`
+格式，从 `v00.00.01` 开始逐次 +1，末段逢 10 进位到上一段；历史版本取 git tag
+与 ghcr 镜像 tag 中的最大值，release job 汇总统一定稿并生成
 `SHA256SUMS.txt`。Windows/macOS/Linux 包与 Docker 镜像内的 relay 都会在打包前重建
 `aurora-web-core` WASM 再编译，避免内嵌过期的浏览器客户端。
 
