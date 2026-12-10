@@ -201,6 +201,7 @@ pub enum ControlMessage {
         version: u16,
         client_name: String,
         client_os: String,
+        app_version: String,
     },
     RequestKeyframe,
     SetQuality(QualityUpdate),

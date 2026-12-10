@@ -214,6 +214,7 @@ pub unsafe extern "C" fn aurora_seal_hello(
                 version: PROTOCOL_VERSION,
                 client_name: name.to_string(),
                 client_os: os.to_string(),
+                app_version: env!("CARGO_PKG_VERSION").into(),
             },
         )
     })

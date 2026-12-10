@@ -512,6 +512,7 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         version,
         client_name,
         client_os,
+        app_version,
     } = hello
     else {
         bail!("客户端未发送 Hello");
@@ -530,6 +531,21 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         )
         .await;
         bail!("{msg}");
+    }
+    if app_version != env!("CARGO_PKG_VERSION") {
+        let _ = send_host(
+            &mut session,
+            &mut wire,
+            &HostMessage::Notice {
+                level: aurora_proto::NoticeLevel::Warning,
+                text: format!(
+                    "版本提示：控制端版本为 v{}，本机版本为 v{}，建议使用相同版本",
+                    app_version,
+                    env!("CARGO_PKG_VERSION")
+                ),
+            },
+        )
+        .await;
     }
     send_host(
         &mut session,

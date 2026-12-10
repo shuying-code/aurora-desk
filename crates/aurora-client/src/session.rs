@@ -552,6 +552,7 @@ async fn connect_once(
         version: aurora_proto::PROTOCOL_VERSION,
         client_name: config.client_name.clone(),
         client_os: std::env::consts::OS.into(),
+        app_version: env!("CARGO_PKG_VERSION").into(),
     };
     send_control(&mut session, &mut wire, &hello)
         .await
@@ -562,6 +563,18 @@ async fn connect_once(
         .map_err(|err| Failure::Network(err.to_string()))?;
     validate_welcome(welcome_version, &welcome.app_version, &welcome_code, &code)
         .map_err(Failure::Auth)?;
+    if welcome.app_version != env!("CARGO_PKG_VERSION") {
+        let _ = events
+            .send(ControllerEvent::Notice(
+                NoticeLevel::Warning,
+                format!(
+                    "版本提示：被控端版本为 v{}，本机版本为 v{}，建议使用相同版本",
+                    welcome.app_version,
+                    env!("CARGO_PKG_VERSION")
+                ),
+            ))
+            .await;
+    }
     *reconnect = ReconnectState::default();
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     events
@@ -595,15 +608,20 @@ fn validate_welcome(
 ) -> std::result::Result<(), String> {
     if version != PROTOCOL_VERSION {
         return Err(format!(
-            "版本不一致，被控端为 aurora-desk v{}（协议 v{}），当前客户端为 v{}（协议 v{}），请使用相同版本",
-            host_version,
+            "协议版本不一致：被控端协议 v{}，当前客户端协议 v{}，请使用相同版本的 aurora-desk",
             version,
-            env!("CARGO_PKG_VERSION"),
             PROTOCOL_VERSION
         ));
     }
     if session_code != expected_code {
         return Err("被控端会话码不匹配".into());
+    }
+    if host_version != env!("CARGO_PKG_VERSION") {
+        tracing::warn!(
+            host_version,
+            local_version = env!("CARGO_PKG_VERSION"),
+            "app version mismatch"
+        );
     }
     Ok(())
 }
@@ -626,8 +644,10 @@ async fn wait_welcome(
                 session_code,
             } => return Ok((version, host, session_code)),
             HostMessage::Notice { level, text } => {
-                let _ = level;
-                bail!("被控端拒绝会话: {text}");
+                if matches!(level, aurora_proto::NoticeLevel::Error) {
+                    bail!("被控端拒绝会话: {text}");
+                }
+                tracing::warn!(?level, %text, "handshake notice");
             }
             HostMessage::Bye { reason } => bail!("被控端关闭会话: {reason}"),
             _ => {}
