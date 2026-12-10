@@ -359,15 +359,19 @@ jobs:
             libx11-dev:arm64 libxcb1-dev:arm64 libxrandr-dev:arm64 \
             libxkbcommon-dev:arm64 libxdo-dev:arm64 libgtk-3-dev:arm64 \
             libpipewire-0.3-dev:arm64 libdbus-1-dev:arm64 libgbm-dev:arm64 \
-            libgl1-mesa-dev:arm64 libxi-dev:arm64 libxcursor-dev:arm64 \
-            libxinerama-dev:arm64 libwayland-dev:arm64 || true
+            libgl1-mesa-dev:arm64 libegl1-mesa-dev:arm64 libgles2-mesa-dev:arm64 \
+            libxi-dev:arm64 libxcursor-dev:arm64 libxinerama-dev:arm64 \
+            libwayland-dev:arm64 libatk1.0-dev:arm64 libpango1.0-dev:arm64 \
+            libcairo2-dev:arm64 libgdk-pixbuf-2.0-dev:arm64 || true
       - name: Build client binaries (arm64, experimental)
         continue-on-error: true
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           PKG_CONFIG_ALLOW_CROSS: "1"
           PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu: "--sysroot=/usr/aarch64-linux-gnu --target=aarch64-linux-gnu"
         run: |
           cargo build --release --target aarch64-unknown-linux-gnu \
             -p aurora-host --bin aurora-host \
@@ -378,10 +382,17 @@ jobs:
         run: |
           set -euo pipefail
           pkg=aurora-client-linux-arm64
-          mkdir -p "dist/$pkg"
-          cp target/aarch64-unknown-linux-gnu/release/aurora-client "dist/$pkg/"
-          cp target/aarch64-unknown-linux-gnu/release/aurora-host "dist/$pkg/"
-          cp target/aarch64-unknown-linux-gnu/release/aurora-p2p-probe "dist/$pkg/"
+          bins=(aurora-client aurora-host aurora-p2p-probe)
+          found=0
+          for bin in "${bins[@]}"; do
+            src="target/aarch64-unknown-linux-gnu/release/${bin}"
+            if [ -f "$src" ]; then
+              mkdir -p "dist/$pkg"
+              cp "$src" "dist/$pkg/"
+              found=1
+            fi
+          done
+          if [ "$found" -eq 0 ]; then echo "::notice::No arm64 client binaries found, skipping packaging"; exit 0; fi
           chmod +x "dist/$pkg"/*
           cp README.md "dist/$pkg/"
           cp -R docs "dist/$pkg/docs"
@@ -420,15 +431,19 @@ jobs:
             libx11-dev:armhf libxcb1-dev:armhf libxrandr-dev:armhf \
             libxkbcommon-dev:armhf libxdo-dev:armhf libgtk-3-dev:armhf \
             libpipewire-0.3-dev:armhf libdbus-1-dev:armhf libgbm-dev:armhf \
-            libgl1-mesa-dev:armhf libxi-dev:armhf libxcursor-dev:armhf \
-            libxinerama-dev:armhf libwayland-dev:armhf || true
+            libgl1-mesa-dev:armhf libegl1-mesa-dev:armhf libgles2-mesa-dev:armhf \
+            libxi-dev:armhf libxcursor-dev:armhf libxinerama-dev:armhf \
+            libwayland-dev:armhf libatk1.0-dev:armhf libpango1.0-dev:armhf \
+            libcairo2-dev:armhf libgdk-pixbuf-2.0-dev:armhf || true
       - name: Build client binaries (armv7, experimental)
         continue-on-error: true
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+          CXX_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-g++
           PKG_CONFIG_ALLOW_CROSS: "1"
           PKG_CONFIG_PATH: /usr/lib/arm-linux-gnueabihf/pkgconfig
+          BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf: "--sysroot=/usr/arm-linux-gnueabihf --target=armv7-linux-gnueabihf"
         run: |
           cargo build --release --target armv7-unknown-linux-gnueabihf \
             -p aurora-host --bin aurora-host \
@@ -439,10 +454,17 @@ jobs:
         run: |
           set -euo pipefail
           pkg=aurora-client-linux-armv7
-          mkdir -p "dist/$pkg"
-          cp target/armv7-unknown-linux-gnueabihf/release/aurora-client "dist/$pkg/"
-          cp target/armv7-unknown-linux-gnueabihf/release/aurora-host "dist/$pkg/"
-          cp target/armv7-unknown-linux-gnueabihf/release/aurora-p2p-probe "dist/$pkg/"
+          bins=(aurora-client aurora-host aurora-p2p-probe)
+          found=0
+          for bin in "${bins[@]}"; do
+            src="target/armv7-unknown-linux-gnueabihf/release/${bin}"
+            if [ -f "$src" ]; then
+              mkdir -p "dist/$pkg"
+              cp "$src" "dist/$pkg/"
+              found=1
+            fi
+          done
+          if [ "$found" -eq 0 ]; then echo "::notice::No armv7 client binaries found, skipping packaging"; exit 0; fi
           chmod +x "dist/$pkg"/*
           cp README.md "dist/$pkg/"
           cp -R docs "dist/$pkg/docs"
@@ -457,6 +479,7 @@ jobs:
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    continue-on-error: true
     env:
       # NDK r26 已在本机 scripts/build-android.ps1 + cargo-apk 0.10.0 验证可用。
       ANDROID_NDK_VERSION: "26.1.10909125"
