@@ -136,6 +136,7 @@ ControlMessage::P2pAck { generation: u32, seq: u64 }
 - QUIC 的 `P2P_IDLE_TIMEOUT` 为 5 秒、keep-alive 1 秒；P2P 应用层心跳每 2 秒，host ACK 超时 4 秒，client 数据超时 5 秒。
 
 服务端约束：总房间数默认 1024（`AURORA_P2P_MAX_ROOMS`），房间 120 秒无探测后清理，按来源 IP 令牌桶限流（默认 40 突发、20 个/秒），畸形或超长 UDP 包静默丢弃。`aurora-relay` 设置 `AURORA_P2P_BIND` 时会在同一进程启动该服务；也可以独立运行 `aurora-p2p-server`。
+服务端约束：总房间数默认 1024（`AURORA_P2P_MAX_ROOMS`），房间 120 秒无探测后清理，按来源 IP 令牌桶限流（默认 40 突发、20 个/秒），畸形或超长 UDP 包静默丢弃。P2P rendezvous 服务已内置在 `aurora-relay` 中，默认启动；可通过 `AURORA_P2P_ENABLED=0` 关闭。
 
 同一 UDP 端口还兼容 RFC 5389 的基础 STUN Binding 请求：识别 `0x0001` Binding Request 和 `0x2112A442` magic cookie，返回 `0x0101` Binding Success，并带 `XOR-MAPPED-ADDRESS` 属性。该实现没有 STUN 认证、MESSAGE-INTEGRITY、TURN Allocation 或中继能力，不能当作完整 STUN/TURN 服务。
 

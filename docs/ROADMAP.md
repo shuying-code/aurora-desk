@@ -54,6 +54,7 @@
 - [x] UDP rendezvous 服务端：按会话码维护 host/controller endpoint，房间 120 秒过期、房间上限、按来源 IP 探测限流、畸形包丢弃。
 - [x] 打洞客户端与 `aurora-p2p-probe` CLI，同 socket 收发 punch 包，兼容 Windows `WSAECONNRESET`/`WSAEMSGSIZE`。
 - [x] `aurora-p2p-server` 独立进程；`aurora-relay` 可通过 `AURORA_P2P_BIND` 同进程启动，`/health` 返回 `p2p` 状态。
+- [x] P2P rendezvous 服务已内置在 `aurora-relay` 中（默认启用，`AURORA_P2P_BIND` 覆盖地址，`AURORA_P2P_ENABLED=0` 关闭），`/health` 返回 `p2p` 状态。
 - [x] 19 个自动测试；Windows 本机连续 3 轮双进程 `punch_ok`，并新增 QUIC + Noise 打洞后往返、错误 session id 拒绝、60 KiB 多 UDP datagram 分片测试。
 - [x] 基础 STUN Binding（RFC 5389）兼容：同一 UDP 端口返回 XOR-MAPPED-ADDRESS，无认证。
 - [ ] TURN/中继回退。
@@ -123,6 +124,7 @@
 - [x] 保存不含明文密码的回环证据与 GUI 截图。
 - [x] relay 中断后的完整重连成功路径验收（`aurora-smoke --reconnect` + relay 进程重启）。
 - [x] 独立 `aurora-p2p-server` + relay + host + client 三进程 1600×900 P2P 数据面 smoke：`frame via_p2p=true`，UDP datagram 计数增长。
+- [x] relay（内置 P2P）+ host + client 三进程 1600×900 P2P 数据面 smoke：`frame via_p2p=true`，UDP datagram 计数增长。
 - [x] relay + host + `aurora-smoke` 双向文件传输：800033 字节上传 + 500035 字节下载，SHA-256 一致，无临时文件残留。
 
 ## P1：可用性与质量

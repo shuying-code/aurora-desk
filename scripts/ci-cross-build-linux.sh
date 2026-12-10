@@ -65,11 +65,10 @@ cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-rela
 # 单次 cargo build 编译所有二进制，避免逐个 -p 编译时共享依赖被重复编译
 cargo build --release --target "$target" \
   -p aurora-relay --bin aurora-relay \
-  -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
+  -p aurora-p2p --bin aurora-p2p-probe
 
 mkdir -p "dist/$pkg"
 cp "target/$target/release/aurora-relay" "dist/$pkg/"
-cp "target/$target/release/aurora-p2p-server" "dist/$pkg/"
 cp "target/$target/release/aurora-p2p-probe" "dist/$pkg/"
 chmod +x "dist/$pkg"/*
 cp README.md "dist/$pkg/"

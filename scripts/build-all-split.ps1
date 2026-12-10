@@ -41,7 +41,7 @@ try {
     $serverPackage = @{
         Dir = Join-Path $repoRoot "dist\aurora-server-windows-x64"
         Zip = Join-Path $repoRoot "dist\aurora-server-windows-x64.zip"
-        Bins = @("aurora-relay.exe", "aurora-p2p-server.exe")
+        Bins = @("aurora-relay.exe")
     }
     # client: controller GUI + controlled host + P2P connectivity probe
     $clientPackage = @{

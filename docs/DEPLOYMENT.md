@@ -18,7 +18,7 @@
 | 方式 | 说明 |
 | --- | --- |
 | Docker 镜像（推荐） | `docker pull ghcr.io/<owner>/<repo>/aurora-relay:latest`；linux/amd64 + linux/arm64 双架构，镜像内置同源 Web 控制台、`/app` 与 `/health` 健康检查，非 root 运行 |
-| Release 产物包 | GitHub Actions 手动触发 `Release Build` 后下载 `aurora-server-linux-x64.tar.gz`（arm64/armv7 对应 `-arm64`/`-armv7`），内含 `aurora-relay` 与 `aurora-p2p-server`；`aurora-p2p-probe` 诊断工具在客户端包（ARM 仅有服务端包，probe 随服务端包），产物矩阵见 PACKAGING.md |
+| Release 产物包 | GitHub Actions 手动触发 `Release Build` 后下载 `aurora-server-linux-x64.tar.gz`（arm64/armv7 对应 `-arm64`/`-armv7`），内含 `aurora-relay` 与 `P2P rendezvous（已内置在 aurora-relay 中）`；`aurora-p2p-probe` 诊断工具在客户端包（ARM 仅有服务端包，probe 随服务端包），产物矩阵见 PACKAGING.md |
 | 本地编译 | 改过 `aurora-proto`/`aurora-web-core` 时先重建 WASM，再编译 relay |
 
 ```powershell
@@ -105,7 +105,7 @@ relay 全部环境变量（同一份适用于裸二进制与容器）：
 | `AURORA_P2P_BIND` | 未设置 | 设为 `0.0.0.0:8766` 时同进程启动 UDP rendezvous；不需要 P2P 就保持未设置 |
 | `AURORA_P2P_MAX_ROOMS` | `1024` | 打洞房间上限 |
 | `AURORA_P2P_ROOM_TTL_SECS` | `120` | 打洞房间过期秒数 |
-| `RUST_LOG` | `aurora_relay=info,warn` | 日志过滤（独立 `aurora-p2p-server` 默认 `aurora_p2p=info,warn`） |
+| `RUST_LOG` | `aurora_relay=info,warn` | 日志过滤（独立 `P2P rendezvous（已内置在 aurora-relay 中）` 默认 `aurora_p2p=info,warn`） |
 
 启动后先确认端口归属：`8765` 只有回环/私网监听，UDP 在需要 P2P 时才存在。
 
@@ -163,7 +163,7 @@ Browser Controller ── https://desk.example.com/app + wss://desk.example.com/
                       （页面/WASM 与 WebSocket 均由同一个 relay 同源提供）
 
 Controller ── UDP 公网:8766 ──┐
-                              ├─ aurora-p2p-server（或 relay 内嵌 AURORA_P2P_BIND）
+                              ├─ P2P rendezvous（已内置在 aurora-relay 中）（或 relay 内嵌 AURORA_P2P_BIND）
 Host       ── UDP 公网:8766 ──┘
 
 Controller ══ QUIC over punched UDP（随机源端口，P2P 优先）══ Host
@@ -259,13 +259,13 @@ Get-NetTCPConnection -LocalPort 8765 -State Listen |
 两种启动方式，任选其一：
 
 1. relay 内嵌：按上一节设置 `AURORA_P2P_BIND=0.0.0.0:8766`，relay 日志会出现 `Aurora P2P rendezvous listening`，`/health` 会出现 `p2p` 字段。
-2. 独立进程：
+2. （P2P 已默认内置于 aurora-relay，无需独立启动）：
 
 ```powershell
 $env:AURORA_P2P_BIND = '0.0.0.0:8766'
 $env:AURORA_P2P_MAX_ROOMS = '1024'
 $env:AURORA_P2P_ROOM_TTL_SECS = '120'
-cargo run -p aurora-p2p --bin aurora-p2p-server --release --offline
+cargo run -p aurora-p2p --bin P2P rendezvous（已内置在 aurora-relay 中） --release --offline
 ```
 
 防火墙需要放行 **UDP 8766**（或自定义端口）用于 rendezvous；打洞后的 QUIC 数据流使用双方 peer 的临时 UDP 源端口，而不是固定 8766，因此两端主机防火墙/nat 设备必须允许出站 UDP 和返回流量。服务端会向探测方回复其公网 UDP endpoint 与同房间 peer 地址，不转发屏幕内容；同一端口也回答基础 STUN Binding 请求，但它不是 TURN，不能保证对称 NAT 可直连。跨公网使用前至少用两台不同网络的机器运行 `aurora-p2p-probe` 和 `aurora-smoke --p2p --require-p2p` 验收。

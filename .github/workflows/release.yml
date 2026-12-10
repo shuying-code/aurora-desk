@@ -5,7 +5,7 @@ name: Release Build
 # - macos universal（tar.gz ×2，lipo 合并 x86_64 + aarch64）
 # - linux x64（tar.gz ×2）、arm64 / armv7（仅服务端 tar.gz，覆盖树莓派、
 #   刷了 Linux 的电视盒子 / NAS / SBC）
-# 服务端包 = aurora-relay（内嵌 Web 控制台/浏览器客户端）+ aurora-p2p-server；
+# 服务端包 = aurora-relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）；
 # 客户端包 = aurora-client（控制端 GUI）+ aurora-host（被控端）+ aurora-p2p-probe。
 # - android：aurora-client 打包为 controller 端 APK（arm64-v8a + armeabi-v7a，
 #   手机与 Android TV 盒子可安装）
@@ -114,13 +114,13 @@ jobs:
           cargo build --release -p aurora-host --bin aurora-host
           cargo build --release -p aurora-relay --bin aurora-relay
           cargo build --release -p aurora-client --bin aurora-client
-          cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
+          cargo build --release -p aurora-p2p --bin aurora-p2p-probe
       - name: Package (client / server split)
         shell: pwsh
         run: |
-          # 服务端：relay（内嵌 Web 控制台/浏览器客户端）+ 独立 UDP 打洞服务
+          # 服务端：relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）
           $packages = @(
-            @{ Name = "aurora-server-windows-x64"; Bins = @("aurora-relay.exe", "aurora-p2p-server.exe") },
+            @{ Name = "aurora-server-windows-x64"; Bins = @("aurora-relay.exe") },
             @{ Name = "aurora-client-windows-x64"; Bins = @("aurora-client.exe", "aurora-host.exe", "aurora-p2p-probe.exe") }
           )
           foreach ($pkg in $packages) {
@@ -163,12 +163,12 @@ jobs:
           cargo build --release --target aarch64-pc-windows-msvc -p aurora-host --bin aurora-host
           cargo build --release --target aarch64-pc-windows-msvc -p aurora-relay --bin aurora-relay
           cargo build --release --target aarch64-pc-windows-msvc -p aurora-client --bin aurora-client
-          cargo build --release --target aarch64-pc-windows-msvc -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
+          cargo build --release --target aarch64-pc-windows-msvc -p aurora-p2p --bin aurora-p2p-probe
       - name: Package (arm64, client / server split)
         shell: pwsh
         run: |
           $packages = @(
-            @{ Name = "aurora-server-windows-arm64"; Bins = @("aurora-relay.exe", "aurora-p2p-server.exe") },
+            @{ Name = "aurora-server-windows-arm64"; Bins = @("aurora-relay.exe") },
             @{ Name = "aurora-client-windows-arm64"; Bins = @("aurora-client.exe", "aurora-host.exe", "aurora-p2p-probe.exe") }
           )
           foreach ($pkg in $packages) {
@@ -209,14 +209,13 @@ jobs:
             cargo build --release -p aurora-host --bin aurora-host --target "$target"
             cargo build --release -p aurora-relay --bin aurora-relay --target "$target"
             cargo build --release -p aurora-client --bin aurora-client --target "$target"
-            cargo build --release -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe --target "$target"
+            cargo build --release -p aurora-p2p --bin aurora-p2p-probe --target "$target"
           done
           server="dist/aurora-server-macos-universal"
           client="dist/aurora-client-macos-universal"
           mkdir -p "$server" "$client"
           # 服务端：relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）
-          # + 独立 UDP 打洞服务 p2p-server
-          for bin in aurora-relay aurora-p2p-server; do
+          for bin in aurora-relay; do
             lipo -create \
               -output "$server/$bin" \
               "target/aarch64-apple-darwin/release/$bin" \
@@ -313,14 +312,13 @@ jobs:
           cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
           cargo build --release --target x86_64-unknown-linux-musl \
             -p aurora-relay --bin aurora-relay \
-            -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
+            -p aurora-p2p --bin aurora-p2p-probe
       - name: Package musl server bundle
         run: |
           set -euo pipefail
           pkg=aurora-server-linux-x64-musl
           mkdir -p "dist/$pkg"
           cp target/x86_64-unknown-linux-musl/release/aurora-relay "dist/$pkg/"
-          cp target/x86_64-unknown-linux-musl/release/aurora-p2p-server "dist/$pkg/"
           cp target/x86_64-unknown-linux-musl/release/aurora-p2p-probe "dist/$pkg/"
           chmod +x "dist/$pkg"/*
           cp README.md "dist/$pkg/"

@@ -38,6 +38,7 @@ use tracing::{debug, info, warn};
 use crate::admin::{AdminAuth, AdminLoginError};
 
 const MAX_ROOMS_DEFAULT: usize = 512;
+const P2P_PORT_DEFAULT: u16 = 8766;
 /// Every relay payload is one complete Noise transport message, so the wire
 /// limit is 65,535 bytes including the 16-byte AEAD tag.
 const MAX_PAYLOAD_BYTES: usize = MAX_WIRE_PAYLOAD + 16;
@@ -363,15 +364,21 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Start the P2P rendezvous service. Enabled by default; set
+/// `AURORA_P2P_ENABLED=0` to disable. The bind address defaults to
+/// `0.0.0.0:8766` and can be overridden via `AURORA_P2P_BIND`.
 async fn start_p2p() -> anyhow::Result<Option<RendezvousServer>> {
-    let Some(bind) = std::env::var("AURORA_P2P_BIND")
+    if let Ok(value) = std::env::var("AURORA_P2P_ENABLED") {
+        if matches!(value.trim().to_lowercase().as_str(), "0" | "false" | "off") {
+            info!("P2P rendezvous disabled via AURORA_P2P_ENABLED");
+            return Ok(None);
+        }
+    }
+    let bind: SocketAddr = std::env::var("AURORA_P2P_BIND")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
-    };
-    let bind: SocketAddr = bind
+        .unwrap_or_else(|| format!("0.0.0.0:{P2P_PORT_DEFAULT}"))
         .parse()
         .context("AURORA_P2P_BIND must be a literal IP:PORT")?;
     let max_rooms = std::env::var("AURORA_P2P_MAX_ROOMS")

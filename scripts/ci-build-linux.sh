@@ -63,19 +63,18 @@ if [ "$skip_client" = "0" ]; then
     -p aurora-host --bin aurora-host \
     -p aurora-relay --bin aurora-relay \
     -p aurora-client --bin aurora-client \
-    -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
+    -p aurora-p2p --bin aurora-p2p-probe
 else
   cargo build --release \
     -p aurora-relay --bin aurora-relay \
-    -p aurora-p2p --bin aurora-p2p-server --bin aurora-p2p-probe
+    -p aurora-p2p --bin aurora-p2p-probe
 fi
 
-# 服务端包：relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）
-# + 独立 UDP 打洞服务 p2p-server。ARM 无客户端包，p2p-probe 一并放进服务端包，
+# 服务端包：relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）。
+# ARM 无客户端包，p2p-probe 一并放进服务端包，
 # 便于在无头设备上诊断 NAT 打洞连通性。
 mkdir -p "dist/$server_pkg"
 cp target/release/aurora-relay "dist/$server_pkg/"
-cp target/release/aurora-p2p-server "dist/$server_pkg/"
 if [ "$skip_client" = "1" ]; then
   cp target/release/aurora-p2p-probe "dist/$server_pkg/"
 fi

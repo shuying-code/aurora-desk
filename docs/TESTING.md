@@ -283,7 +283,8 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-reconnect-frame
 $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 $env:AURORA_P2P_BIND = '127.0.0.1:18766'
 $env:AURORA_P2P_MAX_ROOMS = '8'
-cargo run -p aurora-p2p --bin aurora-p2p-server --release --offline
+# P2P rendezvous is now built into aurora-relay; start relay with P2P enabled:
+cargo run -p aurora-relay --release --offline
 ```
 
 终端 2 和终端 3 分别运行 host/controller 探测（先启动哪个都行）：
@@ -321,7 +322,7 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-evidence-20
 
 目标是证明真实屏幕帧走的是打洞后的 UDP P2P，而不是只证明 relay 可用。需要三个独立进程：
 
-1. 独立 `aurora-p2p-server`（UDP `127.0.0.1:18766`）。
+1. relay 内置 P2P（UDP 127.0.0.1:18766）。
 2. host 连接 relay，并加 `--p2p 127.0.0.1:18766`。
 3. `aurora-smoke` 连接同一 relay，加 `--p2p 127.0.0.1:18766 --require-p2p`。
 
@@ -330,7 +331,8 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-evidence-20
 ```powershell
 # 终端 1：p2p rendezvous
 $env:AURORA_P2P_BIND = '127.0.0.1:18766'
-cargo run -p aurora-p2p --bin aurora-p2p-server --release --offline
+# P2P rendezvous is now built into aurora-relay; start relay with P2P enabled:
+cargo run -p aurora-relay --release --offline
 
 # 终端 2：relay
 $env:AURORA_BIND = '127.0.0.1:18765'

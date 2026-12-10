@@ -21,7 +21,6 @@
 | 服务器 / NAS | `ghcr.io/<owner>/<repo>/aurora-relay:latest` | linux/amd64 + linux/arm64 | relay 常驻服务，含同源 Web 控制台与 `/app` |
 
 服务端包 = `aurora-relay`（内嵌 Web 控制台、浏览器客户端与 P2P rendezvous）+
-`aurora-p2p-server`（独立 UDP 打洞服务）；客户端包 = `aurora-client`（控制端 GUI）+
 `aurora-host`（被控端）+ `aurora-p2p-probe`（P2P 连通性诊断）。ARM 服务端包内的
 `aurora-p2p-probe` 便于在无头设备上诊断 NAT 打洞连通性；ARM 客户端包为实验变体，
 交叉编译缺库时缺席但不影响其余产物。
@@ -50,7 +49,7 @@ linux-arm64 / linux-armv7 / android / web / docker + release 各 job 完成。
   （`aarch64-unknown-linux-gnu` / `armv7-unknown-linux-gnueabihf`），
   编译时间从 2 小时以上降到几分钟。
 - X64 平台分 `aurora-server-*` / `aurora-client-*` 两个包；ARM 只出服务端包，
-  内容为 `aurora-relay` + `aurora-p2p-server` + `aurora-p2p-probe`：
+  内容为 `aurora-relay` + `aurora-p2p-probe`：
   ARM 定位是无头 relay 常驻设备
   （NAS/电视盒子/服务器），被控端 `aurora-host` 依赖 xcap/enigo
   （X11/Wayland/pipewire 系统库）难以可靠交叉编译，且无头设备也用不到屏幕采集；
@@ -78,7 +77,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-all-split.ps
 ```
 
 - `dist\aurora-server-windows-x64.zip`：服务端，`aurora-relay.exe`（内嵌 Web 控制台、
-  浏览器客户端与 P2P rendezvous）+ `aurora-p2p-server.exe`（独立 UDP 打洞服务）。
+  浏览器客户端与 P2P rendezvous）。
 - `dist\aurora-client-windows-x64.zip`：客户端，`aurora-client.exe`（控制端 GUI）
   + `aurora-host.exe`（被控端）+ `aurora-p2p-probe.exe`（P2P 连通性诊断）。
 
@@ -124,7 +123,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 解压 `aurora-client-windows-x64.zip` 后直接运行 `aurora-client.exe`（控制端）或
 `aurora-host.exe`（被控端）；`aurora-server-windows-x64.zip` 是服务端包，
-内含 `aurora-relay.exe` 与 `aurora-p2p-server.exe`。
+内含 `aurora-relay.exe`。
 二进制未签名，SmartScreen 可能拦截，需手动"仍要运行"。
 
 ### macOS
@@ -139,6 +138,7 @@ xattr -dr com.apple.quarantine aurora-client-macos-universal  # 未公证产物�
 控制端通过 `aurora-client-macos-universal/Aurora Desk.app` 运行（`.app` bundle 与
 ad-hoc 签名可让 macOS 的屏幕录制/辅助功能授权稳定绑定到应用）；`aurora-host`
 同在该客户端包内，为命令行工具；`aurora-relay` / `aurora-p2p-server` 在服务端包。
+同在该客户端包内，为命令行工具；`aurora-relay` 在服务端包。
 首次运行 host 需在「系统设置 → 隐私与安全性」授予屏幕录制与
 辅助功能，授权后重启应用。未用 Developer ID 签名未公证，替代分发的安装体验不可承诺。
 

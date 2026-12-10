@@ -1,6 +1,6 @@
 # Aurora Desk
 
-Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应用同时提供「连接远程」「允许被控」「设置」三个入口。`0.1.0` 已在 Windows 本机跑通一条真实核心闭环：中继配对、被控端屏幕采集、JPEG 帧传输、主控端显示、键鼠回注和错误密码拒绝均有对应实现或可复现验证。服务端由 `aurora-relay`（WebSocket 中继 + 同源 Web 控制台 + 浏览器客户端）和 `aurora-p2p-server`（UDP rendezvous/打洞服务）组成；屏幕数据面支持 P2P 直连优先，失败自动回退 relay。
+Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应用同时提供「连接远程」「允许被控」「设置」三个入口。`0.1.0` 已在 Windows 本机跑通一条真实核心闭环：中继配对、被控端屏幕采集、JPEG 帧传输、主控端显示、键鼠回注和错误密码拒绝均有对应实现或可复现验证。服务端由 `aurora-relay`（WebSocket 中继 + 同源 Web 控制台 + 浏览器客户端）和 `aurora-relay` 内置 P2P rendezvous（默认启用，无需独立进程）组成；屏幕数据面支持 P2P 直连优先，失败自动回退 relay。
 
 这不是生产版，也不是“完整支持 Windows/macOS/Linux”。当前真实实机验证只在 Windows 完成；macOS 和 Linux 只保留了跨平台代码路径，尚未验收。
 

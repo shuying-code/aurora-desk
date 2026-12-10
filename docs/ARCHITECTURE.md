@@ -10,6 +10,7 @@
 | `aurora-file` | library | 文件接收/发送状态机：安全文件名、临时文件、长度与 SHA-256 校验、原子改名、共享目录扫描、单遍摘要与磁盘配额 | 已实现，11 个测试；relay 回环双向文件 smoke 通过 |
 | `aurora-relay` | binary | WebSocket 房间、密文转发、按字节/按房间/按来源 IP 限流、背压、房间清理；管理员登录、受保护在线成员快照、浏览器远控入口；可选内嵌 UDP rendezvous | 已实现，24 个测试，含真实 WebSocket、管理员 Cookie/限流/登录态、在线成员与 Secure Cookie、`/health` P2P 字段、同源 HTML/CSS/JS/WASM/PWA 资源与公开状态泄漏检查 |
 | `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-server` / `aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
+| `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
 | `aurora-clipboard` | library | 独立阻塞线程上的文本剪贴板桥接 | 已实现，1 个测试；待双机实机验收 |
 | `aurora-host` | library + binary | xcap 采集、SIMD 下载（`fast_image_resize`）、瓦片脏矩形检测、局部帧 JPEG 编码、输入注入、HostSession、P2P 帧发送与 relay 回退、CLI | 已实现，30 个测试（lib 25 + main 5）；Windows 真实回环验证 |
 | `aurora-client` | library + GUI + smoke | controller session、整帧/局部帧接收、画布合成与局部纹理上传、zune-jpeg 快速解码、P2P 回退、egui 三页 GUI、`aurora-smoke`；Android APK 控制端 | 已实现，38 个测试；GUI 与真实 P2P 帧验证 |
@@ -77,7 +78,7 @@ flowchart LR
 
 ### 2.4 P2P rendezvous 与数据面
 
-- `aurora-p2p-server` 绑定一个 UDP 端口（默认 `0.0.0.0:8766`），按会话码维护 host/controller 的最新公网 endpoint 与 nonce。
+- `aurora-relay` 内置 P2P rendezvous 服务（默认 `0.0.0.0:8766`），按会话码维护 host/controller 的最新公网 endpoint 与 nonce。可通过 `AURORA_P2P_ENABLED=0` 关闭、`AURORA_P2P_BIND` 覆盖绑定地址。
 - 每个探测包是固定 29 字节二进制帧；服务端只回复 JSON 的 `observed`/`peer` 地址，不转发任何屏幕、密码或 Noise 数据。
 - 同一 UDP 端口兼容 RFC 5389 基础 STUN Binding，返回 `XOR-MAPPED-ADDRESS`；无认证、无 TURN。
 - 房间默认 120 秒无探测后过期；有总房间上限和按来源 IP 的探测令牌桶，畸形/超长包直接丢弃。
