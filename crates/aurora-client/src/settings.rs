@@ -146,7 +146,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            relay_url: format!("ws://127.0.0.1:{}", aurora_proto::DEFAULT_PORT),
+            relay_url: String::new(),
             p2p_server: String::new(),
             display_name: default_device_name(),
             quality: 72,
@@ -219,9 +219,6 @@ impl Settings {
         if self.display_name.trim().is_empty() {
             self.display_name = default_device_name();
         }
-        if self.relay_url.trim().is_empty() {
-            self.relay_url = Self::default().relay_url;
-        }
         self.p2p_server = self.p2p_server.trim().to_string();
         self.file_download_dir = self.file_download_dir.trim().to_string();
         if self.file_download_dir.is_empty() {
@@ -282,7 +279,6 @@ mod tests {
         settings.clamp();
         assert!(settings.quality >= 20 && settings.quality <= 92);
         assert!(settings.max_width >= 480);
-        assert!(!settings.relay_url.trim().is_empty());
         assert!(!settings.display_name.trim().is_empty());
         assert!(!settings.allow_clipboard_text);
         assert_eq!(settings.file_receive_quota_gb, 16);
@@ -316,7 +312,6 @@ mod tests {
         assert_eq!(settings.target_fps, 1);
         assert_eq!(settings.file_receive_quota_gb, 1024);
         assert_eq!(settings.web_ui_port, 1024);
-        assert!(!settings.relay_url.trim().is_empty());
         assert!(!settings.display_name.trim().is_empty());
         assert_eq!(
             settings.global_hotkey,

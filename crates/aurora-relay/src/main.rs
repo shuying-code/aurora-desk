@@ -39,7 +39,7 @@ use crate::admin::{AdminAuth, AdminLoginError};
 use crate::admin::{ChangePasswordError, load_password_hash, resolve_config_path};
 
 const MAX_ROOMS_DEFAULT: usize = 512;
-const P2P_PORT_DEFAULT: u16 = 8766;
+const P2P_PORT_DEFAULT: u16 = aurora_proto::DEFAULT_PORT;
 /// Every relay payload is one complete Noise transport message, so the wire
 /// limit is 65,535 bytes including the 16-byte AEAD tag.
 const MAX_PAYLOAD_BYTES: usize = MAX_WIRE_PAYLOAD + 16;
@@ -372,7 +372,7 @@ async fn main() -> anyhow::Result<()> {
 
 /// Start the P2P rendezvous service. Enabled by default; set
 /// `AURORA_P2P_ENABLED=0` to disable. The bind address defaults to
-/// `0.0.0.0:8766` and can be overridden via `AURORA_P2P_BIND`.
+/// `0.0.0.0:8765` (same port as the relay) and can be overridden via `AURORA_P2P_BIND`.
 async fn start_p2p() -> anyhow::Result<Option<RendezvousServer>> {
     if let Ok(value) = std::env::var("AURORA_P2P_ENABLED") {
         if matches!(value.trim().to_lowercase().as_str(), "0" | "false" | "off") {
@@ -595,6 +595,16 @@ struct StatusResponse {
     /// carried payload traffic yet. Never includes room codes or secrets.
     last_activity_secs: Option<u64>,
     p2p: P2pStatusInfo,
+    sessions: Vec<SessionInfo>,
+}
+
+#[derive(Serialize)]
+struct SessionInfo {
+    host_ip: Option<String>,
+    controller_ip: Option<String>,
+    host_name: Option<String>,
+    controller_name: Option<String>,
+    connected_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -649,6 +659,22 @@ fn build_status(state: &AppState, guard: &RelayState, now: Instant) -> StatusRes
             rate_limited: 0,
         },
     };
+    let sessions: Vec<SessionInfo> = guard
+        .rooms
+        .values()
+        .filter_map(|room| {
+            let host = room.host.as_ref()?;
+            Some(SessionInfo {
+                host_ip: Some(host.ip.to_string()),
+                controller_ip: room.controller.as_ref().map(|c| c.ip.to_string()),
+                host_name: None,
+                controller_name: None,
+                connected_secs: now
+                    .saturating_duration_since(host.connected_at)
+                    .as_secs(),
+            })
+        })
+        .collect();
     StatusResponse {
         service: "aurora-desk-relay",
         version: env!("CARGO_PKG_VERSION"),
@@ -660,6 +686,7 @@ fn build_status(state: &AppState, guard: &RelayState, now: Instant) -> StatusRes
         controllers,
         last_activity_secs,
         p2p,
+        sessions,
     }
 }
 

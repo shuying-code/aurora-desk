@@ -188,6 +188,11 @@ pub struct AuroraApp {
     quit_requested: bool,
     quit_confirm_open: bool,
     last_snapshot_at: Instant,
+    relay_setup_needed: bool,
+    relay_setup_url: String,
+    relay_setup_testing: bool,
+    relay_setup_error: Option<String>,
+    relay_test_rx: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
 }
 
 impl AuroraApp {
@@ -197,6 +202,7 @@ impl AuroraApp {
         start_hidden: bool,
     ) -> Self {
         let settings = Settings::load();
+        let relay_setup_needed = settings.relay_url.trim().is_empty();
         theme::apply(&cc.egui_ctx, settings.ui_skin);
         let window_hwnd = theme::apply_window_material(cc, settings.ui_material, settings.ui_skin);
         let applied_material = settings.ui_material;
@@ -259,6 +265,11 @@ impl AuroraApp {
             quit_requested: false,
             quit_confirm_open: false,
             last_snapshot_at: Instant::now() - Duration::from_secs(1),
+            relay_setup_needed,
+            relay_setup_url: String::new(),
+            relay_setup_testing: false,
+            relay_setup_error: None,
+            relay_test_rx: None,
         };
         if start_hidden {
             // Start as a background worker: minimal footprint and no taskbar
@@ -298,6 +309,10 @@ impl AuroraApp {
 
     #[cfg(not(target_os = "android"))]
     fn start_host(&mut self) {
+        if self.settings.relay_url.trim().is_empty() {
+            self.relay_setup_needed = true;
+            return;
+        }
         let config = HostConfig {
             relay_url: self.settings.relay_url.clone(),
             code: Some(self.share_code.clone()),
@@ -324,7 +339,7 @@ impl AuroraApp {
                 .settings
                 .allow_file_transfer
                 .then_some(self.settings.file_receive_quota_gb as u64 * 1024 * 1024 * 1024),
-            p2p_server: Some(self.settings.p2p_server.clone()).filter(|v| !v.trim().is_empty()),
+            p2p_server: self.derive_p2p(),
         };
         match HostSession::start_on(&self.runtime, config) {
             Ok(session) => {
@@ -361,6 +376,10 @@ impl AuroraApp {
 
     fn connect_with(&mut self, code_input: &str, password_input: &str) {
         self.connect_error = None;
+        if self.settings.relay_url.trim().is_empty() {
+            self.relay_setup_needed = true;
+            return;
+        }
         let code = aurora_proto::normalize_code(code_input);
         if code.is_err() {
             self.connect_error = Some("会话码应为 XXX-XXX-XXX 格式".into());
@@ -393,7 +412,7 @@ impl AuroraApp {
                 .settings
                 .allow_file_transfer
                 .then(|| std::path::PathBuf::from(self.settings.file_download_dir.clone())),
-            p2p_server: Some(self.settings.p2p_server.clone()).filter(|v| !v.trim().is_empty()),
+            p2p_server: self.derive_p2p(),
         };
         let ctx = self.repaint_ctx.clone();
         self.session = Some(ControllerSession::connect_with_repaint(
@@ -1643,6 +1662,176 @@ impl AuroraApp {
         }
     }
 
+    fn poll_relay_test(&mut self) {
+        if let Some(rx) = &mut self.relay_test_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.relay_setup_testing = false;
+                match result {
+                    Ok(()) => {
+                        self.settings.relay_url = self.relay_setup_url.clone();
+                        self.settings.save();
+                        self.relay_setup_needed = false;
+                        self.relay_setup_error = None;
+                    }
+                    Err(err) => {
+                        self.relay_setup_error = Some(err);
+                    }
+                }
+                self.relay_test_rx = None;
+            }
+        }
+    }
+
+    fn start_relay_test(&mut self) {
+        let url = self.relay_setup_url.trim().to_string();
+        if url.is_empty() {
+            self.relay_setup_error = Some("请输入中继服务器地址".into());
+            return;
+        }
+        self.relay_setup_testing = true;
+        self.relay_setup_error = None;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.relay_test_rx = Some(rx);
+        let handle = self.runtime.clone();
+        handle.spawn(async move {
+            let result = match crate::transport::connect_relay(&url).await {
+                Ok((_ws, choice, _endpoint)) => {
+                    log::info!(
+                        "relay test OK: {} rtt={:?}",
+                        choice.family.as_str(),
+                        choice.rtt_ms
+                    );
+                    Ok(())
+                }
+                Err(err) => Err(format!("连接失败: {err}")),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn show_relay_setup_dialog(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::symmetric(40, 30)),
+            )
+            .show(ctx, |ui| {
+                ui.add_space(ui.available_height() * 0.15);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("欢迎使用 Aurora Desk")
+                            .size(30.0)
+                            .strong()
+                            .color(theme::text_hi()),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("端到端加密远程桌面 · 请先配置中继服务器")
+                            .size(13.0)
+                            .color(theme::text_low()),
+                    );
+                });
+                ui.add_space(28.0);
+
+                let max_width = ui.available_width().min(520.0);
+                let left_margin = (ui.available_width() - max_width) / 2.0;
+                ui.add_space(left_margin.max(0.0));
+                ui.allocate_ui_with_layout(
+                    Vec2::new(max_width, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        glass::panel(ui, false, |ui| {
+                            ui.horizontal(|ui| {
+                                icons::icon(ui, icons::Icon::Globe, 14.0, theme::accent());
+                                ui.label(
+                                    RichText::new("中继服务器地址")
+                                        .size(14.0)
+                                        .strong(),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            widgets::divider(ui);
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(
+                                    "输入中继服务器地址以继续。支持 IP:端口、ws:// 或 wss:// 格式。\n\
+                                     例如: 192.168.1.10:8765 或 wss://relay.example.com",
+                                )
+                                .size(10.5)
+                                .color(theme::text_low()),
+                            );
+                            ui.add_space(10.0);
+                            widgets::text_input(
+                                ui,
+                                &mut self.relay_setup_url,
+                                "192.168.1.10:8765",
+                                ui.available_width(),
+                                FontId::monospace(14.0),
+                                false,
+                            );
+                            ui.add_space(14.0);
+
+                            let can_test = !self.relay_setup_testing
+                                && !self.relay_setup_url.trim().is_empty();
+                            let label = if self.relay_setup_testing {
+                                "正在测试连接…"
+                            } else {
+                                "测试连接"
+                            };
+
+                            ui.horizontal(|ui| {
+                                let enter_pressed =
+                                    ui.input(|input| input.key_pressed(egui::Key::Enter));
+                                if widgets::primary_button(ui, label, 0.0, 40.0, can_test)
+                                    .clicked()
+                                    || (enter_pressed && can_test)
+                                {
+                                    self.start_relay_test();
+                                }
+                                ui.add_space(10.0);
+                                if self.relay_setup_testing {
+                                    ui.add(egui::Spinner::new().size(18.0));
+                                }
+                            });
+
+                            if let Some(error) = &self.relay_setup_error {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(error)
+                                        .size(11.0)
+                                        .color(theme::danger()),
+                                );
+                            }
+                        });
+                    },
+                );
+            });
+    }
+
+    fn derive_p2p(&self) -> Option<String> {
+        let relay = self.settings.relay_url.trim();
+        if relay.is_empty() {
+            return None;
+        }
+        let ws_url = crate::transport::websocket_url(relay).ok()?;
+        let stripped = ws_url
+            .trim_start_matches("wss://")
+            .trim_start_matches("ws://")
+            .trim_end_matches("/ws")
+            .trim_end_matches('/');
+        if stripped.is_empty() {
+            return None;
+        }
+        if stripped.contains(':') {
+            Some(stripped.to_string())
+        } else {
+            Some(format!("{stripped}:{}", aurora_proto::DEFAULT_PORT))
+        }
+    }
+
     fn notice_list(&mut self, ui: &mut egui::Ui) {
         self.notices
             .retain(|notice| notice.at.elapsed() < Duration::from_secs(12));
@@ -2333,16 +2522,6 @@ impl AuroraApp {
                                     "IP:端口 或 wss://域名；裸 IP 自动补 ws://（缺省端口 8765）",
                                     &mut self.settings.relay_url,
                                     "192.168.1.10:8765",
-                                    232.0,
-                                ) {
-                                    self.schedule_save();
-                                }
-                                if settings_text_row(
-                                    ui,
-                                    "P2P 服务",
-                                    "留空则仅使用中继",
-                                    &mut self.settings.p2p_server,
-                                    "1.2.3.4:8766",
                                     232.0,
                                 ) {
                                     self.schedule_save();
@@ -3910,18 +4089,6 @@ impl AuroraApp {
                             self.schedule_save();
                         }
                         ui.end_row();
-                        ui.label("P2P 服务");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.settings.p2p_server)
-                                    .hint_text("留空则仅使用中继，例如 1.2.3.4:8766")
-                                    .desired_width(360.0),
-                            )
-                            .changed()
-                        {
-                            self.schedule_save();
-                        }
-                        ui.end_row();
                         ui.label("设备名称");
                         if ui
                             .add(
@@ -4062,6 +4229,11 @@ impl eframe::App for AuroraApp {
         self.sync_window_state();
         self.handle_close_request(ctx);
         self.drain_background_commands(ctx);
+        self.poll_relay_test();
+        if self.relay_setup_needed {
+            self.show_relay_setup_dialog(ctx);
+            return;
+        }
         #[cfg(not(target_os = "android"))]
         self.poll_tray_events(ctx);
         if self.quit_requested {
