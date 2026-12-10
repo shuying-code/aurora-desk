@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 mod data;
 mod server;
+mod probe;
 
 pub use data::{
     accept_host, connect_controller, default_server as default_p2p_data_server, P2pDataStats,
@@ -25,6 +26,7 @@ pub use data::{
 pub use server::{
     RendezvousServer, ServerConfig, ServerStats, DEFAULT_MAX_ROOMS, DEFAULT_P2P_PORT,
 };
+pub use probe::run as run_probe;
 
 pub const MAGIC: &[u8; 11] = b"AURORA-P2P1";
 pub const PUNCH_MAGIC: &[u8; 13] = b"AURORA-PUNCH1";

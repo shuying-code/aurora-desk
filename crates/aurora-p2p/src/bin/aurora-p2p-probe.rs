@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, process::ExitCode, time::Duration};
 
-use aurora_p2p::RendezvousClient;
+use aurora_p2p::run_probe;
 use aurora_proto::Role;
 
 fn usage() {
@@ -66,26 +66,5 @@ async fn run() -> Result<(), String> {
         .map_err(|_| "--server 必须为 IP:PORT".to_string())?;
     let code = code.ok_or_else(|| "缺少 --code".to_string())?;
     let role = role.ok_or_else(|| "缺少 --role".to_string())?;
-
-    let client = RendezvousClient::bind(server)
-        .await
-        .map_err(|error| error.to_string())?;
-    let peer = client
-        .rendezvous(&code, role, timeout)
-        .await
-        .map_err(|error| error.to_string())?;
-    println!(
-        "local={} observed={} peer={}",
-        peer.local, peer.observed, peer.peer
-    );
-    client
-        .punch(peer.peer)
-        .await
-        .map_err(|error| error.to_string())?;
-    let source = client
-        .wait_punch(timeout)
-        .await
-        .map_err(|error| error.to_string())?;
-    println!("punch_ok source={source}");
-    Ok(())
+    run_probe(server, code, role, timeout).await
 }

@@ -47,7 +47,7 @@ try {
     $clientPackage = @{
         Dir = Join-Path $repoRoot "dist\aurora-client-windows-x64"
         Zip = Join-Path $repoRoot "dist\aurora-client-windows-x64.zip"
-        Bins = @("aurora-client.exe", "aurora-host.exe", "aurora-p2p-probe.exe")
+        Bins = @("aurora-client.exe")
     }
 
     $release = Join-Path $TargetDir "release"

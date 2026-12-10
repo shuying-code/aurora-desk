@@ -1,4 +1,33 @@
-fn main() -> eframe::Result {
+#[cfg(not(target_os = "android"))]
+fn main() {
+    let mut args = std::env::args();
+    let _bin = args.next();
+    let subcommand = args.next();
+
+    match subcommand.as_deref() {
+        Some("host") => cli::run_host(args.collect()),
+        Some("probe") => cli::run_probe(args.collect()),
+        _ => {
+            if let Err(err) = run_gui() {
+                eprintln!("aurora-desk error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn main() {
+    if let Err(err) = run_gui() {
+        eprintln!("aurora-desk error: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+mod cli;
+
+fn run_gui() -> eframe::Result {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("aurora_client=info,warn"),
     )

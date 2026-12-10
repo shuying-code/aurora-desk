@@ -6,6 +6,8 @@ mod platform;
 mod record;
 mod video;
 
+pub mod run;
+
 use std::{
     collections::HashMap,
     fmt,

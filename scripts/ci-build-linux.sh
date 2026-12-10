@@ -60,10 +60,8 @@ cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-rela
 # 在 QEMU 模拟下，这种重复编译正是 ARM 任务超时（2 小时以上）的主因。
 if [ "$skip_client" = "0" ]; then
   cargo build --release \
-    -p aurora-host --bin aurora-host \
     -p aurora-relay --bin aurora-relay \
-    -p aurora-client --bin aurora-client \
-    -p aurora-p2p --bin aurora-p2p-probe
+    -p aurora-client --bin aurora-client
 else
   cargo build --release \
     -p aurora-relay --bin aurora-relay \
@@ -88,8 +86,6 @@ echo "packaged: dist/$server_pkg.tar.gz"
 if [ "$skip_client" = "0" ]; then
   mkdir -p "dist/$client_pkg"
   cp target/release/aurora-client "dist/$client_pkg/"
-  cp target/release/aurora-host "dist/$client_pkg/"
-  cp target/release/aurora-p2p-probe "dist/$client_pkg/"
   chmod +x "dist/$client_pkg"/*
   cp README.md "dist/$client_pkg/"
   cp -R docs "dist/$client_pkg/docs"
