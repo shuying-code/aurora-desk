@@ -36,6 +36,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::admin::{AdminAuth, AdminLoginError};
+use crate::admin::{ChangePasswordError, load_password_hash, resolve_config_path};
 
 const MAX_ROOMS_DEFAULT: usize = 512;
 const P2P_PORT_DEFAULT: u16 = 8766;
@@ -339,9 +340,14 @@ async fn main() -> anyhow::Result<()> {
     }
     let admin = load_admin_auth()?;
     if admin.is_enabled() {
-        info!("administrator console authentication enabled");
-    } else {
-        warn!("administrator console login is disabled; set AURORA_ADMIN_PASSWORD to enable it");
+        if admin.password_change_required() {
+            warn!(
+                "using built-in default password ({}); administrator must change password on first login",
+                admin::DEFAULT_PASSWORD
+            );
+        } else {
+            info!("administrator console authentication enabled");
+        }
     }
     let p2p = start_p2p().await?;
     let state = AppState::with_p2p_and_admin(max_rooms, p2p, admin);
@@ -430,6 +436,7 @@ fn router(state: AppState) -> Router {
         .route("/api/admin/session", get(admin_session))
         .route("/api/admin/login", post(admin_login))
         .route("/api/admin/logout", post(admin_logout))
+        .route("/api/admin/change-password", post(admin_change_password))
         .route("/api/admin/overview", get(admin_overview))
         .route("/assets/{name}", get(asset))
         .route("/assets/icons/{name}", get(icon))
@@ -686,6 +693,7 @@ struct AdminSessionResponse {
     authenticated: bool,
     username: Option<String>,
     idle_timeout_secs: u64,
+    password_change_required: bool,
 }
 
 #[derive(Deserialize)]
@@ -699,6 +707,13 @@ struct AdminLoginResponse {
     authenticated: bool,
     username: String,
     idle_timeout_secs: u64,
+    password_change_required: bool,
+}
+
+#[derive(Deserialize)]
+struct AdminChangePasswordRequest {
+    old_password: String,
+    new_password: String,
 }
 
 async fn admin_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -725,6 +740,7 @@ async fn admin_session(State(state): State<AppState>, headers: HeaderMap) -> Res
             authenticated,
             username: authenticated.then(|| state.admin.username().unwrap_or_default().to_string()),
             idle_timeout_secs: admin::SESSION_IDLE.as_secs(),
+            password_change_required: state.admin.password_change_required(),
         },
         cookie,
     )
@@ -744,7 +760,7 @@ async fn admin_login(
         .admin
         .login(&request.username, &request.password, peer_ip)
     {
-        Ok(token) => {
+        Ok(result) => {
             info!(ip = %peer_ip, "administrator signed in");
             let secure = request_is_https(&headers, state.trust_proxy);
             admin_json(
@@ -752,8 +768,9 @@ async fn admin_login(
                     authenticated: true,
                     username: state.admin.username().unwrap_or_default().to_string(),
                     idle_timeout_secs: admin::SESSION_IDLE.as_secs(),
+                    password_change_required: result.password_change_required,
                 },
-                Some(admin_session_cookie(&token, secure)),
+                Some(admin_session_cookie(&result.token, secure)),
             )
         }
         Err(AdminLoginError::Disabled) => admin_error(
@@ -785,6 +802,48 @@ async fn admin_logout(State(state): State<AppState>, headers: HeaderMap) -> Resp
             state.trust_proxy,
         ))),
     )
+}
+
+async fn admin_change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AdminChangePasswordRequest>,
+) -> Response {
+    let token = match admin_cookie_token(&headers) {
+        Some(token) if state.admin.validate(&token) => token,
+        _ => return admin_error(StatusCode::UNAUTHORIZED, "请先登录"),
+    };
+    if request.old_password.chars().count() > 128 || request.new_password.chars().count() > 128 {
+        return admin_error(StatusCode::BAD_REQUEST, "密码长度无效");
+    }
+    match state
+        .admin
+        .change_password(&request.old_password, &request.new_password)
+    {
+        Ok(()) => {
+            info!("administrator password changed");
+            // Refresh the session cookie after a successful password change
+            let secure = request_is_https(&headers, state.trust_proxy);
+            admin_json(
+                serde_json::json!({ "ok": true }),
+                Some(admin_session_cookie(&token, secure)),
+            )
+        }
+        Err(ChangePasswordError::InvalidOldPassword) => {
+            warn!("administrator password change failed: wrong old password");
+            admin_error(StatusCode::UNAUTHORIZED, "原密码错误")
+        }
+        Err(ChangePasswordError::InvalidNewPassword) => {
+            admin_error(StatusCode::BAD_REQUEST, "新密码长度必须为 12–128 个字符")
+        }
+        Err(ChangePasswordError::Unavailable) => {
+            admin_error(StatusCode::INTERNAL_SERVER_ERROR, "修改密码暂不可用")
+        }
+        Err(ChangePasswordError::IoError) => {
+            warn!("administrator password change failed: could not persist hash file");
+            admin_error(StatusCode::INTERNAL_SERVER_ERROR, "无法保存新密码，请检查磁盘权限")
+        }
+    }
 }
 
 async fn admin_overview(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1099,7 +1158,20 @@ fn load_admin_auth() -> anyhow::Result<AdminAuth> {
             }
             Ok(AdminAuth::enabled(username, password))
         }
-        Err(std::env::VarError::NotPresent) => Ok(AdminAuth::disabled()),
+        Err(std::env::VarError::NotPresent) => {
+            let config_path = resolve_config_path();
+            if let Some(hash) = load_password_hash(&config_path) {
+                info!(
+                    path = %config_path.display(),
+                    "loaded persisted administrator credentials"
+                );
+                return Ok(AdminAuth::with_persisted_hash(username, config_path, hash));
+            }
+            info!(
+                "using built-in default administrator password; change required on first login"
+            );
+            Ok(AdminAuth::with_default_password(username, config_path))
+        }
         Err(std::env::VarError::NotUnicode(_)) => {
             anyhow::bail!("AURORA_ADMIN_PASSWORD must be valid Unicode")
         }

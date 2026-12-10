@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, VecDeque},
+    fs,
+    io,
     net::IpAddr,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -9,22 +12,31 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
-
 pub(crate) const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
+pub(crate) const DEFAULT_PASSWORD: &str = "aurora-admin";
 const LOGIN_WINDOW: Duration = Duration::from_secs(5 * 60);
 const LOGIN_LIMIT: usize = 8;
 const MAX_SESSIONS: usize = 32;
 
+fn hash_password(password: &str) -> [u8; 32] {
+    Sha256::digest(password.as_bytes()).into()
+}
+
 #[derive(Clone)]
 pub(crate) struct AdminAuth {
     credentials: Option<Arc<AdminCredentials>>,
+    config_path: Option<PathBuf>,
     inner: Arc<Mutex<AdminState>>,
 }
 
 struct AdminCredentials {
     username: String,
-    password: Zeroizing<String>,
+    inner: Mutex<AdminCredentialInner>,
+}
+
+struct AdminCredentialInner {
+    password_hash: [u8; 32],
+    password_change_required: bool,
 }
 
 #[derive(Default)]
@@ -41,10 +53,25 @@ pub(crate) enum AdminLoginError {
     Unavailable,
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct LoginResult {
+    pub token: String,
+    pub password_change_required: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChangePasswordError {
+    InvalidOldPassword,
+    InvalidNewPassword,
+    Unavailable,
+    IoError,
+}
+
 impl AdminAuth {
     pub(crate) fn disabled() -> Self {
         Self {
             credentials: None,
+            config_path: None,
             inner: Arc::new(Mutex::new(AdminState::default())),
         }
     }
@@ -53,8 +80,44 @@ impl AdminAuth {
         Self {
             credentials: Some(Arc::new(AdminCredentials {
                 username,
-                password: Zeroizing::new(password),
+                inner: Mutex::new(AdminCredentialInner {
+                    password_hash: hash_password(&password),
+                    password_change_required: false,
+                }),
             })),
+            config_path: None,
+            inner: Arc::new(Mutex::new(AdminState::default())),
+        }
+    }
+
+    pub(crate) fn with_default_password(username: String, config_path: PathBuf) -> Self {
+        Self {
+            credentials: Some(Arc::new(AdminCredentials {
+                username,
+                inner: Mutex::new(AdminCredentialInner {
+                    password_hash: hash_password(DEFAULT_PASSWORD),
+                    password_change_required: true,
+                }),
+            })),
+            config_path: Some(config_path),
+            inner: Arc::new(Mutex::new(AdminState::default())),
+        }
+    }
+
+    pub(crate) fn with_persisted_hash(
+        username: String,
+        config_path: PathBuf,
+        hash: [u8; 32],
+    ) -> Self {
+        Self {
+            credentials: Some(Arc::new(AdminCredentials {
+                username,
+                inner: Mutex::new(AdminCredentialInner {
+                    password_hash: hash,
+                    password_change_required: false,
+                }),
+            })),
+            config_path: Some(config_path),
             inner: Arc::new(Mutex::new(AdminState::default())),
         }
     }
@@ -69,12 +132,19 @@ impl AdminAuth {
             .map(|credentials| credentials.username.as_str())
     }
 
+    pub(crate) fn password_change_required(&self) -> bool {
+        self.credentials
+            .as_ref()
+            .and_then(|c| c.inner.lock().ok())
+            .is_some_and(|inner| inner.password_change_required)
+    }
+
     pub(crate) fn login(
         &self,
         username: &str,
         password: &str,
         peer_ip: IpAddr,
-    ) -> Result<String, AdminLoginError> {
+    ) -> Result<LoginResult, AdminLoginError> {
         let Some(credentials) = self.credentials.as_ref() else {
             return Err(AdminLoginError::Disabled);
         };
@@ -94,8 +164,14 @@ impl AdminAuth {
 
         let username_matches =
             constant_time_eq(username.as_bytes(), credentials.username.as_bytes());
-        let password_matches =
-            constant_time_eq(password.as_bytes(), credentials.password.as_bytes());
+        let provided_hash = hash_password(password);
+        let password_matches = {
+            let inner = credentials
+                .inner
+                .lock()
+                .map_err(|_| AdminLoginError::Unavailable)?;
+            constant_time_eq(&provided_hash, &inner.password_hash)
+        };
         if !(username_matches & password_matches) {
             return Err(AdminLoginError::InvalidCredentials);
         }
@@ -105,7 +181,51 @@ impl AdminAuth {
             .lock()
             .map_err(|_| AdminLoginError::Unavailable)?;
         state.login_attempts.remove(&peer_ip);
-        Ok(create_session(&mut state, Instant::now()))
+        let password_change_required = credentials
+            .inner
+            .lock()
+            .map_err(|_| AdminLoginError::Unavailable)?
+            .password_change_required;
+        Ok(LoginResult {
+            token: create_session(&mut state, Instant::now()),
+            password_change_required,
+        })
+    }
+
+    pub(crate) fn change_password(
+        &self,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<(), ChangePasswordError> {
+        let Some(credentials) = self.credentials.as_ref() else {
+            return Err(ChangePasswordError::Unavailable);
+        };
+        let new_len = new_password.chars().count();
+        if !(12..=128).contains(&new_len) {
+            return Err(ChangePasswordError::InvalidNewPassword);
+        }
+        let old_hash = hash_password(old_password);
+        let new_hash = hash_password(new_password);
+
+        let mut inner = credentials
+            .inner
+            .lock()
+            .map_err(|_| ChangePasswordError::Unavailable)?;
+
+        if !constant_time_eq(&old_hash, &inner.password_hash) {
+            return Err(ChangePasswordError::InvalidOldPassword);
+        }
+
+        // Persist the new hash to the config file
+        if let Some(config_path) = &self.config_path {
+            let encoded = URL_SAFE_NO_PAD.encode(new_hash);
+            fs::write(config_path, format!("{encoded}\n"))
+                .map_err(|_| ChangePasswordError::IoError)?;
+        }
+
+        inner.password_hash = new_hash;
+        inner.password_change_required = false;
+        Ok(())
     }
 
     pub(crate) fn validate(&self, token: &str) -> bool {
@@ -128,6 +248,47 @@ impl AdminAuth {
             state.sessions.remove(&key);
         }
     }
+}
+
+/// Persist a password hash to the config file.
+pub(crate) fn save_password_hash(path: &PathBuf, hash: &[u8; 32]) -> io::Result<()> {
+    let encoded = URL_SAFE_NO_PAD.encode(hash);
+    fs::write(path, format!("{encoded}\n"))
+}
+
+/// Load a persisted password hash from the config file.
+/// Returns `None` if the file does not exist or cannot be parsed.
+pub(crate) fn load_password_hash(path: &PathBuf) -> Option<[u8; 32]> {
+    let content = fs::read_to_string(path).ok()?;
+    let encoded = content.trim();
+    if encoded.is_empty() {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&bytes);
+    Some(hash)
+}
+
+/// Resolve the config file path for admin password persistence.
+/// Checks `AURORA_ADMIN_CONFIG` env var first, then falls back to
+/// `admin-password.hash` alongside the binary, then CWD.
+pub(crate) fn resolve_config_path() -> PathBuf {
+    if let Ok(path) = std::env::var("AURORA_ADMIN_CONFIG") {
+        let path = path.trim();
+        if !path.is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("admin-password.hash");
+        }
+    }
+    PathBuf::from("admin-password.hash")
 }
 
 fn create_session(state: &mut AdminState, now: Instant) -> String {
@@ -192,12 +353,13 @@ mod tests {
     fn valid_login_creates_a_sliding_session() {
         let auth = auth();
         let ip = "127.0.0.1".parse().unwrap();
-        let token = auth
+        let result = auth
             .login("operator", "correct horse battery staple", ip)
             .unwrap();
-        assert!(auth.validate(&token));
-        auth.logout(&token);
-        assert!(!auth.validate(&token));
+        assert!(!result.password_change_required);
+        assert!(auth.validate(&result.token));
+        auth.logout(&result.token);
+        assert!(!auth.validate(&result.token));
     }
 
     #[test]
@@ -223,6 +385,80 @@ mod tests {
             .is_ok(),
             true
         );
+    }
+
+    #[test]
+    fn default_password_flags_change_required() {
+        let tmp = std::env::temp_dir().join("aurora-test-default.hash");
+        let _ = fs::remove_file(&tmp);
+        let auth = AdminAuth::with_default_password("admin".into(), tmp.clone());
+        let ip = "127.0.0.1".parse().unwrap();
+        let result = auth
+            .login("admin", DEFAULT_PASSWORD, ip)
+            .unwrap();
+        assert!(result.password_change_required);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn change_password_updates_hash_and_persists() {
+        let tmp = std::env::temp_dir().join("aurora-test-change.hash");
+        let _ = fs::remove_file(&tmp);
+        let auth = AdminAuth::with_default_password("admin".into(), tmp.clone());
+        // Change from default to new password
+        assert!(auth
+            .change_password(DEFAULT_PASSWORD, "new-secure-password-123")
+            .is_ok());
+        // Old password no longer works
+        let ip = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            auth.login("admin", DEFAULT_PASSWORD, ip),
+            Err(AdminLoginError::InvalidCredentials)
+        );
+        // New password works and does not require change
+        let result = auth
+            .login("admin", "new-secure-password-123", ip)
+            .unwrap();
+        assert!(!result.password_change_required);
+        // File was persisted
+        assert!(tmp.exists());
+        let loaded = load_password_hash(&tmp);
+        assert!(loaded.is_some());
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn change_password_rejects_short_new_password() {
+        let auth = AdminAuth::with_default_password("admin".into(), PathBuf::from("nonexistent.hash"));
+        assert_eq!(
+            auth.change_password(DEFAULT_PASSWORD, "short"),
+            Err(ChangePasswordError::InvalidNewPassword)
+        );
+    }
+
+    #[test]
+    fn change_password_rejects_wrong_old_password() {
+        let auth = AdminAuth::with_default_password("admin".into(), PathBuf::from("nonexistent.hash"));
+        assert_eq!(
+            auth.change_password("wrong-old-password", "new-secure-password-123"),
+            Err(ChangePasswordError::InvalidOldPassword)
+        );
+    }
+
+    #[test]
+    fn load_save_password_hash_roundtrip() {
+        let tmp = std::env::temp_dir().join("aurora-test-roundtrip.hash");
+        let _ = fs::remove_file(&tmp);
+        let hash = hash_password("test-password-123");
+        save_password_hash(&tmp, &hash).unwrap();
+        let loaded = load_password_hash(&tmp).unwrap();
+        assert_eq!(hash, loaded);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn load_password_hash_returns_none_for_missing_file() {
+        assert!(load_password_hash(&PathBuf::from("nonexistent-file-xyz.hash")).is_none());
     }
 
     #[test]

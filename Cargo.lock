@@ -448,6 +448,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-util",
+ "hex",
  "rand 0.8.8",
  "reqwest",
  "serde",
