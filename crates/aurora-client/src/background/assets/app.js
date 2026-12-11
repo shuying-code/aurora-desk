@@ -40,6 +40,67 @@
     );
   }
 
+  function normalizeSessionCode(value) {
+    const alnum = String(value || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase();
+    if (alnum.length !== 9) return null;
+    return `${alnum.slice(0, 3)}-${alnum.slice(3, 6)}-${alnum.slice(6, 9)}`;
+  }
+
+  function validPassword(value) {
+    const text = String(value || "").trim();
+    if (text.length < 12 || text.length > 128) return false;
+    if (/^\d+$/.test(text)) return false;
+    return new Set(text).size >= 3;
+  }
+
+  function pairText(code, password) {
+    return `会话码：${code}\n密码：${password}`;
+  }
+
+  // 从「会话码 + 密码」合并文本中拆出两个字段，兼容标签格式和两行纯文本。
+  function parsePairInput(text) {
+    const source = String(text || "").trim();
+    if (!source) return null;
+    let code = null;
+    let password = null;
+    const codeLabel = source.match(/(?:会话码|session\s*code|code)\s*[:：=]?\s*([0-9A-Za-z-]{5,24})/i);
+    if (codeLabel) code = normalizeSessionCode(codeLabel[1]);
+    const passLabel = source.match(/(?:密码|password|pass)\s*[:：=]?\s*([^\r\n,，;；]+)/i);
+    if (passLabel) {
+      const candidate = passLabel[1].trim().split(/\s+/)[0];
+      if (validPassword(candidate)) password = candidate;
+    }
+    if (!code || !password) {
+      const tokens = source
+        .split(/[\s,，;；|/:：]+/)
+        .map((token) => token.replace(/^[^0-9A-Za-z-]+|[^0-9A-Za-z-]+$/g, ""))
+        .filter(Boolean);
+      if (!code) {
+        for (const token of tokens) {
+          const candidate = normalizeSessionCode(token);
+          if (candidate) {
+            code = candidate;
+            break;
+          }
+        }
+      }
+      if (!password) {
+        for (const token of tokens) {
+          if (validPassword(token) && token !== code) {
+            password = token;
+            break;
+          }
+        }
+      }
+    }
+    if (!code || !password) return null;
+    return { code, password };
+  }
+
+  function isConnectingStatus(status) {
+    return /正在连接|正在等待|正在建立|重连/.test(String(status || ""));
+  }
+
   // 中继服务器只保存主机（IP 或域名）；ws://、默认端口与 /ws 路径由客户端补全。
   function relayHost(value) {
     const text = String(value ?? "").trim();
@@ -85,7 +146,7 @@
         { key: "file_download_dir", label: "接收目录", hint: "接收文件的保存位置", type: "text", placeholder: "下载目录" },
         { key: "file_share_dir", label: "共享目录", hint: "可被对方下载的目录，留空关闭", type: "text", placeholder: "可选" },
         { key: "file_receive_quota_gb", label: "接收配额", hint: "接收目录总量上限", type: "range", min: 1, max: 1024, step: 1, suffix: " GB" },
-        { key: "allow_clipboard_text", label: "剪贴板文本同步", hint: "默认关闭，重连后生效", type: "toggle" },
+        { key: "allow_clipboard_text", label: "剪贴板文本同步", hint: "默认开启，重连后生效", type: "toggle" },
       ],
     },
     {
@@ -272,6 +333,7 @@
 
   function renderConnection(controller) {
     const status = controller.status || "尚未连接";
+    const busy = !controller.live && isConnectingStatus(status);
     if (controller.live) {
       setConnection("online", `安全连接 · ${controller.host || "远端设备"}`);
     } else if (/失败|错误|断开/.test(status)) {
@@ -281,6 +343,8 @@
     } else {
       setConnection("idle", status);
     }
+    $("connect-button").disabled = busy;
+    $("connect-cancel").hidden = !busy;
 
     $("controller-status").textContent = status;
     let detail = "支持鼠标、滚轮、键盘与多显示器切换";
@@ -654,6 +718,16 @@
       }
     });
 
+    $("code-input").addEventListener("paste", (event) => {
+      const text = event.clipboardData?.getData("text") || "";
+      const pair = parsePairInput(text);
+      if (!pair) return;
+      event.preventDefault();
+      $("code-input").value = pair.code;
+      $("password-input").value = pair.password;
+      toast("已自动填入会话码与密码", "success");
+    });
+
     $("connect-form").addEventListener("submit", async (event) => {
       event.preventDefault();
       const code = $("code-input").value.trim();
@@ -672,6 +746,7 @@
     });
 
     $("disconnect-button").addEventListener("click", () => quietCommand({ type: "disconnect" }));
+    $("connect-cancel").addEventListener("click", () => quietCommand({ type: "disconnect" }));
     $("keyframe-button").addEventListener("click", () => quietCommand({ type: "request_keyframe" }));
     $("quality-select").addEventListener("change", async (event) => {
       const preset = QUALITY_PRESETS.find((option) => option.key === event.target.value);
@@ -698,8 +773,14 @@
     $("share-regenerate").addEventListener("click", async () => {
       try { await sendCommand({ type: "share_regenerate" }, "已生成新的会话码"); } catch (error) { toast(error.message, "error"); }
     });
-    $("copy-code").addEventListener("click", () => copyText(state.snapshot?.share?.code || "", "会话码已复制"));
-    $("copy-password").addEventListener("click", () => copyText(state.snapshot?.share?.password || "", "密码已复制"));
+    $("copy-code").addEventListener("click", () => {
+      const share = state.snapshot?.share || {};
+      copyText(pairText(share.code || "", share.password || ""), "会话码与密码已复制");
+    });
+    $("copy-password").addEventListener("click", () => {
+      const share = state.snapshot?.share || {};
+      copyText(pairText(share.code || "", share.password || ""), "会话码与密码已复制");
+    });
   }
 
   async function copyText(text, message) {

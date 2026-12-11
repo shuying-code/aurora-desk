@@ -3,6 +3,8 @@ pub mod app;
 pub mod autostart;
 pub mod background;
 pub mod input;
+#[cfg(not(target_os = "android"))]
+pub mod logging;
 pub mod session;
 pub mod settings;
 pub mod theme;

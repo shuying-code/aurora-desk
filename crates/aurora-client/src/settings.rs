@@ -128,6 +128,8 @@ pub struct Settings {
     pub file_download_dir: String,
     pub file_share_dir: String,
     pub file_receive_quota_gb: u32,
+    /// Start the host engine (and therefore allow being controlled) as soon
+    /// as the client launches. On by default.
     pub start_host_on_launch: bool,
     pub dark_theme: bool,
     pub run_in_background: bool,
@@ -154,13 +156,13 @@ impl Default for Settings {
             target_fps: 20,
             auto_reconnect: true,
             allow_input: true,
-            allow_clipboard_text: false,
-            allow_clipboard_image: false,
-            allow_file_transfer: false,
+            allow_clipboard_text: true,
+            allow_clipboard_image: true,
+            allow_file_transfer: true,
             file_download_dir: aurora_file::default_download_dir().display().to_string(),
             file_share_dir: String::new(),
             file_receive_quota_gb: 16,
-            start_host_on_launch: false,
+            start_host_on_launch: true,
             dark_theme: true,
             run_in_background: true,
             web_ui_enabled: true,
@@ -303,13 +305,16 @@ mod tests {
         assert!(settings.quality >= 20 && settings.quality <= 92);
         assert!(settings.max_width >= 480);
         assert!(!settings.display_name.trim().is_empty());
-        assert!(!settings.allow_clipboard_text);
+        assert!(settings.allow_input);
+        assert!(settings.allow_clipboard_text);
         assert_eq!(settings.file_receive_quota_gb, 16);
         assert!(settings.run_in_background);
         assert!(settings.web_ui_enabled);
         assert_eq!(settings.web_ui_port, crate::background::DEFAULT_WEB_UI_PORT);
         assert!(!settings.global_hotkey.trim().is_empty());
-        assert!(!settings.allow_clipboard_image);
+        assert!(settings.allow_clipboard_image);
+        assert!(settings.allow_file_transfer);
+        assert!(settings.start_host_on_launch);
         assert!(!settings.launch_at_login);
         assert!(settings.tray_enabled);
         assert_eq!(settings.ui_material, UiMaterial::StarMist);
@@ -343,9 +348,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_clipboard_flag_does_not_enable_text_sync() {
+    fn legacy_clipboard_flag_is_ignored() {
         let settings: Settings = serde_json::from_str(r#"{"allow_clipboard":true}"#).unwrap();
-        assert!(!settings.allow_clipboard_text);
+        // `allow_clipboard` is a removed key; the per-direction default applies.
+        assert_eq!(
+            settings.allow_clipboard_text,
+            Settings::default().allow_clipboard_text
+        );
     }
 
     #[test]

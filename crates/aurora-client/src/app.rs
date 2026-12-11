@@ -149,6 +149,7 @@ pub struct AuroraApp {
     password_input: String,
     show_password: bool,
     connect_error: Option<String>,
+    connect_started_at: Option<Instant>,
     show_share_password: bool,
     session: Option<ControllerSession>,
     repaint_ctx: egui::Context,
@@ -226,6 +227,7 @@ impl AuroraApp {
             password_input: String::new(),
             show_password: false,
             connect_error: None,
+            connect_started_at: None,
             show_share_password: false,
             session: None,
             repaint_ctx: cc.egui_ctx.clone(),
@@ -279,6 +281,12 @@ impl AuroraApp {
             cc.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             app.window_hidden_since = Some(Instant::now());
+        }
+        // "允许被控" is on by default: bring the host engine up together with
+        // the client so the machine is reachable as soon as the app is ready.
+        #[cfg(not(target_os = "android"))]
+        if app.settings.start_host_on_launch && !app.relay_setup_needed {
+            app.start_host();
         }
         app
     }
@@ -368,6 +376,11 @@ impl AuroraApp {
         self.share_message = "已停止共享。".into();
     }
 
+    fn copy_share_pair(&mut self, ctx: &egui::Context) {
+        ctx.copy_text(combined_share_text(&self.share_code, &self.share_password));
+        self.push_notice("会话码与密码已复制".into(), theme::success());
+    }
+
     fn connect(&mut self) {
         let code = self.code_input.clone();
         let password = self.password_input.clone();
@@ -380,12 +393,23 @@ impl AuroraApp {
             self.relay_setup_needed = true;
             return;
         }
-        let code = aurora_proto::normalize_code(code_input);
+        let mut code_input = code_input.trim().to_string();
+        let mut password_input = password_input.to_string();
+        // 允许直接把「会话码 + 密码」粘贴到会话码输入框。
+        if password_input.trim().is_empty() {
+            if let Some((code, password)) = parse_share_pair(&code_input) {
+                code_input = code;
+                password_input = password;
+                self.code_input = code_input.clone();
+                replace_secret(&mut self.password_input, password_input.clone());
+            }
+        }
+        let code = aurora_proto::normalize_code(&code_input);
         if code.is_err() {
             self.connect_error = Some("会话码应为 XXX-XXX-XXX 格式".into());
             return;
         }
-        if let Err(err) = aurora_proto::validate_password(password_input) {
+        if let Err(err) = aurora_proto::validate_password(&password_input) {
             self.connect_error = Some(match err {
                 aurora_proto::ProtoError::InvalidPassword => {
                     "密码至少 12 位，且需包含多种字符".into()
@@ -399,7 +423,7 @@ impl AuroraApp {
         let config = ControllerConfig {
             relay_url: self.settings.relay_url.clone(),
             code: code.expect("validated"),
-            password: password_input.to_string(),
+            password: password_input,
             client_name: self.settings.display_name.clone(),
             quality: self.settings.quality,
             max_width: self.settings.max_width,
@@ -423,10 +447,12 @@ impl AuroraApp {
             },
         ));
         self.status = ControllerStatus::Connecting;
+        self.connect_started_at = Some(Instant::now());
         self.remote = RemoteView::default();
     }
 
     fn disconnect(&mut self) {
+        self.connect_started_at = None;
         if let Some(mut session) = self.session.take() {
             session.stop();
         }
@@ -434,9 +460,34 @@ impl AuroraApp {
         self.password_input.zeroize();
         self.transport = None;
         self.route = None;
-        if self.status.is_live() {
+        if !matches!(self.status, ControllerStatus::Stopped(_)) {
             self.status = ControllerStatus::Stopped("已断开远程会话".into());
         }
+    }
+
+    fn enforce_connect_timeout(&mut self) {
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+        let busy = matches!(
+            self.status,
+            ControllerStatus::Connecting
+                | ControllerStatus::WaitingPeer
+                | ControllerStatus::Authenticating
+                | ControllerStatus::Reconnecting { .. }
+        );
+        if !busy {
+            return;
+        }
+        let Some(started) = self.connect_started_at else {
+            return;
+        };
+        if started.elapsed() < CONNECT_TIMEOUT {
+            return;
+        }
+        self.connect_started_at = None;
+        self.disconnect();
+        self.status = ControllerStatus::Stopped("连接超时，已断开远程会话".into());
+        self.connect_error = Some("10 秒内未连接成功，已退出会话连接".into());
+        self.push_notice("连接超时，已退出会话连接".into(), theme::warning());
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -455,6 +506,14 @@ impl AuroraApp {
                     if status.session_id() != self.status.session_id() {
                         latest_frame = None;
                         self.background_runtime.clear_frame();
+                    }
+                    if matches!(
+                        &status,
+                        ControllerStatus::Connected { .. }
+                            | ControllerStatus::AuthFailed(_)
+                            | ControllerStatus::Stopped(_)
+                    ) {
+                        self.connect_started_at = None;
                     }
                     if let ControllerStatus::Connected { monitors, .. } = &status {
                         self.remote = RemoteView::default();
@@ -1928,7 +1987,7 @@ impl AuroraApp {
                             ui.label(RichText::new("会话码").size(11.5).color(theme::text_mid()));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new("SESSION CODE · Ctrl+V")
+                                    RichText::new("会话码 + 密码可直接粘贴 · Ctrl+V")
                                         .size(8.5)
                                         .color(theme::text_disabled()),
                                 );
@@ -1936,7 +1995,7 @@ impl AuroraApp {
                         });
                         ui.add_space(5.0);
                         let input_width = ui.available_width();
-                        widgets::text_input(
+                        let code_response = widgets::text_input(
                             ui,
                             &mut self.code_input,
                             "ABC-DEF-GHJ",
@@ -1944,6 +2003,21 @@ impl AuroraApp {
                             FontId::monospace(21.0),
                             false,
                         );
+                        if code_response.changed()
+                            && ui.input(|input| {
+                                input
+                                    .events
+                                    .iter()
+                                    .any(|event| matches!(event, egui::Event::Paste(_)))
+                            })
+                        {
+                            if let Some((code, password)) = parse_share_pair(&self.code_input) {
+                                replace_secret(&mut self.password_input, password);
+                                self.code_input = code;
+                                self.connect_error = None;
+                                self.push_notice("已自动识别会话码与密码".into(), theme::success());
+                            }
+                        }
                         ui.add_space(13.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
@@ -2100,6 +2174,14 @@ impl AuroraApp {
                                     );
                                 });
                             });
+                        if busy {
+                            ui.add_space(12.0);
+                            if widgets::danger_button(ui, "退出连接", ui.available_width(), 36.0)
+                                .clicked()
+                            {
+                                self.disconnect();
+                            }
+                        }
                     });
                 },
             );
@@ -2213,6 +2295,12 @@ impl AuroraApp {
                                 RichText::new("会话码").size(11.5).color(theme::text_mid()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
+                                    .on_hover_text("复制会话码与密码")
+                                    .clicked()
+                                {
+                                    self.copy_share_pair(ui.ctx());
+                                }
                                 ui.label(
                                     RichText::new("SHARE THIS CODE")
                                         .size(8.5)
@@ -2228,10 +2316,16 @@ impl AuroraApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = code_gap;
                             for (index, group) in groups.iter().enumerate() {
-                                let (rect, _) = ui.allocate_exact_size(
+                                let (rect, response) = ui.allocate_exact_size(
                                     Vec2::new(block_w, 58.0),
                                     Sense::click(),
                                 );
+                                if response
+                                    .on_hover_text("点击复制会话码与密码")
+                                    .clicked()
+                                {
+                                    self.copy_share_pair(ui.ctx());
+                                }
                                 ui.painter().rect_filled(
                                     rect,
                                     12.0,
@@ -2272,11 +2366,10 @@ impl AuroraApp {
                             ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
-                                    .on_hover_text("复制密码")
+                                    .on_hover_text("复制会话码与密码")
                                     .clicked()
                                 {
-                                    ui.ctx().copy_text(self.share_password.clone());
-                                    self.push_notice("密码已复制".into(), theme::success());
+                                    self.copy_share_pair(ui.ctx());
                                 }
                                 if widgets::icon_button(ui, icons::Icon::Eye, 28.0)
                                     .on_hover_text("显示 / 隐藏密码")
@@ -2387,7 +2480,7 @@ impl AuroraApp {
                         if widgets::option_row(
                             ui,
                             "剪贴板文本同步",
-                            "仅 UTF-8 文本，单次上限 12 KiB（默认关闭）",
+                            "仅 UTF-8 文本，单次上限 12 KiB（默认开启）",
                             &mut self.settings.allow_clipboard_text,
                         ) {
                             self.schedule_save();
@@ -2396,7 +2489,7 @@ impl AuroraApp {
                         if widgets::option_row(
                             ui,
                             "剪贴板图片同步",
-                            "PNG 编码、最高 4096×4096，压缩后上限 4 MiB（默认关闭）",
+                            "PNG 编码、最高 4096×4096，压缩后上限 4 MiB（默认开启）",
                             &mut self.settings.allow_clipboard_image,
                         ) {
                             self.schedule_save();
@@ -2405,8 +2498,17 @@ impl AuroraApp {
                         if widgets::option_row(
                             ui,
                             "允许文件互传",
-                            "仅在本次会话内生效（默认关闭）",
+                            "仅在本次会话内生效（默认开启）",
                             &mut self.settings.allow_file_transfer,
+                        ) {
+                            self.schedule_save();
+                        }
+                        ui.add_space(8.0);
+                        if widgets::option_row(
+                            ui,
+                            "启动时开启被控",
+                            "应用启动后自动共享，无需手动点击「启动被控」",
+                            &mut self.settings.start_host_on_launch,
                         ) {
                             self.schedule_save();
                         }
@@ -2465,7 +2567,7 @@ impl AuroraApp {
                                     );
                                     ui.label(
                                         RichText::new(
-                                            "屏幕共享仅在点击「启动被控」后开始。任务栏与系统通知可能被对方看到，请先整理桌面。",
+                                            "开启「启动时开启被控」后应用启动即开始共享，否则需点击「启动被控」。任务栏与系统通知可能被对方看到，请先整理桌面。",
                                         )
                                         .size(9.5)
                                         .color(theme::warning()),
@@ -2487,7 +2589,7 @@ impl AuroraApp {
                     icons::icon(ui, icons::Icon::Shield, 14.0, theme::accent());
                     ui.label(
                         RichText::new(
-                            "零信任默认值：键鼠共享默认开启，剪贴板与文件互传默认关闭；所有改动在下次启动共享时生效。",
+                            "共享默认全开启：键鼠、剪贴板与文件互传默认开启，可在上方逐项关闭；所有改动在下次启动共享时生效。",
                         )
                         .size(10.0)
                         .color(theme::text_low()),
@@ -2678,7 +2780,7 @@ impl AuroraApp {
                                 if settings_row(
                                     ui,
                                     "剪贴板文本同步",
-                                    "默认关闭，重连后生效",
+                                    "默认开启，重连后生效",
                                     |ui| {
                                         widgets::toggle(ui, &mut self.settings.allow_clipboard_text)
                                             .changed()
@@ -2689,7 +2791,7 @@ impl AuroraApp {
                                 if settings_row(
                                     ui,
                                     "剪贴板图片同步",
-                                    "PNG 图片双向同步，默认关闭，重连后生效",
+                                    "PNG 图片双向同步，默认开启，重连后生效",
                                     |ui| {
                                         widgets::toggle(
                                             ui,
@@ -3135,7 +3237,7 @@ impl AuroraApp {
                         true,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::danger_button(ui, "断开", 74.0, 30.0).clicked() {
+                        if widgets::danger_button(ui, "退出连接", 92.0, 30.0).clicked() {
                             self.disconnect();
                         }
                         ui.label(
@@ -3998,7 +4100,7 @@ impl AuroraApp {
                     if ui
                         .add(egui::Checkbox::new(
                             &mut self.settings.allow_clipboard_text,
-                            "允许剪贴板文本同步（默认关闭）",
+                            "允许剪贴板文本同步（默认开启）",
                         ))
                         .on_hover_text("仅同步 UTF-8 文本，单次上限 12 KiB；图片剪贴板见下方开关")
                         .changed()
@@ -4008,7 +4110,7 @@ impl AuroraApp {
                     if ui
                         .add(egui::Checkbox::new(
                             &mut self.settings.allow_clipboard_image,
-                            "允许剪贴板图片同步（默认关闭）",
+                            "允许剪贴板图片同步（默认开启）",
                         ))
                         .on_hover_text(
                             "同步本机剪贴板图片（PNG，最高 4096×4096，压缩后上限 4 MiB）；双向生效",
@@ -4018,7 +4120,7 @@ impl AuroraApp {
                         self.schedule_save();
                     }
                     ui.label(
-                        RichText::new("剪贴板同步默认关闭；开启后重连生效，双向读写本机剪贴板。")
+                        RichText::new("剪贴板同步默认开启；重连生效，双向读写本机剪贴板。")
                             .size(11.0)
                             .color(theme::text_mid()),
                     );
@@ -4159,7 +4261,7 @@ impl AuroraApp {
                         if ui
                             .checkbox(
                                 &mut self.settings.allow_file_transfer,
-                                "允许与被控端互传文件（默认关闭）",
+                                "允许与被控端互传文件（默认开启）",
                             )
                             .changed()
                         {
@@ -4279,6 +4381,7 @@ impl eframe::App for AuroraApp {
         self.drain_events(ctx);
         #[cfg(not(target_os = "android"))]
         self.poll_host();
+        self.enforce_connect_timeout();
         if let Some(dirty) = self.settings_dirty_since {
             if dirty.elapsed() > Duration::from_millis(700) {
                 self.save_settings_now();
@@ -4401,6 +4504,81 @@ fn parse_mouse_action(name: &str) -> Option<MouseEventKind> {
         "up" => Some(MouseEventKind::Up),
         _ => None,
     }
+}
+
+fn combined_share_text(code: &str, password: &str) -> String {
+    format!("会话码：{code}\n密码：{password}")
+}
+
+/// Extracts a session code and password from a pasted share card. Accepts the
+/// text produced by [`combined_share_text`], the older "配对信息" format, and
+/// plain "CODE PASSWORD" pairs.
+fn parse_share_pair(text: &str) -> Option<(String, String)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut code = labeled_pair_value(text, &["会话码", "session code", "code"])
+        .and_then(|value| aurora_proto::normalize_code(&value).ok());
+    let mut password = labeled_pair_value(text, &["密码", "password", "pass"]).and_then(|value| {
+        let value = value.trim();
+        aurora_proto::validate_password(value)
+            .ok()
+            .map(|()| value.to_string())
+    });
+    if code.is_none() || password.is_none() {
+        let tokens: Vec<&str> = text
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '，' | ',' | '；' | ';' | '|' | '/' | '\\' | '：' | ':')
+            })
+            .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+            .filter(|token| !token.is_empty())
+            .collect();
+        if code.is_none() {
+            code = tokens
+                .iter()
+                .find_map(|token| aurora_proto::normalize_code(token).ok());
+        }
+        if password.is_none() {
+            password = tokens.iter().find_map(|token| {
+                aurora_proto::validate_password(token)
+                    .ok()
+                    .map(|()| (*token).to_string())
+            });
+        }
+    }
+    let code = code?;
+    let password = password?;
+    if code == password {
+        return None;
+    }
+    Some((code, password))
+}
+
+fn labeled_pair_value(text: &str, labels: &[&str]) -> Option<String> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        for label in labels {
+            let needle = label.to_ascii_lowercase();
+            let Some(index) = lower.find(&needle) else {
+                continue;
+            };
+            let rest = &line[index + label.len()..];
+            let rest = rest.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '：' | '=' | '＝')
+            });
+            let value = rest
+                .split(|c: char| c.is_whitespace() || matches!(c, '，' | ',' | '；' | ';'))
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn ui_command_name(command: &UiCommand) -> &'static str {
@@ -4826,5 +5004,25 @@ mod tests {
         assert_eq!(parse_mouse_action("down"), Some(MouseEventKind::Down));
         assert_eq!(parse_mouse_action("UP"), Some(MouseEventKind::Up));
         assert_eq!(parse_mouse_action("move"), None);
+    }
+
+    #[test]
+    fn share_pair_copy_can_be_pasted_into_the_code_field() {
+        let expected = ("ABC-DEF-GHJ".to_string(), "Abcdef1234567890".to_string());
+        assert_eq!(
+            parse_share_pair(&combined_share_text("ABC-DEF-GHJ", "Abcdef1234567890")),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_share_pair("ABC-DEF-GHJ\nAbcdef1234567890"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_share_pair(
+                "Aurora Desk\n会话码：ABC-DEF-GHJ\n密码：Abcdef1234567890\n中继：127.0.0.1:8765"
+            ),
+            Some(expected)
+        );
+        assert_eq!(parse_share_pair("ABC-DEF-GHJ"), None);
     }
 }

@@ -1,18 +1,58 @@
+// Windows 下按 GUI 子系统链接，双击启动不会再带出控制台黑窗口。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(not(target_os = "android"))]
 fn main() {
-    let mut args = std::env::args();
-    let _bin = args.next();
-    let subcommand = args.next();
+    // GUI 子系统进程默认没有控制台；`host` / `probe` 子命令从终端启动时先挂回
+    // 父控制台，会话码、错误提示等输出照常可见（双击启动时父进程没有控制台，
+    // 挂接失败，进程保持无窗口）。
+    #[cfg(windows)]
+    attach_parent_console();
 
-    match subcommand.as_deref() {
-        Some("host") => cli::run_host(args.collect()),
-        Some("probe") => cli::run_probe(args.collect()),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("host") => cli::run_host(args[1..].to_vec()),
+        Some("probe") => cli::run_probe(args[1..].to_vec()),
         _ => {
             if let Err(err) = run_gui() {
                 eprintln!("aurora-desk error: {err}");
                 std::process::exit(1);
             }
         }
+    }
+}
+
+/// 把进程挂到启动它的终端上，并让 stdout/stderr 指向该控制台。
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let console: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let handle: HANDLE = CreateFileW(
+            console.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return;
+        }
+        // 句柄留给进程生命周期，不关闭。
+        SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        SetStdHandle(STD_ERROR_HANDLE, handle);
     }
 }
 
@@ -28,10 +68,11 @@ fn main() {
 mod cli;
 
 fn run_gui() -> eframe::Result {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("aurora_client=info,warn"),
-    )
-    .init();
+    // 桌面端日志统一落文件（位置见 `--log-file` / `AURORA_LOG_DIR`），不再依赖控制台。
+    #[cfg(not(target_os = "android"))]
+    if let Some(path) = aurora_client::logging::init() {
+        log::info!("日志文件: {}", path.display());
+    }
     for gpu in aurora_video::gpus() {
         log::info!("GPU: {gpu}");
     }

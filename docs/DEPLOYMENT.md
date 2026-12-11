@@ -280,7 +280,7 @@ Invoke-RestMethod http://127.0.0.1:8765/health
 
 ### 5.1 文件传输目录
 
-桌面客户端文件传输默认关闭。host 需要在启动时显式配置目录：
+桌面 GUI 默认开启文件传输（可在「共享选项」中关闭）；headless host 需要在启动时显式配置目录：
 
 ```powershell
 .\aurora-client.exe host --relay wss://desk.example.com --password-file <密码文件> `

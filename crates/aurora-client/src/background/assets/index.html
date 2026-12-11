@@ -93,6 +93,9 @@
               <button class="btn primary wide" type="submit" id="connect-button">
                 建立加密连接 <span class="arrow">→</span>
               </button>
+              <button class="btn danger wide" id="connect-cancel" type="button" hidden>
+                退出当前连接
+              </button>
               <p class="form-hint" id="connect-hint">同一台被控端同时只允许一个主控端。</p>
             </form>
           </section>
@@ -149,7 +152,7 @@
                 <select id="monitor-select"></select>
               </label>
               <button class="btn ghost compact" id="keyframe-button" type="button">关键帧</button>
-              <button class="btn danger compact" id="disconnect-button" type="button">断开</button>
+              <button class="btn danger compact" id="disconnect-button" type="button">退出连接</button>
             </div>
           </div>
           <div class="canvas-wrap" id="canvas-wrap">
@@ -195,12 +198,12 @@
                   <span>---</span><span>---</span><span>---</span>
                 </div>
               </div>
-              <button class="icon-btn" id="copy-code" type="button" title="复制会话码">⧉</button>
+              <button class="icon-btn" id="copy-code" type="button" title="复制会话码与密码">⧉</button>
             </div>
             <div class="share-password">
               <span class="label">密码</span>
               <code id="share-password">••••••••••••</code>
-              <button class="icon-btn" id="copy-password" type="button" title="复制密码">⧉</button>
+              <button class="icon-btn" id="copy-password" type="button" title="复制会话码与密码">⧉</button>
             </div>
             <div class="share-actions">
               <button class="btn primary" id="share-start" type="button">启动被控</button>

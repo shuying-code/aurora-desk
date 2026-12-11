@@ -61,6 +61,9 @@ winit = { version = "0.30", default-features = false, features = ["android-nativ
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_UI_Controls",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",

@@ -261,8 +261,8 @@ sequenceDiagram
 | `MouseButton` | `button`、`action` | 左/右/中键，按下或抬起 |
 | `Wheel` | `horizontal`、`vertical` | 滚轮增量 |
 | `Key` | `Text` / `Down` / `Up` | 文本输入或按键事件 |
-| `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
-| `ClipboardImage` | `width`、`height`、`total_len`、`offset`、`data` | 双向 PNG 图片剪贴板，60 KiB 分片、须按序重组、解码上限 4096×4096、编码后上限 4 MiB、默认关闭 |
+| `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认开启，上限 12 KiB |
+| `ClipboardImage` | `width`、`height`、`total_len`、`offset`、`data` | 双向 PNG 图片剪贴板，60 KiB 分片、须按序重组、解码上限 4096×4096、编码后上限 4 MiB、默认开启 |
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `P2pRequest` | `client_token: [u8;32]` | 请求建立 P2P 数据面；token 只经 relay Noise |
 | `P2pAck` | `generation`、`seq` | 确认收到 P2P 帧/心跳，走 relay 控制面 |
@@ -282,7 +282,7 @@ sequenceDiagram
 | `P2pHeartbeat` | `generation`、`seq` | P2P 应用层心跳 |
 | `FrameChunk` | 见下文 | JPEG 帧分片 |
 | `FrameRect` | 见下文 | JPEG 局部区域分片（协议 v4） |
-| `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认关闭，上限 12 KiB |
+| `ClipboardText` | `text` | 双向 UTF-8 文本同步，默认开启，上限 12 KiB |
 | `ClipboardImage` | `width`、`height`、`total_len`、`offset`、`data` | 双向 PNG 图片剪贴板（协议 v5 起），其余同上 |
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `Pong` | `sequence` | 对应 `Ping` |
@@ -399,7 +399,7 @@ FrameRect {
 - 接收前检查目标卷剩余空间（默认保留 512 MiB）和 host 配置的目录总量配额（默认 16 GiB），超出直接拒绝。
 - 文件传输默认关闭；host 只有配置 `--receive-dir`（接收上传）或 `--share-dir`（提供下载）才启用对应方向。
 
-文本剪贴板上限 12 KiB，随单条控制消息传输；图片剪贴板为 RGBA，未实现。剪贴板可能包含密码、令牌和隐私内容，默认关闭，必须由用户显式启用。
+文本剪贴板上限 12 KiB，随单条控制消息传输；图片剪贴板为 RGBA，未实现。剪贴板可能包含密码、令牌和隐私内容，GUI 默认开启，可在「共享选项」中关闭；host CLI 需显式加 `--clipboard`。
 
 ## 8. 中继可见性与限制
 
