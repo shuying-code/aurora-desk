@@ -157,6 +157,7 @@ pub struct AuroraApp {
     transport: Option<TransportStats>,
     route: Option<RouteInfo>,
     remote: RemoteView,
+    remote_fullscreen: bool,
     share_code: String,
     share_password: String,
     share_running: bool,
@@ -235,6 +236,7 @@ impl AuroraApp {
             transport: None,
             route: None,
             remote: RemoteView::default(),
+            remote_fullscreen: false,
             share_code: generate_session_code(),
             share_password: generate_password(),
             share_running: false,
@@ -1054,6 +1056,26 @@ impl AuroraApp {
         } else {
             self.show_native_window(ctx);
         }
+    }
+
+    /// Enters or leaves immersive remote control. The native window is put
+    /// into real fullscreen and the app chrome is hidden so the remote canvas
+    /// can use every pixel of the screen.
+    fn set_remote_fullscreen(&mut self, ctx: &egui::Context, enabled: bool) {
+        if self.remote_fullscreen == enabled {
+            return;
+        }
+        self.remote_fullscreen = enabled;
+        if enabled && self.window_hidden {
+            self.show_native_window(ctx);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enabled));
+        ctx.request_repaint();
+        log::debug!("remote fullscreen toggled: {enabled}");
+    }
+
+    fn toggle_remote_fullscreen(&mut self, ctx: &egui::Context) {
+        self.set_remote_fullscreen(ctx, !self.remote_fullscreen);
     }
 
     fn handle_close_request(&mut self, ctx: &egui::Context) {
@@ -3190,7 +3212,10 @@ impl AuroraApp {
     }
 
     fn remote_session_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.add_space(2.0);
+        let immersive = self.remote_fullscreen;
+        if !immersive {
+            ui.add_space(2.0);
+        }
         let (host, os) = match &self.status {
             ControllerStatus::Connected { host, os, .. } => (host.clone(), os.clone()),
             _ => ("远端设备".to_string(), String::new()),
@@ -3200,129 +3225,147 @@ impl AuroraApp {
             .as_ref()
             .map(|transport| transport.p2p_active)
             .unwrap_or(false);
-        egui::Frame::new()
-            .fill(theme::top_bar_fill())
-            .stroke(Stroke::new(1.0_f32, theme::glass_stroke_soft()))
-            .corner_radius(12)
-            .inner_margin(Margin::symmetric(14, 7))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.set_height(30.0);
-                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot.center(), 4.0, theme::success());
-                    ui.label(
-                        RichText::new("远端会话")
-                            .size(12.5)
-                            .strong()
-                            .color(theme::text_hi()),
-                    );
-                    ui.label(
-                        RichText::new(format!("{host} · {os}"))
-                            .size(10.5)
-                            .color(theme::text_low()),
-                    );
-                    widgets::pill(
-                        ui,
-                        if p2p_active {
-                            "P2P · 端到端加密"
-                        } else {
-                            "中继 · 端到端加密"
-                        },
-                        if p2p_active {
-                            theme::success()
-                        } else {
-                            theme::accent_violet()
-                        },
-                        true,
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::danger_button(ui, "退出连接", 92.0, 30.0).clicked() {
-                            self.disconnect();
-                        }
+        if !immersive {
+            egui::Frame::new()
+                .fill(theme::top_bar_fill())
+                .stroke(Stroke::new(1.0_f32, theme::glass_stroke_soft()))
+                .corner_radius(12)
+                .inner_margin(Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_height(30.0);
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 4.0, theme::success());
                         ui.label(
-                            RichText::new(format!(
-                                "{}×{} · {:.0} fps · {}",
-                                self.remote.size[0],
-                                self.remote.size[1],
-                                self.remote.fps_estimate,
-                                self.remote
-                                    .latency_ms
-                                    .map(|ms| {
-                                        let mut text = format!("{ms} ms");
-                                        if let Some(route) = self.route_label() {
-                                            text.push_str(" · ");
-                                            text.push_str(&route);
-                                        }
-                                        text
-                                    })
-                                    .unwrap_or_else(|| "-- ms".into())
-                            ))
-                            .font(FontId::monospace(10.0))
-                            .color(theme::text_mid()),
+                            RichText::new("远端会话")
+                                .size(12.5)
+                                .strong()
+                                .color(theme::text_hi()),
                         );
-                        if !self.remote.remote_monitors.is_empty() {
-                            let current = self
-                                .current_monitor()
-                                .map(|monitor| format!("显示器 {}", monitor.id))
-                                .unwrap_or_else(|| "显示器".into());
-                            egui::ComboBox::from_id_salt("top-monitor-picker")
-                                .selected_text(RichText::new(current).size(10.0))
-                                .width(94.0)
-                                .show_ui(ui, |ui| {
-                                    let monitors = self.remote.remote_monitors.clone();
-                                    for monitor in monitors {
-                                        let label = format!(
-                                            "显示器 {} · {}×{}",
-                                            monitor.id, monitor.width, monitor.height
-                                        );
-                                        if ui
-                                            .selectable_label(
-                                                self.remote.command_monitor == monitor.id,
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.remote.command_monitor = monitor.id;
-                                            let update = aurora_proto::QualityUpdate {
-                                                quality: self.settings.quality,
-                                                max_width: self.settings.max_width,
-                                                target_fps: self.settings.target_fps,
-                                                monitor_id: Some(monitor.id),
-                                            };
-                                            self.command(ControllerCommand::SetQuality(update));
+                        ui.label(
+                            RichText::new(format!("{host} · {os}"))
+                                .size(10.5)
+                                .color(theme::text_low()),
+                        );
+                        widgets::pill(
+                            ui,
+                            if p2p_active {
+                                "P2P · 端到端加密"
+                            } else {
+                                "中继 · 端到端加密"
+                            },
+                            if p2p_active {
+                                theme::success()
+                            } else {
+                                theme::accent_violet()
+                            },
+                            true,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::danger_button(ui, "退出连接", 92.0, 30.0).clicked() {
+                                self.disconnect();
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}×{} · {:.0} fps · {}",
+                                    self.remote.size[0],
+                                    self.remote.size[1],
+                                    self.remote.fps_estimate,
+                                    self.remote
+                                        .latency_ms
+                                        .map(|ms| {
+                                            let mut text = format!("{ms} ms");
+                                            if let Some(route) = self.route_label() {
+                                                text.push_str(" · ");
+                                                text.push_str(&route);
+                                            }
+                                            text
+                                        })
+                                        .unwrap_or_else(|| "-- ms".into())
+                                ))
+                                .font(FontId::monospace(10.0))
+                                .color(theme::text_mid()),
+                            );
+                            if !self.remote.remote_monitors.is_empty() {
+                                let current = self
+                                    .current_monitor()
+                                    .map(|monitor| format!("显示器 {}", monitor.id))
+                                    .unwrap_or_else(|| "显示器".into());
+                                egui::ComboBox::from_id_salt("top-monitor-picker")
+                                    .selected_text(RichText::new(current).size(10.0))
+                                    .width(94.0)
+                                    .show_ui(ui, |ui| {
+                                        let monitors = self.remote.remote_monitors.clone();
+                                        for monitor in monitors {
+                                            let label = format!(
+                                                "显示器 {} · {}×{}",
+                                                monitor.id, monitor.width, monitor.height
+                                            );
+                                            if ui
+                                                .selectable_label(
+                                                    self.remote.command_monitor == monitor.id,
+                                                    label,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.remote.command_monitor = monitor.id;
+                                                let update = aurora_proto::QualityUpdate {
+                                                    quality: self.settings.quality,
+                                                    max_width: self.settings.max_width,
+                                                    target_fps: self.settings.target_fps,
+                                                    monitor_id: Some(monitor.id),
+                                                };
+                                                self.command(ControllerCommand::SetQuality(update));
+                                            }
                                         }
-                                    }
-                                });
-                        }
+                                    });
+                            }
+                        });
                     });
                 });
-            });
-        ui.add_space(8.0);
-        let available = ui.available_size();
-        let canvas_size = Vec2::new(available.x, (available.y - 6.0).max(200.0));
-        let (canvas, response) = ui.allocate_exact_size(canvas_size, Sense::click_and_drag());
-        ui.painter()
-            .rect_filled(canvas, 14.0, theme::tokens().space_base);
-        ui.painter().rect_stroke(
+            ui.add_space(8.0);
+        }
+        let (canvas, response) = if immersive {
+            let rect = ui.max_rect();
+            (rect, ui.allocate_rect(rect, Sense::click_and_drag()))
+        } else {
+            let available = ui.available_size();
+            let canvas_size = Vec2::new(available.x, (available.y - 6.0).max(200.0));
+            ui.allocate_exact_size(canvas_size, Sense::click_and_drag())
+        };
+        let canvas_radius = if immersive { 0.0 } else { 14.0 };
+        ui.painter().rect_filled(
             canvas,
-            14.0,
-            Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(
-                    theme::accent().r(),
-                    theme::accent().g(),
-                    theme::accent().b(),
-                    26,
-                ),
-            ),
-            egui::StrokeKind::Inside,
+            canvas_radius,
+            if immersive {
+                Color32::BLACK
+            } else {
+                theme::tokens().space_base
+            },
         );
+        if !immersive {
+            ui.painter().rect_stroke(
+                canvas,
+                canvas_radius,
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        theme::accent().r(),
+                        theme::accent().g(),
+                        theme::accent().b(),
+                        26,
+                    ),
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
         let image_rect = if let Some(texture) = &self.remote.texture {
             let size = texture.size_vec2();
-            let scale = (canvas.width() / size.x)
-                .min(canvas.height() / size.y)
-                .min(1.0);
+            let fit = (canvas.width() / size.x).min(canvas.height() / size.y);
+            // Immersive mode is allowed to upscale so the remote desktop can
+            // fill the whole screen; the windowed view keeps pixels 1:1.
+            let scale = if immersive { fit } else { fit.min(1.0) };
             let display = size * scale;
             let rect = Rect::from_center_size(canvas.center(), display);
             ui.put(rect, egui::Image::new(texture).fit_to_exact_size(display));
@@ -3371,7 +3414,11 @@ impl AuroraApp {
         ui.painter().text(
             hud_left.left_top() + Vec2::new(34.0, 28.0),
             Align2::LEFT_TOP,
-            "Ctrl+Alt+Shift+Q 快速断开",
+            if immersive {
+                "Ctrl+Alt+Shift+F 退出全屏"
+            } else {
+                "Ctrl+Alt+Shift+Q 快速断开"
+            },
             FontId::proportional(9.0),
             theme::text_low(),
         );
@@ -3423,7 +3470,7 @@ impl AuroraApp {
             theme::text_low(),
         );
 
-        let dock_width = (canvas.width() - 60.0).min(760.0);
+        let dock_width = (canvas.width() - 60.0).min(880.0);
         let dock = Rect::from_center_size(
             egui::pos2(canvas.center().x, canvas.bottom() - 34.0),
             Vec2::new(dock_width, 44.0),
@@ -3522,6 +3569,15 @@ impl AuroraApp {
                 if widgets::icon_text_button(ui, icons::Icon::Refresh, "关键帧", 30.0).clicked()
                 {
                     self.command(ControllerCommand::RequestKeyframe);
+                }
+                let (fullscreen_icon, fullscreen_label) = if immersive {
+                    (icons::Icon::FullscreenExit, "退出全屏")
+                } else {
+                    (icons::Icon::Fullscreen, "全屏")
+                };
+                if widgets::icon_text_button(ui, fullscreen_icon, fullscreen_label, 30.0).clicked()
+                {
+                    self.toggle_remote_fullscreen(ctx);
                 }
                 if widgets::icon_text_button(ui, icons::Icon::Sliders, "设置", 30.0).clicked() {
                     self.page = Page::Settings;
@@ -4396,27 +4452,54 @@ impl eframe::App for AuroraApp {
             self.disconnect();
         }
 
-        egui::TopBottomPanel::top("top-bar")
-            .exact_height(64.0)
-            .frame(
-                Frame::new()
-                    .fill(theme::top_bar_fill())
-                    .inner_margin(Margin::symmetric(22, 10)),
-            )
-            .show(ctx, |ui| self.top_bar(ui));
+        let remote_live = self.page == Page::Connect && self.status.is_live();
+        // A session that ends (disconnect, remote shutdown, timeout) must not
+        // strand the operator in a borderless fullscreen window.
+        if self.remote_fullscreen && !remote_live {
+            self.set_remote_fullscreen(ctx, false);
+        }
+        if remote_live
+            && ctx.input(|input| {
+                input.modifiers.ctrl
+                    && input.modifiers.alt
+                    && input.modifiers.shift
+                    && input.key_pressed(egui::Key::F)
+            })
+        {
+            self.toggle_remote_fullscreen(ctx);
+        }
+        let immersive = self.remote_fullscreen && remote_live;
+
+        if !immersive {
+            egui::TopBottomPanel::top("top-bar")
+                .exact_height(64.0)
+                .frame(
+                    Frame::new()
+                        .fill(theme::top_bar_fill())
+                        .inner_margin(Margin::symmetric(22, 10)),
+                )
+                .show(ctx, |ui| self.top_bar(ui));
+        }
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::TRANSPARENT)
-                    .inner_margin(Margin {
-                        left: 30,
-                        right: 30,
-                        top: 10,
-                        bottom: 10,
+                    .fill(if immersive {
+                        Color32::BLACK
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .inner_margin(if immersive {
+                        Margin::ZERO
+                    } else {
+                        Margin {
+                            left: 30,
+                            right: 30,
+                            top: 10,
+                            bottom: 10,
+                        }
                     }),
             )
             .show(ctx, |ui| {
-                let remote_live = self.page == Page::Connect && self.status.is_live();
                 let scrollable = !remote_live
                     && self.page != Page::Settings
                     && self.page != Page::Help

@@ -26,6 +26,8 @@ pub enum Icon {
     ChevronDown,
     Close,
     Disconnect,
+    Fullscreen,
+    FullscreenExit,
 }
 
 pub fn icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> egui::Response {
@@ -259,6 +261,24 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
         Icon::Disconnect => {
             painter.circle_stroke(c, r * 0.72, stroke);
             painter.line_segment([p(0.0, -0.52), p(0.0, -0.04)], stroke);
+        }
+        Icon::Fullscreen => {
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                painter.add(Shape::line(
+                    vec![
+                        p(sx * 0.74, sy * 0.36),
+                        p(sx * 0.74, sy * 0.74),
+                        p(sx * 0.36, sy * 0.74),
+                    ],
+                    stroke,
+                ));
+            }
+        }
+        Icon::FullscreenExit => {
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                painter.line_segment([p(sx * 0.36, sy * 0.36), p(sx * 0.74, sy * 0.36)], stroke);
+                painter.line_segment([p(sx * 0.36, sy * 0.36), p(sx * 0.36, sy * 0.74)], stroke);
+            }
         }
     }
 }

@@ -326,7 +326,7 @@ Windows 下 `aurora-client.exe` 按 GUI 子系统链接，双击启动不会再�
 | UDP rendezvous / NAT 打洞探测 | Windows 本机已实测 | 独立 `aurora-p2p-server` 或 relay 内嵌；真实双进程 `punch_ok`，跨公网 NAT 未验收 |
 | P2P 屏幕数据面 | Windows 本机已实测 | 打洞后 QUIC + Noise 承载屏幕帧，失败/5 秒无数据自动回退 relay；跨公网 NAT/弱网未验收 |
 | 被控端屏幕采集与 JPEG | Windows 已实测 | `xcap` 真实采集；采集在线程 + 有界 channel 中运行 |
-| 主控端 GUI 查看 | Windows 已实测 | 真实帧解码、纹理更新、显示器切换、画质/帧率设置 |
+| 主控端 GUI 查看 | Windows 已实测 | 真实帧解码、纹理更新、显示器切换、画质/帧率设置、全屏铺满 |
 | 键鼠注入 | Windows 已实测 | `enigo` 真实移动与 Shift 按下/抬起 |
 | 会话码 + 独立密码 | 已测试并实测 | 协议层 22 测试；真实闭环使用独立密码 |
 | 断线重连 | Windows 已实测 | relay 重启后 host 最多 5 次、client 指数退避重连并重新 Noise 握手；认证后 30 秒心跳超时已接入 |
