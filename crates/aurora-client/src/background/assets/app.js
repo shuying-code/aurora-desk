@@ -40,12 +40,29 @@
     );
   }
 
+  // 中继服务器只保存主机（IP 或域名）；ws://、默认端口与 /ws 路径由客户端补全。
+  function relayHost(value) {
+    const text = String(value ?? "").trim();
+    if (!text) return "";
+    if (/^wss:\/\//i.test(text) || /^https:\/\//i.test(text)) return text;
+    let rest = text.replace(/^(ws|http):\/\//i, "");
+    const slash = rest.indexOf("/");
+    if (slash >= 0) rest = rest.slice(0, slash);
+    if (rest.startsWith("[")) {
+      const end = rest.indexOf("]");
+      return end > 0 ? rest.slice(1, end) : rest;
+    }
+    // 裸 IPv6 字面量包含多个冒号，原样保留。
+    if ((rest.match(/:/g) || []).length > 1) return rest;
+    return rest.replace(/:\d+$/, "");
+  }
+
   const SETTINGS_SECTIONS = [
     {
       title: "网络与中继",
       glyph: "◈",
       fields: [
-        { key: "relay_url", label: "中继地址", hint: "WebSocket 中继服务", type: "text", placeholder: "ws://127.0.0.1:8765" },
+        { key: "relay_url", label: "中继服务器 IP", hint: "只填 IP，端口默认 8765（与服务端同步）", type: "text", placeholder: "192.168.1.10" },
         { key: "p2p_server", label: "P2P 服务", hint: "留空则仅使用中继", type: "text", placeholder: "1.2.3.4:8766" },
         { key: "display_name", label: "设备名称", hint: "显示给对方的名称", type: "text", placeholder: "DESKTOP-AURORA" },
       ],
@@ -536,7 +553,7 @@
       const key = input.dataset.field;
       const value = settings[key];
       if (input.type === "checkbox") input.checked = Boolean(value);
-      else input.value = value ?? "";
+      else input.value = key === "relay_url" ? relayHost(value) : (value ?? "");
       if (input.type === "range") {
         const suffix = findField(input.dataset.field)?.suffix || "";
         const output = input.parentElement?.querySelector(".range-value");
@@ -565,7 +582,7 @@
       const key = input.dataset.field;
       if (input.type === "checkbox") settings[key] = input.checked;
       else if (input.type === "range" || input.type === "number") settings[key] = Number(input.value || 0);
-      else settings[key] = input.value;
+      else settings[key] = input.value.trim();
     });
     return settings;
   }

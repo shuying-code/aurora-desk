@@ -1,7 +1,6 @@
 @echo off
 setlocal
 
-set AURORA_BIND=127.0.0.1:8765
 set AURORA_MAX_ROOMS=512
 set AURORA_ADMIN_USERNAME=admin
 set AURORA_TRUST_PROXY=0

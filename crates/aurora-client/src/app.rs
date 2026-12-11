@@ -913,6 +913,7 @@ impl AuroraApp {
 
     fn save_settings_now(&mut self) {
         self.settings.clamp();
+        self.settings.normalize_relay_host();
         self.settings.save();
         self.settings_dirty_since = None;
         self.sync_background_runtime();
@@ -1045,6 +1046,7 @@ impl AuroraApp {
         match serde_json::from_value::<Settings>(value) {
             Ok(mut settings) => {
                 settings.clamp();
+                settings.normalize_relay_host();
                 self.settings = settings;
                 self.settings_dirty_since = None;
                 self.settings.save();
@@ -1668,7 +1670,10 @@ impl AuroraApp {
                 self.relay_setup_testing = false;
                 match result {
                     Ok(()) => {
-                        self.settings.relay_url = self.relay_setup_url.trim().to_string();
+                        self.settings.relay_url =
+                            crate::transport::relay_host(&self.relay_setup_url)
+                                .unwrap_or_else(|_| self.relay_setup_url.trim().to_string());
+                        self.settings.normalize_relay_host();
                         self.settings.save();
                         self.relay_setup_needed = false;
                         self.relay_setup_error = None;
@@ -1685,7 +1690,7 @@ impl AuroraApp {
     fn start_relay_test(&mut self) {
         let url = self.relay_setup_url.trim().to_string();
         if url.is_empty() {
-            self.relay_setup_error = Some("请输入中继服务器地址".into());
+            self.relay_setup_error = Some("请输入中继服务器 IP".into());
             return;
         }
         self.relay_setup_testing = true;
@@ -1748,15 +1753,15 @@ impl AuroraApp {
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
                             icons::icon(ui, icons::Icon::Globe, 14.0, theme::accent());
-                            ui.label(RichText::new("中继服务器地址").size(14.0).strong());
+                            ui.label(RichText::new("中继服务器 IP").size(14.0).strong());
                         });
                         ui.add_space(6.0);
                         widgets::divider(ui);
                         ui.add_space(10.0);
                         ui.label(
                             RichText::new(
-                                "输入中继服务器地址并点击「连接」。支持 IP:端口、ws:// 或 wss:// 格式。\n\
-                                 例如: 192.168.1.10:8765 或 wss://relay.example.com",
+                                "只填中继服务器 IP，端口自动使用 8765（与服务端默认一致）。\n\
+                                 例如: 192.168.1.10",
                             )
                             .size(10.5)
                             .color(theme::text_low()),
@@ -1765,15 +1770,15 @@ impl AuroraApp {
                         widgets::text_input(
                             ui,
                             &mut self.relay_setup_url,
-                            "192.168.1.10:8765",
+                            "192.168.1.10",
                             ui.available_width(),
                             FontId::monospace(14.0),
                             false,
                         );
                         ui.add_space(14.0);
 
-                        let can_connect = !self.relay_setup_testing
-                            && !self.relay_setup_url.trim().is_empty();
+                        let can_connect =
+                            !self.relay_setup_testing && !self.relay_setup_url.trim().is_empty();
                         let label = if self.relay_setup_testing {
                             "正在连接…"
                         } else {
@@ -2527,10 +2532,10 @@ impl AuroraApp {
                             settings_group(ui, "网络与中继", icons::Icon::Globe, |ui| {
                                 if settings_text_row(
                                     ui,
-                                    "中继地址",
-                                    "IP:端口 或 wss://域名；裸 IP 自动补 ws://（缺省端口 8765）",
+                                    "中继服务器 IP",
+                                    "只填服务端 IP，端口默认 8765（与服务端同步）",
                                     &mut self.settings.relay_url,
-                                    "192.168.1.10:8765",
+                                    "192.168.1.10",
                                     232.0,
                                 ) {
                                     self.schedule_save();
@@ -2963,7 +2968,7 @@ impl AuroraApp {
                 );
                 ui.add_space(6.0);
                 for (index, step) in [
-                    "「设置 → 网络与中继」填中继地址（公网为 wss://）",
+                    "「设置 → 网络与中继」填服务端 IP（公网可填 wss:// 域名）",
                     "「允许被控」点「启动被控」",
                     "把会话码与密码通过可信渠道发给对方",
                 ]
@@ -2992,7 +2997,7 @@ impl AuroraApp {
                 );
                 ui.add_space(6.0);
                 for (index, step) in [
-                    "「设置 → 网络与中继」填与对方一致的中继地址",
+                    "「设置 → 网络与中继」填与对方一致的中继服务器 IP",
                     "「连接远程」填会话码与密码，回车建立安全连接",
                     "画面内直接键鼠操作；Ctrl+Alt+Shift+Q 快速断开",
                 ]
@@ -3022,7 +3027,7 @@ impl AuroraApp {
                 ui.add_space(6.0);
                 for (index, step) in [
                     "取得 relay 产物（Docker 镜像 / Release 包 / 本地编译）",
-                    "启动 relay 并只监听回环，配置 Caddy/Nginx 反代",
+                    "启动 relay（公网设 AURORA_BIND=127.0.0.1:8765）并配置 Caddy/Nginx 反代",
                     "放行 80/443 TCP；可选 UDP 8766 启用 P2P 打洞",
                 ]
                 .iter()
@@ -4087,7 +4092,7 @@ impl AuroraApp {
                     .num_columns(2)
                     .spacing([28.0, 16.0])
                     .show(ui, |ui| {
-                        ui.label("中继地址");
+                        ui.label("中继服务器 IP");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.settings.relay_url)

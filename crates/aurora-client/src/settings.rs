@@ -187,6 +187,7 @@ impl Settings {
             Err(_) => Self::default(),
         };
         settings.clamp();
+        settings.normalize_relay_host();
         settings
     }
 
@@ -216,6 +217,7 @@ impl Settings {
         self.quality = self.quality.clamp(20, 92);
         self.max_width = self.max_width.clamp(480, 3840);
         self.target_fps = self.target_fps.clamp(1, 30);
+        self.relay_url = self.relay_url.trim().to_string();
         if self.display_name.trim().is_empty() {
             self.display_name = default_device_name();
         }
@@ -233,6 +235,27 @@ impl Settings {
         if self.global_hotkey.is_empty() {
             self.global_hotkey = crate::background::DEFAULT_GLOBAL_HOTKEY.into();
         }
+    }
+
+    /// Store only the relay server host (IP or domain).
+    ///
+    /// The client asks the user for the relay IP; scheme, port and the `/ws`
+    /// path are derived from [`aurora_proto::DEFAULT_PORT`], which the relay
+    /// also uses as its default listen port. Legacy values are normalized on
+    /// load, but explicit `wss://` endpoints are preserved so TLS reverse
+    /// proxy deployments are not silently downgraded to plaintext.
+    pub fn normalize_relay_host(&mut self) {
+        let trimmed = self.relay_url.trim();
+        if trimmed.is_empty() {
+            self.relay_url.clear();
+            return;
+        }
+        if trimmed.starts_with("wss://") || trimmed.starts_with("https://") {
+            self.relay_url = trimmed.to_string();
+            return;
+        }
+        self.relay_url =
+            crate::transport::relay_host(trimmed).unwrap_or_else(|_| trimmed.to_string());
     }
 }
 
@@ -346,6 +369,27 @@ mod tests {
             serde_json::to_string(&UiMaterial::Solid).unwrap(),
             r#""solid""#
         );
+    }
+
+    #[test]
+    fn relay_host_is_stored_without_scheme_or_port() {
+        let mut settings = Settings {
+            relay_url: "ws://192.168.1.10:8765/ws".into(),
+            ..Settings::default()
+        };
+        settings.clamp();
+        settings.normalize_relay_host();
+        assert_eq!(settings.relay_url, "192.168.1.10");
+
+        settings.relay_url = " 192.168.1.10:18765 ".into();
+        settings.clamp();
+        settings.normalize_relay_host();
+        assert_eq!(settings.relay_url, "192.168.1.10");
+
+        // Explicit secure endpoints are preserved for TLS reverse proxies.
+        settings.relay_url = "wss://relay.example.com/ws".into();
+        settings.normalize_relay_host();
+        assert_eq!(settings.relay_url, "wss://relay.example.com/ws");
     }
 
     #[test]

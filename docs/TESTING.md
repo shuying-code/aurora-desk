@@ -130,7 +130,7 @@ $env:RUST_LOG = 'aurora_relay=info,warn'
 cargo run -p aurora-relay --offline
 ```
 
-未设置 `AURORA_BIND` 时，relay 默认只监听 `127.0.0.1:8765`；显式绑定非回环地址会打印明文监听警告。
+未设置 `AURORA_BIND` 时，relay 默认监听 `0.0.0.0:8765`（便于局域网客户端按 IP 直连），启动会打印明文监听警告；公网部署必须显式设为 `127.0.0.1:8765` 或私网地址并通过 TLS 反向代理暴露。
 
 可另开终端检查：
 

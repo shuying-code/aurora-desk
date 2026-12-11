@@ -21,7 +21,7 @@ Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应�
 - 会话码只负责寻址；密码独立生成，自动密码 16 位、最低 12 位，拒绝纯数字和低多样性密码。
 - `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 端到端加密；PSK 由密码和会话码经 Argon2id 派生，relay 不持有密码或 PSK。
 - 文本剪贴板双向同步已接入（默认关闭，12 KiB 上限，独立阻塞线程）；图片剪贴板同步已实现（PNG、4096×4096 像素/4 MiB 上限，默认关闭）；文件剪贴板未实现。
-- 桌面客户端带系统托盘（显示/隐藏、开始/停止共享、重新生成会话码、彻底退出）与登录自启（`--hidden` 静默进入托盘）；`aurora-host --record <DIR>` 可本地录屏（MJPEG + JSONL 索引）。
+- 桌面客户端带系统托盘（显示/隐藏、开始/停止共享、重新生成会话码、彻底退出）与登录自启（`--hidden` 静默进入托盘）；`aurora-client host --record <DIR>` 可本地录屏（MJPEG + JSONL 索引）。
 - 密码失败在线锁定：host 按房间统计错误密码握手（10 分钟窗口 5/10/20 → 锁定 1/5/30 分钟），`AURORA_HOST_LOCKOUT=off` 可关闭。
 - 文件传输（桌面客户端）：controller 可上传本机文件到 host 的接收目录；host 以 `--share-dir` 启动后可把顶层文件提供给 controller 下载。文件内容走当前 Noise 会话加密，单文件 4 GiB、分片 60 KiB；双方单遍流式读取、传输完成后用 `FileDigest` 校验 SHA-256，不再在会话建立或选择文件时预哈希；接收端使用临时文件与原子改名，默认保留 512 MiB 磁盘空间，host 接收目录默认执行 16 GiB 配额；默认关闭。
 
@@ -209,7 +209,7 @@ relay 负责房间配对和密文转发，不参与 Noise 握手。controller �
 
 - Windows 10/11 桌面会话；当前实机为 Windows 11 `10.0.26200`。
 - Rust 清单最低版本为 `1.89`；本次验证使用 `rustc 1.97.1`。
-- 本机回环使用 `ws://127.0.0.1:8765` 或其它回环端口；跨主机/公网必须使用 `wss://` 并配置 TLS 反向代理。
+- relay 默认监听 `0.0.0.0:8765`，局域网内客户端只需填写服务端 IP；经 TLS 反向代理暴露到公网时，把 `AURORA_BIND` 改为 `127.0.0.1:8765` 并使用 `wss://`。
 - 项目目录不要保留 `target`。F 盘空间紧张时，把构建目录放到其它盘：
 
 ```powershell
@@ -300,7 +300,7 @@ $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 cargo run -p aurora-client --offline
 ```
 
-GUI 是单应用四页：`连接远程`、`允许被控`、`设置`、`帮助`。`允许被控`页的「启动被控」会启动真实 `HostSession`，不是只生成占位卡片。截图时可用：
+GUI 是单应用四页：`连接远程`、`允许被控`、`设置`、`帮助`。首次启动会要求填写中继服务器 IP：只填 IP（或域名），客户端自动补 `ws://`、默认端口 `8765` 和 `/ws`，连接成功后才进入主界面。`允许被控`页的「启动被控」会启动真实 `HostSession`，不是只生成占位卡片。截图时可用：
 
 ```powershell
 $env:AURORA_START_PAGE = 'share'   # connect | share | settings

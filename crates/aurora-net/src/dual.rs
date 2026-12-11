@@ -141,6 +141,12 @@ impl RelayEndpoint {
         format!("{}:{}", self.host.to_ascii_lowercase(), self.port)
     }
 
+    /// Bare host (without the `ws://` scheme, port or `/ws` path). Used by the
+    /// desktop client so settings can store only the relay server IP.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     pub fn is_ip_literal(&self) -> bool {
         self.host.parse::<IpAddr>().is_ok()
     }

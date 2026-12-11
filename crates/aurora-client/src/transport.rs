@@ -26,7 +26,12 @@ pub fn websocket_url(input: &str) -> Result<String> {
         trimmed.to_string()
     } else {
         // 裸地址：直接填服务端 IP/域名（可带端口），不带端口时补默认 8765。
-        let bare = if trimmed.contains(':') {
+        // 裸 IPv6 字面量（如 `::1`）需要补方括号才能成为合法 authority。
+        let bare = if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            format!("{trimmed}:{DEFAULT_PORT}")
+        } else if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{trimmed}]:{DEFAULT_PORT}")
+        } else if trimmed.contains(':') {
             trimmed.to_string()
         } else {
             format!("{trimmed}:{DEFAULT_PORT}")
@@ -38,6 +43,20 @@ pub fn websocket_url(input: &str) -> Result<String> {
         url.push_str("/ws");
     }
     Ok(url)
+}
+
+/// Extract the bare relay host (IP or domain) from user input.
+///
+/// The desktop client only asks for the relay server IP; the WebSocket scheme,
+/// port and `/ws` path are filled in from [`DEFAULT_PORT`], which is shared
+/// with the relay's default listen address. Full `ws://`/`wss://` URLs are
+/// still accepted so existing settings keep working, but only the host is
+/// kept for display and storage.
+pub fn relay_host(input: &str) -> Result<String> {
+    let url = websocket_url(input)?;
+    let (_, endpoint) =
+        RelayEndpoint::from_url(&url).with_context(|| format!("无效的中继服务器 IP: {url}"))?;
+    Ok(endpoint.host().to_string())
 }
 
 pub async fn connect_relay(input: &str) -> Result<(Ws, RelayChoice, RelayEndpoint)> {
@@ -230,6 +249,8 @@ mod tests {
             websocket_url("desk.example.com").unwrap(),
             "ws://desk.example.com:8765/ws"
         );
+        assert_eq!(websocket_url("::1").unwrap(), "ws://[::1]:8765/ws");
+        assert_eq!(websocket_url("[::1]").unwrap(), "ws://[::1]:8765/ws");
         assert_eq!(websocket_url("[::1]:8765").unwrap(), "ws://[::1]:8765/ws");
         assert_eq!(
             websocket_url("http://example.com").unwrap(),
@@ -244,5 +265,22 @@ mod tests {
             "wss://example.com/ws"
         );
         assert!(websocket_url("   ").is_err());
+    }
+
+    #[test]
+    fn relay_host_accepts_ip_and_legacy_urls() {
+        assert_eq!(relay_host("192.168.1.10").unwrap(), "192.168.1.10");
+        assert_eq!(relay_host(" 192.168.1.10:8765 ").unwrap(), "192.168.1.10");
+        assert_eq!(
+            relay_host("ws://192.168.1.10:8765/ws").unwrap(),
+            "192.168.1.10"
+        );
+        assert_eq!(
+            relay_host("wss://relay.example.com/ws").unwrap(),
+            "relay.example.com"
+        );
+        assert_eq!(relay_host("::1").unwrap(), "::1");
+        assert_eq!(relay_host("[::1]:8765").unwrap(), "::1");
+        assert!(relay_host("   ").is_err());
     }
 }

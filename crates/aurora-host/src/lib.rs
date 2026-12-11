@@ -2038,7 +2038,18 @@ fn websocket_url(input: &str) -> Result<String> {
     } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
         trimmed.to_string()
     } else {
-        format!("ws://{trimmed}")
+        // 裸地址：直接填服务端 IP/域名（可带端口），不带端口时补默认 8765。
+        // 裸 IPv6 字面量（如 `::1`）需要补方括号才能成为合法 authority。
+        let bare = if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            format!("{trimmed}:{}", aurora_proto::DEFAULT_PORT)
+        } else if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{trimmed}]:{}", aurora_proto::DEFAULT_PORT)
+        } else if trimmed.contains(':') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{}", aurora_proto::DEFAULT_PORT)
+        };
+        format!("ws://{bare}")
     };
     let mut url = base.trim_end_matches('/').to_string();
     if !url.contains("/ws") {
@@ -2359,6 +2370,11 @@ mod tests {
             websocket_url("127.0.0.1:8765").unwrap(),
             "ws://127.0.0.1:8765/ws"
         );
+        assert_eq!(
+            websocket_url("192.168.1.10").unwrap(),
+            "ws://192.168.1.10:8765/ws"
+        );
+        assert_eq!(websocket_url("::1").unwrap(), "ws://[::1]:8765/ws");
         assert_eq!(
             websocket_url("https://relay.example").unwrap(),
             "wss://relay.example/ws"

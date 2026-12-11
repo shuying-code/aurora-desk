@@ -415,7 +415,10 @@ async fn start_p2p() -> anyhow::Result<Option<RendezvousServer>> {
 }
 
 fn default_bind() -> String {
-    format!("127.0.0.1:{DEFAULT_PORT}")
+    // Listen on every interface so LAN clients can reach the relay by IP.
+    // Operators exposing the relay to the internet should still terminate TLS
+    // at a reverse proxy bound to a private/loopback interface.
+    format!("0.0.0.0:{DEFAULT_PORT}")
 }
 
 /// Returns `Some(true)` for a literal loopback socket address, `Some(false)`
@@ -1876,9 +1879,9 @@ mod tests {
     use tokio_tungstenite::{connect_async, tungstenite::Message};
 
     #[test]
-    fn default_bind_is_loopback_and_non_loopback_is_flagged() {
-        assert_eq!(default_bind(), "127.0.0.1:8765");
-        assert_eq!(bind_is_loopback(&default_bind()), Some(true));
+    fn default_bind_listens_on_all_interfaces() {
+        assert_eq!(default_bind(), "0.0.0.0:8765");
+        assert_eq!(bind_is_loopback(&default_bind()), Some(false));
         assert_eq!(bind_is_loopback("127.0.0.1:18765"), Some(true));
         assert_eq!(bind_is_loopback("[::1]:8765"), Some(true));
         assert_eq!(bind_is_loopback("0.0.0.0:8765"), Some(false));

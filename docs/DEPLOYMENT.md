@@ -18,7 +18,7 @@
 | 方式 | 说明 |
 | --- | --- |
 | Docker 镜像（推荐） | `docker pull ghcr.io/<owner>/<repo>/aurora-relay:latest`；linux/amd64 + linux/arm64 双架构，镜像内置同源 Web 控制台、`/app` 与 `/health` 健康检查，非 root 运行 |
-| Release 产物包 | GitHub Actions 手动触发 `Release Build` 后下载 `aurora-server-linux-x64.tar.gz`（arm64/armv7 对应 `-arm64`/`-armv7`），内含 `aurora-relay` 与 `P2P rendezvous（已内置在 aurora-relay 中）`；`aurora-p2p-probe` 诊断工具在客户端包（ARM 仅有服务端包，probe 随服务端包），产物矩阵见 PACKAGING.md |
+| Release 产物包 | GitHub Actions 手动触发 `Release Build` 后下载 `aurora-server-linux-x64.tar.gz`（arm64/armv7 对应 `-arm64`/`-armv7`），内含 `aurora-relay` 与 `P2P rendezvous（已内置在 aurora-relay 中）`；客户端包只有 `aurora-client`（`host` / `probe` 子命令），ARM 仅有服务端包（附 `aurora-p2p-probe`），产物矩阵见 PACKAGING.md |
 | 本地编译 | 改过 `aurora-proto`/`aurora-web-core` 时先重建 WASM，再编译 relay |
 
 ```powershell
@@ -94,7 +94,7 @@ relay 全部环境变量（同一份适用于裸二进制与容器）：
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `AURORA_BIND` | `127.0.0.1:8765` | 只应监听回环/私网地址；非回环明文地址会打警告 |
+| `AURORA_BIND` | `0.0.0.0:8765` | 默认监听所有网卡，便于局域网客户端按 IP 直连；公网部署应显式改为 `127.0.0.1:8765` 并只经反向代理暴露 |
 | `AURORA_MAX_ROOMS` | `512` | 活跃房间上限 |
 | `AURORA_ADMIN_USERNAME` | `admin` | 管理员账号，1–64 字符 |
 | `AURORA_ADMIN_PASSWORD` | 未设置 | 12–128 字符；未设置时 `/admin` 登录禁用、受保护接口全部拒绝 |
@@ -107,7 +107,7 @@ relay 全部环境变量（同一份适用于裸二进制与容器）：
 | `AURORA_P2P_ROOM_TTL_SECS` | `120` | 打洞房间过期秒数 |
 | `RUST_LOG` | `aurora_relay=info,warn` | 日志过滤（独立 `P2P rendezvous（已内置在 aurora-relay 中）` 默认 `aurora_p2p=info,warn`） |
 
-启动后先确认端口归属：`8765` 只有回环/私网监听，UDP 在需要 P2P 时才存在。
+启动后先确认端口归属：公网部署时 `8765` 应只有回环/私网监听；默认 `0.0.0.0:8765` 只适合可信局域网。UDP 在需要 P2P 时才存在。
 
 ### 第 3 步：TLS 反向代理
 
@@ -135,7 +135,7 @@ curl -s https://desk.example.com/api/status
 在被控机器上二选一。GUI：解压 `aurora-client-windows-x64.zip` 运行 `aurora-client.exe`，在「设置」页填 relay `wss://desk.example.com`（P2P 地址与文件传输目录可选），切到「允许被控」点「启动被控」。headless CLI：
 
 ```powershell
-'<配对密码>' | .\aurora-host.exe --relay wss://desk.example.com `
+'<配对密码>' | .\aurora-client.exe host --relay wss://desk.example.com `
   --password-stdin --quality 72 --max-width 1600 --fps 20 `
   --p2p <P2P服务IP:8766> `
   --receive-dir D:\AuroraDesk\receive --share-dir D:\AuroraDesk\share
@@ -170,7 +170,7 @@ Controller ══ QUIC over punched UDP（随机源端口，P2P 优先）══ 
           └─ 失败/超时自动回退 wss:// relay（控制面始终走 relay）
 ```
 
-- relay 只监听回环地址：`AURORA_BIND=127.0.0.1:8765`。
+- 公网拓扑中 relay 只监听回环地址：`AURORA_BIND=127.0.0.1:8765`（内置默认是 `0.0.0.0:8765`，便于局域网直连，公网部署必须显式覆盖）。
 - 反向代理监听公网 `443`，负责证书、HTTP/2、WebSocket Upgrade 和基础限速。
 - controller 与 host 都配置 `wss://desk.example.com`（不带 `/ws`；客户端会规范化为 `/ws`）。
 - `/health` 可用于存活检查，但不要暴露房间码或密钥。
@@ -283,7 +283,7 @@ Invoke-RestMethod http://127.0.0.1:8765/health
 桌面客户端文件传输默认关闭。host 需要在启动时显式配置目录：
 
 ```powershell
-aurora-host --relay wss://desk.example.com --password-file <密码文件> `
+.\aurora-client.exe host --relay wss://desk.example.com --password-file <密码文件> `
   --receive-dir D:\AuroraDesk\receive `
   --share-dir D:\AuroraDesk\share `
   --receive-quota-gb 16
