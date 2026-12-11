@@ -755,8 +755,20 @@
     const canvas = $("screen");
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    const x = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    const y = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    // `#screen` is a replaced element with `width: 100%` and
+    // `object-fit: contain`, so short or narrow windows letterbox the frame
+    // inside the element box. Normalize against the pixels the frame actually
+    // covers, otherwise the remote cursor drifts away from the local pointer.
+    const frameWidth = canvas.width || rect.width;
+    const frameHeight = canvas.height || rect.height;
+    const scale = Math.min(rect.width / frameWidth, rect.height / frameHeight);
+    const displayWidth = frameWidth * scale;
+    const displayHeight = frameHeight * scale;
+    if (!(displayWidth > 0) || !(displayHeight > 0)) return null;
+    const left = rect.left + (rect.width - displayWidth) / 2;
+    const top = rect.top + (rect.height - displayHeight) / 2;
+    const x = Math.min(1, Math.max(0, (clientX - left) / displayWidth));
+    const y = Math.min(1, Math.max(0, (clientY - top) / displayHeight));
     return {
       type: "pointer_move",
       monitor_id: currentMonitorId,

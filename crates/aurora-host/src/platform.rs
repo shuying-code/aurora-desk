@@ -1,5 +1,40 @@
 use anyhow::Result;
 
+/// Pointer injection and screen capture must agree on one coordinate space.
+/// xcap reports the monitor bounds in physical pixels, and a per-monitor DPI
+/// aware process receives physical pixels from the Win32 pointer APIs as well.
+///
+/// The GUI entry point is made DPI aware by winit, but the headless host (and
+/// the `host` sub-command of the client) has no window, so it would otherwise
+/// stay DPI unaware and Windows would interpret the injected coordinates as
+/// logical pixels. Doing this before enumerating monitors or creating the
+/// injector keeps every host entry point on the same physical grid.
+#[cfg(windows)]
+pub(crate) fn become_dpi_aware() {
+    use std::sync::Once;
+    use windows_sys::Win32::UI::HiDpi::{
+        SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
+
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        // Returns false when awareness was already set (for example by winit).
+        // The legacy fallbacks then fail as well, which is harmless.
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+            return;
+        }
+        if SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) == 0 {
+            return;
+        }
+        SetProcessDPIAware();
+    });
+}
+
+#[cfg(not(windows))]
+pub(crate) fn become_dpi_aware() {}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn check_host_access(allow_input: bool) -> Result<()> {
     #[link(name = "CoreGraphics", kind = "framework")]

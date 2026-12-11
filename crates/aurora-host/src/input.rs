@@ -1,6 +1,8 @@
 use anyhow::{bail, Result};
 use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(not(windows))]
+use enigo::Coordinate;
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
 /// Controller wheel deltas are scroll steps. Bound the amount of work per event.
 const MAX_WHEEL_DELTA: i32 = 2_400;
@@ -12,6 +14,7 @@ pub struct InputInjector {
 
 impl InputInjector {
     pub fn new(enabled: bool) -> Result<Self> {
+        crate::platform::become_dpi_aware();
         let enigo = Enigo::new(&Settings {
             open_prompt_to_get_permissions: false,
             ..Settings::default()
@@ -28,10 +31,26 @@ impl InputInjector {
         if !self.enabled {
             return Ok(());
         }
-        self.enigo
-            .move_mouse(x, y, Coordinate::Abs)
-            .map_err(|err| anyhow::anyhow!("鼠标移动失败: {err:?}"))?;
-        Ok(())
+        // enigo's absolute move normalizes the point against the primary
+        // monitor only, so scaled or secondary monitors land at the wrong
+        // place. SetCursorPos takes the physical virtual-desktop coordinate
+        // produced by `map_to_screen` directly.
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
+            if unsafe { SetCursorPos(x, y) } == 0 {
+                bail!("鼠标移动失败: SetCursorPos({x}, {y})");
+            }
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            self.enigo
+                .move_mouse(x, y, Coordinate::Abs)
+                .map_err(|err| anyhow::anyhow!("鼠标移动失败: {err:?}"))?;
+            Ok(())
+        }
     }
 
     pub fn button(&mut self, button: MouseButton, action: MouseEventKind) -> Result<()> {

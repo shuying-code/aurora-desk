@@ -23,6 +23,9 @@ pub struct CaptureTarget {
 }
 
 pub fn host_info(device_name: &str) -> Result<(HostInfo, Vec<CaptureTarget>)> {
+    // Enumerating monitors and injecting the pointer later must use the same
+    // coordinate space (see `platform::become_dpi_aware`).
+    crate::platform::become_dpi_aware();
     let monitors = Monitor::all().context("无法枚举显示器")?;
     if monitors.is_empty() {
         return Err(anyhow!("没有可用的显示器"));
@@ -442,8 +445,10 @@ fn map_to_input_bounds(monitor: &MonitorInfo, x: f64, y: f64, os: &str) -> (i32,
         1.0
     };
     let factor = match os {
-        // xcap reports physical bounds and the Windows host injects in logical pixels.
-        "windows" => scale.recip(),
+        // xcap reports physical bounds. The host makes the process per-monitor
+        // DPI aware before enumerating monitors, so SetCursorPos and the rest of
+        // the Win32 pointer APIs expect those same physical pixels.
+        "windows" => 1.0,
         // xcap divides RandR bounds by Xft DPI, while XTest uses X server pixels.
         "linux" => scale,
         // xcap and Quartz mouse events both use desktop points on macOS.
@@ -485,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_coordinates_use_logical_pixels() {
+    fn windows_coordinates_use_physical_pixels() {
         let monitor = MonitorInfo {
             id: 2,
             x: 0,
@@ -496,11 +501,27 @@ mod tests {
         };
         assert_eq!(
             map_to_input_bounds(&monitor, 0.96, 0.93, "windows"),
-            (2457, 1338)
+            (3685, 2008)
         );
         assert_eq!(
             map_to_input_bounds(&monitor, 1.0, 1.0, "windows"),
-            (2559, 1439)
+            (3839, 2159)
+        );
+    }
+
+    #[test]
+    fn windows_secondary_monitor_keeps_its_physical_offset() {
+        let monitor = MonitorInfo {
+            id: 3,
+            x: 3840,
+            y: -200,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.25,
+        };
+        assert_eq!(
+            map_to_input_bounds(&monitor, 0.5, 0.5, "windows"),
+            (3840 + 960, -200 + 540)
         );
     }
 
