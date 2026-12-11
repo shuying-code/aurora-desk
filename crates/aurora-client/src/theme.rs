@@ -178,7 +178,7 @@ pub const FROST_GLASS_TOKENS: SkinTokens = SkinTokens {
     shadow_alpha: 30,
 };
 
-static ACTIVE_SKIN: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_SKIN: AtomicU8 = AtomicU8::new(1);
 
 pub fn active_skin() -> UiSkin {
     match ACTIVE_SKIN.load(Ordering::Relaxed) {

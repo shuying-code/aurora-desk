@@ -199,7 +199,7 @@ ControlMessage::P2pAck { generation: u32, seq: u64 }
 ### 3.3 PSK 派生
 
 ```text
-code       = normalize_code(input)          # XXX-XXX-XXX
+code       = normalize_code(input)          # 000000000 (9 位数字)
 salt_input = "aurora-desk/psk-salt/v1/" + code
 salt       = SHA-256(salt_input)[0..16]     # 16 bytes
 PSK        = Argon2id(

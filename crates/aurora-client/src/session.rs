@@ -97,8 +97,8 @@ impl Default for ControllerConfig {
             password: String::new(),
             client_name: format!("Aurora Desk ({})", std::env::consts::OS),
             quality: 72,
-            max_width: 1600,
-            target_fps: 20,
+            max_width: 1920,
+            target_fps: 60,
             input_enabled: true,
             allow_clipboard: false,
             allow_clipboard_image: false,
@@ -474,8 +474,8 @@ async fn run_controller(
                 }
                 ControllerCommand::SetQuality(update) => {
                     config.quality = update.quality.clamp(20, 95);
-                    config.max_width = update.max_width.max(320);
-                    config.target_fps = update.target_fps.clamp(1, 30);
+                    config.max_width = update.max_width.max(1920);
+                    config.target_fps = update.target_fps.clamp(30, 120);
                 }
                 _ => {}
             }
@@ -2122,7 +2122,7 @@ fn display_delay(
     };
     let due = last_shown.checked_add(interval).unwrap_or(now);
     let delay = due.saturating_duration_since(now);
-    let cap = interval.min(Duration::from_millis(24));
+    let cap = interval.min(Duration::from_millis(8));
     delay.min(cap)
 }
 
@@ -2178,7 +2178,7 @@ async fn run_frame_decoder(
                 DecodeOutcome::Frame(frame) => {
                     interval = smooth_interval(interval, last_host, frame.seq, frame.timestamp_ms);
                     last_host = Some((frame.seq, frame.timestamp_ms));
-                    let delay = if frame.codec == Codec::H264 {
+                    let delay = if frame.codec == Codec::H264 || !frame.is_full() {
                         Duration::ZERO
                     } else {
                         display_delay(interval, show_at, Instant::now())
@@ -2211,7 +2211,7 @@ async fn run_frame_decoder(
                         interval =
                             smooth_interval(interval, last_host, new_frame.seq, new_frame.timestamp_ms);
                         last_host = Some((new_frame.seq, new_frame.timestamp_ms));
-                        let delay = if new_frame.codec == Codec::H264 { Duration::ZERO }
+                        let delay = if new_frame.codec == Codec::H264 || !new_frame.is_full() { Duration::ZERO }
                             else { display_delay(interval, show_at, Instant::now()) };
                         if delay.is_zero() {
                             // A newer frame supersedes the held one; show it now.

@@ -443,7 +443,7 @@ impl AuroraApp {
         }
         let code = aurora_proto::normalize_code(&code_input);
         if code.is_err() {
-            self.connect_error = Some("会话码应为 XXX-XXX-XXX 格式".into());
+            self.connect_error = Some("会话码应为 9 位数字".into());
             return;
         }
         if let Err(err) = aurora_proto::validate_password(&password_input) {
@@ -575,7 +575,14 @@ impl AuroraApp {
                         latest_frame = Some(frame);
                     }
                 }
-                ControllerEvent::Latency(ms) => self.remote.latency_ms = Some(ms),
+                ControllerEvent::Latency(ms) => {
+                    self.remote.latency_ms = Some(ms);
+                    if ms > 200 && self.settings.target_fps > 30 {
+                        self.settings.target_fps = 30;
+                        self.schedule_save();
+                        self.sync_quality();
+                    }
+                }
                 ControllerEvent::Notice(level, text) => {
                     let color = match level {
                         aurora_proto::NoticeLevel::Info => theme::accent(),
@@ -1209,8 +1216,8 @@ impl AuroraApp {
         let mut actions = Vec::new();
         loop {
             match tray.try_recv() {
-                Ok(action) => actions.push(action),
-                Err(_) => break,
+                Some(action) => actions.push(action),
+                None => break,
             }
         }
         for action in actions {
@@ -3202,7 +3209,7 @@ impl AuroraApp {
                                 if settings_row(ui, "最大宽度", "发送端缩放上限", |ui| {
                                     ui.spacing_mut().slider_width = 138.0;
                                     ui.add(
-                                        egui::Slider::new(&mut self.settings.max_width, 480..=3840)
+                                        egui::Slider::new(&mut self.settings.max_width, 1920..=3840)
                                             .suffix(" px"),
                                     )
                                     .changed()
@@ -3219,7 +3226,7 @@ impl AuroraApp {
                                         ui.add(
                                             egui::Slider::new(
                                                 &mut self.settings.target_fps,
-                                                1..=30,
+                                                30..=120,
                                             )
                                             .suffix(" fps"),
                                         )
@@ -3530,7 +3537,7 @@ impl AuroraApp {
                     ui.painter().circle_filled(rect.center(), 3.0, dot);
                     ui.label(RichText::new(text).size(10.0).color(theme::text_low()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::secondary_button(ui, "保存设置", 96.0, 30.0).clicked() {
+                        if widgets::primary_button(ui, "保存设置", 130.0, 36.0, true).clicked() {
                             self.save_settings_now();
                             self.push_notice("设置已保存".into(), theme::success());
                         }
@@ -4787,7 +4794,7 @@ impl AuroraApp {
                         ui.label("最大宽度");
                         if ui
                             .add(
-                                egui::Slider::new(&mut self.settings.max_width, 480..=3840)
+                                egui::Slider::new(&mut self.settings.max_width, 1920..=3840)
                                     .suffix(" px"),
                             )
                             .changed()
@@ -4799,7 +4806,7 @@ impl AuroraApp {
                         ui.label("目标帧率");
                         if ui
                             .add(
-                                egui::Slider::new(&mut self.settings.target_fps, 1..=30)
+                                egui::Slider::new(&mut self.settings.target_fps, 30..=120)
                                     .suffix(" fps"),
                             )
                             .changed()
@@ -4872,7 +4879,7 @@ impl AuroraApp {
             });
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if ui.button("保存设置").clicked() {
+            if widgets::primary_button(ui, "保存设置", 130.0, 36.0, true).clicked() {
                 self.settings.clamp();
                 self.settings.save();
                 self.push_notice("设置已保存".into(), theme::success());
@@ -5033,8 +5040,8 @@ impl eframe::App for AuroraApp {
             if hidden {
                 80
             } else {
-                let target_fps = u64::from(self.settings.target_fps.clamp(1, 30));
-                (1_000 / target_fps).clamp(33, 50)
+                let target_fps = u64::from(self.settings.target_fps.clamp(30, 120));
+                (1_000 / target_fps).clamp(8, 33)
             }
         } else if matches!(
             self.status,

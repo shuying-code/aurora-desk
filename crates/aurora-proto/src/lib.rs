@@ -65,7 +65,7 @@ pub const SESSION_CODE_LEN: usize = 9;
 pub const PASSWORD_MIN_LEN: usize = 12;
 pub const PASSWORD_MAX_LEN: usize = 128;
 pub const PASSWORD_LEN: usize = 16;
-pub const CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+pub const CODE_ALPHABET: &[u8] = b"0123456789";
 pub const PASSWORD_ALPHABET: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 #[derive(Debug, Error)]
@@ -186,8 +186,8 @@ impl Default for QualityUpdate {
     fn default() -> Self {
         Self {
             quality: 72,
-            max_width: 1600,
-            target_fps: 20,
+            max_width: 1920,
+            target_fps: 60,
             monitor_id: None,
         }
     }
@@ -510,7 +510,7 @@ pub fn generate_session_code() -> String {
         let idx = rng.gen_range(0..CODE_ALPHABET.len());
         raw.push(CODE_ALPHABET[idx] as char);
     }
-    format!("{}-{}-{}", &raw[0..3], &raw[3..6], &raw[6..9])
+    raw
 }
 
 pub fn generate_password() -> String {
@@ -551,12 +551,7 @@ pub fn normalize_code(input: &str) -> Result<String, ProtoError> {
     if clean.len() != SESSION_CODE_LEN || !clean.bytes().all(|b| CODE_ALPHABET.contains(&b)) {
         return Err(ProtoError::InvalidCode);
     }
-    Ok(format!(
-        "{}-{}-{}",
-        &clean[0..3],
-        &clean[3..6],
-        &clean[6..9]
-    ))
+    Ok(clean)
 }
 
 pub fn validate_password(password: &str) -> Result<(), ProtoError> {
@@ -1505,14 +1500,13 @@ mod tests {
     #[test]
     fn session_codes_are_normalized_and_validated() {
         let code = generate_session_code();
-        assert_eq!(code.len(), 11);
+        assert_eq!(code.len(), 9);
         let normalized = normalize_code(&code.to_lowercase()).unwrap();
         assert_eq!(normalized, code);
-        let compact = code.replace('-', "");
-        assert_eq!(normalize_code(&compact).unwrap(), code);
+        assert_eq!(normalize_code(&code).unwrap(), code);
         assert!(normalize_code("ABC").is_err());
-        assert!(normalize_code("000-000-000").is_err());
-        assert!(normalize_code("ABCD-EFG-HIJ").is_err());
+        assert!(normalize_code("00-000-000").is_err());
+        assert!(normalize_code("ABC-DEF-GHI").is_err());
     }
 
     #[test]

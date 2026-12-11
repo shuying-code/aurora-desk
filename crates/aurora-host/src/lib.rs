@@ -63,7 +63,7 @@ const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
 const HOST_CONTROL_QUEUE: usize = 32;
 /// Lower bound between input-driven immediate captures. Busier streams are
 /// rate-limited to this cadence so a hundred-Hz mouse cannot pin a full core.
-const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(25);
+const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(8);
 /// A full keyframe is emitted at least once every this many partial updates
 /// so a controller canvas always converges even after a dropped patch.
 const KEYFRAME_MAX_PARTIALS: u32 = 24;
@@ -133,8 +133,8 @@ impl Default for HostConfig {
             device_name: default_device_name(),
             monitor_id: None,
             quality: 72,
-            max_width: 1600,
-            target_fps: 20,
+            max_width: 1920,
+            target_fps: 60,
             allow_input: true,
             allow_clipboard: false,
             record_dir: None,
@@ -614,8 +614,8 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         target: selected,
         quality: QualityUpdate {
             quality: config.quality.clamp(20, 92),
-            max_width: config.max_width.clamp(480, 3840),
-            target_fps: config.target_fps.clamp(1, 30),
+            max_width: config.max_width.clamp(1920, 3840),
+            target_fps: config.target_fps.clamp(30, 120),
             monitor_id: None,
         },
         injector,
@@ -1623,8 +1623,8 @@ async fn stream_loop(
 
 fn apply_quality(state: &mut SharedState, update: QualityUpdate) {
     state.quality.quality = update.quality.clamp(20, 92);
-    state.quality.max_width = update.max_width.clamp(480, 3840);
-    state.quality.target_fps = update.target_fps.clamp(1, 30);
+    state.quality.max_width = update.max_width.clamp(1920, 3840);
+    state.quality.target_fps = update.target_fps.clamp(30, 120);
     if let Some(id) = update.monitor_id {
         if let Some(target) = state.targets.iter().find(|target| target.monitor.id == id) {
             state.target = target.clone();

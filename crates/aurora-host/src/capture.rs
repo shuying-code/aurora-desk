@@ -17,11 +17,13 @@ use xcap::Monitor;
 
 /// Draws the local cursor as a visible indicator onto the captured image.
 ///
-/// A subtle 3-pixel shadowed dot is drawn at the cursor position so the
-/// pointer is unmissable on high-resolution monitors and across display
-/// scaling. The host's hardware cursor is already composited into the
-/// framebuffer by the platform; this indicator adds a high-contrast accent
-/// without obscuring the real cursor shape.
+/// A shadowed dot is drawn at the cursor position so the pointer is
+/// unmissable on high-resolution monitors and across display scaling.
+/// The dot size scales with the captured image resolution so that it
+/// stays equally prominent after downscaling — matching the visual size
+/// of the controller-side pointer. The host's hardware cursor is already
+/// composited into the framebuffer by the platform; this indicator adds
+/// a high-contrast accent without obscuring the real cursor shape.
 #[cfg(windows)]
 fn draw_cursor_indicator(image: &mut RgbaImage, monitor_x: i32, monitor_y: i32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -38,6 +40,14 @@ fn draw_cursor_indicator(image: &mut RgbaImage, monitor_x: i32, monitor_y: i32) 
     let (cx, cy) = (rel_x as u32, rel_y as u32);
     let w = img_w as u32;
     let h = img_h as u32;
+    // Scale the indicator size so a ~6 px dot on a 1920×1080 monitor
+    // grows to ~12 px on a 4K panel, keeping post-downscale visibility
+    // consistent with the controller-side pointer.
+    let base_dim = img_w.min(img_h).max(1) as u32;
+    let dot = (base_dim as f32 / 320.0).round() as u32;
+    let dot = dot.max(3).min(16);
+    let inner = (dot.max(2) - 2).max(1);
+    let offset = (dot - inner) / 2;
     // Helper to blend a pixel with alpha
     let blend = |r: u8, g: u8, b: u8, a: u8, bg: &mut [u8; 4]| {
         let fa = a as u32;
@@ -53,13 +63,17 @@ fn draw_cursor_indicator(image: &mut RgbaImage, monitor_x: i32, monitor_y: i32) 
             blend(r, g, b, a, (&mut px[idx..idx + 4]).try_into().unwrap());
         }
     };
-    // 3x3 shadowed dot: outer ring = dark, center = bright
-    for dy in 0..3_u32 {
-        for dx in 0..3_u32 {
+    // Shadowed dot scaled to the frame: dark square, bright centre.
+    for dy in 0..dot {
+        for dx in 0..dot {
             put(cx + dx, cy + dy, 0, 0, 0, 160);
         }
     }
-    put(cx + 1, cy + 1, 255, 255, 255, 200);
+    for dy in 0..inner {
+        for dx in 0..inner {
+            put(cx + offset + dx, cy + offset + dy, 255, 255, 255, 220);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -238,7 +252,7 @@ impl SharedCapture {
         let mut latest = slot.lock();
         if let Some(sample) = latest
             .as_ref()
-            .filter(|sample| sample.captured_at.elapsed() < Duration::from_millis(25))
+            .filter(|sample| sample.captured_at.elapsed() < Duration::from_millis(8))
         {
             return Ok(sample.clone());
         }
