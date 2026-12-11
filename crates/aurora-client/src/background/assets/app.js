@@ -335,13 +335,23 @@
     const status = controller.status || "尚未连接";
     const busy = !controller.live && isConnectingStatus(status);
     if (controller.live) {
-      setConnection("online", `安全连接 · ${controller.host || "远端设备"}`);
+      setConnection("online", `中继已连接 · ${controller.host || "远端设备"}`);
     } else if (/失败|错误|断开/.test(status)) {
       setConnection("offline", status);
     } else if (/连接|等待|认证|重连/.test(status)) {
       setConnection("working", status);
     } else {
-      setConnection("idle", status);
+      // Show relay status when not in a session
+      const relayStatus = controller.relay_status || "未连接";
+      if (/已连接/.test(relayStatus)) {
+        setConnection("online", relayStatus);
+      } else if (/检测|重连|连接/.test(relayStatus)) {
+        setConnection("working", relayStatus);
+      } else if (/无法|失败|错误/.test(relayStatus)) {
+        setConnection("offline", relayStatus);
+      } else {
+        setConnection("idle", relayStatus);
+      }
     }
     $("connect-button").disabled = busy;
     $("connect-cancel").hidden = !busy;
@@ -450,8 +460,13 @@
     else pill.classList.add("idle");
 
     $("share-status-text").textContent = label;
-    $("share-start").hidden = Boolean(share.running);
-    $("share-stop").hidden = !share.running;
+    // 被控端始终运行，不显示启动/停止按钮状态切换
+    const startBtn = $("share-start");
+    if (startBtn) {
+      startBtn.hidden = false;
+      startBtn.disabled = true;
+      startBtn.textContent = share.status === "connected" ? "正在被控中" : "被控端运行中";
+    }
   }
 
   function renderRuntime(ui, snapshot) {
@@ -765,13 +780,11 @@
     });
 
     $("share-start").addEventListener("click", async () => {
-      try { await sendCommand({ type: "share_start" }); } catch (error) { toast(error.message, "error"); }
-    });
-    $("share-stop").addEventListener("click", async () => {
-      try { await sendCommand({ type: "share_stop" }); } catch (error) { toast(error.message, "error"); }
+      // 被控端始终运行，无需手动启动
+      toast("被控端始终运行中，关闭程序才会停止共享", "info");
     });
     $("share-regenerate").addEventListener("click", async () => {
-      try { await sendCommand({ type: "share_regenerate" }, "已生成新的会话码"); } catch (error) { toast(error.message, "error"); }
+      try { await sendCommand({ type: "share_regenerate" }, "已生成新会话码，被控端仍在运行"); } catch (error) { toast(error.message, "error"); }
     });
     $("copy-code").addEventListener("click", () => {
       const share = state.snapshot?.share || {};

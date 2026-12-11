@@ -34,17 +34,15 @@ impl Tray {
         let menu = Menu::new();
         let show = MenuItem::new("显示 Aurora Desk", true, None);
         let hide = MenuItem::new("隐藏窗口", true, None);
-        let share = MenuItem::new("开始共享", true, None);
-        let share_stop = MenuItem::new("停止共享", true, None);
+        let share = MenuItem::new("查看被控状态", true, None);
         let share_new = MenuItem::new("重新生成会话码", true, None);
         let quit = MenuItem::new("彻底退出", true, None);
-        menu.append_items(&[&show, &hide, &share, &share_stop, &share_new, &quit])
+        menu.append_items(&[&show, &hide, &share, &share_new, &quit])
             .ok()?;
 
         let show_id = show.id().clone();
         let hide_id = hide.id().clone();
         let share_id = share.id().clone();
-        let share_stop_id = share_stop.id().clone();
         let share_new_id = share_new.id().clone();
         let quit_id = quit.id().clone();
         MenuEvent::set_event_handler(Some(Box::new(move |event: MenuEvent| {
@@ -54,8 +52,6 @@ impl Tray {
                 TrayAction::HideWindow
             } else if event.id() == &share_id {
                 TrayAction::ShareStart
-            } else if event.id() == &share_stop_id {
-                TrayAction::ShareStop
             } else if event.id() == &share_new_id {
                 TrayAction::ShareRegenerate
             } else if event.id() == &quit_id {

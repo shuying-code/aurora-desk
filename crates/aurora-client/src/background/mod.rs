@@ -114,6 +114,7 @@ pub struct ControllerSnapshot {
     pub p2p_active: bool,
     pub fallback_reason: Option<String>,
     pub error: Option<String>,
+    pub relay_status: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

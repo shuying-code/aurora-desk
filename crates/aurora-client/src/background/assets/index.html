@@ -30,7 +30,7 @@
 
       <div class="top-center">
         <span class="status-pill idle" id="connection-pill">
-          <i></i><span id="connection-text">未连接</span>
+          <i></i><span id="connection-text">中继检测中…</span>
         </span>
         <span class="status-pill subtle" id="background-pill">
           <i></i><span id="background-text">后台待命</span>
@@ -206,11 +206,10 @@
               <button class="icon-btn" id="copy-password" type="button" title="复制会话码与密码">⧉</button>
             </div>
             <div class="share-actions">
-              <button class="btn primary" id="share-start" type="button">启动被控</button>
-              <button class="btn danger" id="share-stop" type="button" hidden>停止共享</button>
+              <button class="btn primary" id="share-start" type="button" disabled>被控端始终运行中</button>
               <button class="btn ghost" id="share-regenerate" type="button">重新生成</button>
             </div>
-            <p class="hint">重新生成会停止当前共享，并要求对方使用新会话码重新连接。</p>
+            <p class="hint">被控端始终运行，重新生成会话码后已连接的主控端会被断开。</p>
           </section>
 
           <aside class="side-stack">

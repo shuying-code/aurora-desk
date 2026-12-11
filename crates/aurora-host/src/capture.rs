@@ -15,6 +15,56 @@ use mozjpeg::{ColorSpace, Compress};
 use parking_lot::Mutex;
 use xcap::Monitor;
 
+/// Draws the local cursor as a visible indicator onto the captured image.
+///
+/// A subtle 3-pixel shadowed dot is drawn at the cursor position so the
+/// pointer is unmissable on high-resolution monitors and across display
+/// scaling. The host's hardware cursor is already composited into the
+/// framebuffer by the platform; this indicator adds a high-contrast accent
+/// without obscuring the real cursor shape.
+#[cfg(windows)]
+fn draw_cursor_indicator(image: &mut RgbaImage, monitor_x: i32, monitor_y: i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut point) } == 0 {
+        return;
+    }
+    let rel_x = point.x - monitor_x;
+    let rel_y = point.y - monitor_y;
+    let (img_w, img_h) = (image.width() as i32, image.height() as i32);
+    if rel_x < 0 || rel_y < 0 || rel_x >= img_w || rel_y >= img_h {
+        return;
+    }
+    let (cx, cy) = (rel_x as u32, rel_y as u32);
+    let w = img_w as u32;
+    let h = img_h as u32;
+    // Helper to blend a pixel with alpha
+    let blend = |r: u8, g: u8, b: u8, a: u8, bg: &mut [u8; 4]| {
+        let fa = a as u32;
+        let fb = 255 - fa;
+        bg[0] = ((r as u32 * fa + bg[0] as u32 * fb) / 255) as u8;
+        bg[1] = ((g as u32 * fa + bg[1] as u32 * fb) / 255) as u8;
+        bg[2] = ((b as u32 * fa + bg[2] as u32 * fb) / 255) as u8;
+    };
+    let mut put = |x: u32, y: u32, r: u8, g: u8, b: u8, a: u8| {
+        if x < w && y < h {
+            let idx = ((y * w + x) * 4) as usize;
+            let px = image.as_mut();
+            blend(r, g, b, a, (&mut px[idx..idx + 4]).try_into().unwrap());
+        }
+    };
+    // 3x3 shadowed dot: outer ring = dark, center = bright
+    for dy in 0..3_u32 {
+        for dx in 0..3_u32 {
+            put(cx + dx, cy + dy, 0, 0, 0, 160);
+        }
+    }
+    put(cx + 1, cy + 1, 255, 255, 255, 200);
+}
+
+#[cfg(not(windows))]
+fn draw_cursor_indicator(_image: &mut RgbaImage, _monitor_x: i32, _monitor_y: i32) {}
+
 #[derive(Debug, Clone)]
 pub struct CaptureTarget {
     pub monitor: MonitorInfo,
@@ -123,7 +173,8 @@ impl CaptureCache {
                     .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?
             }
         };
-        let rgba = match monitor.capture_image() {
+        let (mx, my) = (monitor.x().unwrap_or(0), monitor.y().unwrap_or(0));
+        let mut rgba = match monitor.capture_image() {
             Ok(image) => image,
             Err(first_error) => {
                 // A monitor can be re-plugged while sharing. Refresh once and
@@ -137,6 +188,7 @@ impl CaptureCache {
                     .with_context(|| format!("屏幕采集失败: {first_error}"))?
             }
         };
+        draw_cursor_indicator(&mut rgba, mx, my);
         let (width, height) = (rgba.width(), rgba.height());
         if width == 0 || height == 0 {
             return Err(anyhow!("采集到空画面"));
@@ -222,7 +274,9 @@ pub fn capture_rgba(target: &CaptureTarget) -> Result<(RgbaImage, u32, u32)> {
         .into_iter()
         .find(|monitor| monitor.id().ok() == Some(target.monitor.id))
         .ok_or_else(|| anyhow!("显示器 {} 已断开", target.monitor.id))?;
-    let image = monitor.capture_image().context("屏幕采集失败")?;
+    let mut image = monitor.capture_image().context("屏幕采集失败")?;
+    let (mx, my) = (monitor.x().unwrap_or(0), monitor.y().unwrap_or(0));
+    draw_cursor_indicator(&mut image, mx, my);
     let width = image.width();
     let height = image.height();
     if width == 0 || height == 0 {

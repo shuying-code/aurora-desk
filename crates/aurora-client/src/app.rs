@@ -28,14 +28,31 @@ use crate::ui::{
     glass, icons, widgets,
 };
 
+#[derive(Debug, Clone, PartialEq)]
+enum RelayStatus {
+    NotConfigured,
+    Connected,
+    Disconnected(String),
+    Checking,
+}
+
+impl std::fmt::Display for RelayStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured => write!(f, "未配置中继"),
+            Self::Connected => write!(f, "中继已连接"),
+            Self::Disconnected(reason) => write!(f, "{}", reason),
+            Self::Checking => write!(f, "正在检测中继…"),
+        }
+    }
+}
+
 // 由 build.rs 生成：docs/USER_GUIDE.md 与 docs/DEPLOYMENT.md 的完整内容。
 include!(concat!(env!("OUT_DIR"), "/embedded_docs.rs"));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Connect,
-    #[cfg(not(target_os = "android"))]
-    Share,
     Settings,
     Help,
 }
@@ -195,6 +212,10 @@ pub struct AuroraApp {
     relay_setup_testing: bool,
     relay_setup_error: Option<String>,
     relay_test_rx: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+    relay_status: RelayStatus,
+    relay_health_rx: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+    relay_health_retry_at: Option<Instant>,
+    relay_health_attempt: u32,
 }
 
 impl AuroraApp {
@@ -240,7 +261,7 @@ impl AuroraApp {
             share_code: generate_session_code(),
             share_password: generate_password(),
             share_running: false,
-            share_message: "启动后，把会话码和密码发给对方。".into(),
+            share_message: "被控端正在启动，启动完成后把会话码和密码发给对方。".into(),
             #[cfg(not(target_os = "android"))]
             host_session: None,
             #[cfg(not(target_os = "android"))]
@@ -274,6 +295,10 @@ impl AuroraApp {
             relay_setup_testing: false,
             relay_setup_error: None,
             relay_test_rx: None,
+            relay_status: RelayStatus::NotConfigured,
+            relay_health_rx: None,
+            relay_health_retry_at: None,
+            relay_health_attempt: 0,
         };
         if start_hidden {
             // Start as a background worker: minimal footprint and no taskbar
@@ -287,15 +312,17 @@ impl AuroraApp {
         // "允许被控" is on by default: bring the host engine up together with
         // the client so the machine is reachable as soon as the app is ready.
         #[cfg(not(target_os = "android"))]
-        if app.settings.start_host_on_launch && !app.relay_setup_needed {
-            app.start_host();
-        }
+        app.start_host();
         app
     }
 
     #[cfg(not(target_os = "android"))]
     fn poll_host(&mut self) {
         let Some(session) = self.host_session.as_ref() else {
+            // 被控端不再运行中，尝试自动重新启动
+            if self.share_running && !self.quit_requested {
+                self.start_host();
+            }
             return;
         };
         let mut status = session.status_rx();
@@ -311,7 +338,14 @@ impl AuroraApp {
                     format!("被控端已因多次密码错误锁定，{remaining_secs} 秒后重试。")
                 }
                 HostStatus::Error(error) => format!("被控端错误：{error}"),
-                HostStatus::Stopped => "被控端已停止。".into(),
+                HostStatus::Stopped => {
+                    // 被控端意外停止，自动重新启动
+                    if !self.quit_requested {
+                        self.host_session = None;
+                        self.start_host();
+                    }
+                    return;
+                }
             };
             self.host_status = Some(current);
         }
@@ -373,9 +407,10 @@ impl AuroraApp {
         if let Some(session) = self.host_session.take() {
             session.abort();
         }
-        self.share_running = false;
-        self.host_status = None;
-        self.share_message = "已停止共享。".into();
+        // 被控端永远保持运行，只有彻底退出程序时才停止
+        // self.share_running = false;
+        // self.host_status = None;
+        // self.share_message = "已停止共享。".into();
     }
 
     fn copy_share_pair(&mut self, ctx: &egui::Context) {
@@ -973,11 +1008,15 @@ impl AuroraApp {
     }
 
     fn save_settings_now(&mut self) {
+        let old_relay = self.settings.relay_url.clone();
         self.settings.clamp();
         self.settings.normalize_relay_host();
         self.settings.save();
         self.settings_dirty_since = None;
         self.sync_background_runtime();
+        if self.settings.relay_url != old_relay {
+            self.restart_relay_health();
+        }
     }
 
     fn native_window_visible(&self) -> bool {
@@ -1124,6 +1163,7 @@ impl AuroraApp {
     }
 
     fn apply_browser_settings(&mut self, value: serde_json::Value) {
+        let old_relay = self.settings.relay_url.clone();
         match serde_json::from_value::<Settings>(value) {
             Ok(mut settings) => {
                 settings.clamp();
@@ -1134,6 +1174,9 @@ impl AuroraApp {
                 self.sync_background_runtime();
                 self.sync_quality();
                 self.push_notice("浏览器 UI 设置已保存并生效".into(), theme::success());
+                if self.settings.relay_url != old_relay {
+                    self.restart_relay_health();
+                }
             }
             Err(err) => {
                 self.push_notice(format!("浏览器 UI 设置无效：{err}"), theme::danger());
@@ -1183,19 +1226,22 @@ impl AuroraApp {
             crate::tray::TrayAction::ToggleWindow => self.toggle_native_window(ctx),
             crate::tray::TrayAction::ShareStart => {
                 self.show_native_window(ctx);
+                // 被控端始终运行，尝试重新启动（如果因权限等原因停止了）
                 if !self.share_running {
-                    self.page = Page::Share;
                     self.start_host();
                 }
+                self.page = Page::Connect;
             }
-            crate::tray::TrayAction::ShareStop => self.stop_host(),
+            crate::tray::TrayAction::ShareStop => {
+                // 被控端始终运行，托盘停止操作无效
+                self.push_notice("被控端始终运行，关闭程序才会停止共享。".into(), theme::warning());
+            }
             crate::tray::TrayAction::ShareRegenerate => {
-                if !self.share_running {
-                    self.share_code = generate_session_code();
-                    replace_secret(&mut self.share_password, generate_password());
-                    self.share_message = "已生成新会话码，请重新启动共享。".into();
-                    self.push_notice("托盘：已生成新会话码".into(), theme::accent());
-                }
+                // 共享始终运行，重新生成会话码
+                self.share_code = generate_session_code();
+                replace_secret(&mut self.share_password, generate_password());
+                self.share_message = "已生成新会话码，被控端仍在运行。".into();
+                self.push_notice("托盘：已生成新会话码".into(), theme::accent());
             }
             crate::tray::TrayAction::Quit => {
                 self.show_native_window(ctx);
@@ -1220,19 +1266,14 @@ impl AuroraApp {
             }
             UiCommand::ShareStop =>
             {
-                #[cfg(not(target_os = "android"))]
-                if self.share_running {
-                    self.stop_host();
-                }
+                // 被控端始终运行，浏览器界面停止操作无效
+                self.push_notice("被控端始终运行，关闭程序才会停止共享。".into(), theme::warning());
             }
             UiCommand::ShareRegenerate => {
-                #[cfg(not(target_os = "android"))]
-                if self.share_running {
-                    self.stop_host();
-                }
+                // 共享始终运行，重新生成会话码
                 self.share_code = generate_session_code();
                 replace_secret(&mut self.share_password, generate_password());
-                self.share_message = "已生成新会话码，请重新启动共享。".into();
+                self.share_message = "已生成新会话码，被控端仍在运行。".into();
             }
             UiCommand::Connect { code, password } => {
                 let code = code.trim().to_string();
@@ -1388,6 +1429,7 @@ impl AuroraApp {
             p2p_active: transport.map(|stats| stats.p2p_active).unwrap_or(false),
             fallback_reason: transport.and_then(|stats| stats.fallback_reason.clone()),
             error: self.connect_error.clone().or(status_error),
+            relay_status: self.relay_status.to_string(),
         };
         let share = ShareSnapshot {
             running: self.share_running,
@@ -1532,8 +1574,6 @@ impl AuroraApp {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (page, icon, label) in [
                     (Page::Connect, icons::Icon::Link, "连接远程"),
-                    #[cfg(not(target_os = "android"))]
-                    (Page::Share, icons::Icon::Broadcast, "允许被控"),
                     (Page::Settings, icons::Icon::Sliders, "设置"),
                     (Page::Help, icons::Icon::Info, "帮助"),
                 ] {
@@ -1549,14 +1589,11 @@ impl AuroraApp {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (dot, label) = match &self.status {
-                    ControllerStatus::Connected { .. } => (theme::success(), "安全连接"),
-                    ControllerStatus::Connecting
-                    | ControllerStatus::WaitingPeer
-                    | ControllerStatus::Authenticating => (theme::warning(), "正在连接"),
-                    ControllerStatus::Reconnecting { .. } => (theme::warning(), "正在重连"),
-                    ControllerStatus::AuthFailed(_) => (theme::danger(), "认证失败"),
-                    ControllerStatus::Stopped(_) => (theme::text_low(), "未连接"),
+                let (dot, label) = match &self.relay_status {
+                    RelayStatus::Connected => (theme::success(), "中继已连接"),
+                    RelayStatus::Checking => (theme::warning(), "正在检测中继…"),
+                    RelayStatus::Disconnected(reason) => (theme::danger(), reason.as_str()),
+                    RelayStatus::NotConfigured => (theme::text_low(), "未配置中继"),
                 };
                 widgets::pill(
                     ui,
@@ -1758,6 +1795,9 @@ impl AuroraApp {
                         self.settings.save();
                         self.relay_setup_needed = false;
                         self.relay_setup_error = None;
+                        self.restart_relay_health();
+                       #[cfg(not(target_os = "android"))]
+                       self.start_host();
                     }
                     Err(err) => {
                         self.relay_setup_error = Some(err);
@@ -1793,6 +1833,106 @@ impl AuroraApp {
             };
             let _ = tx.send(result);
         });
+    }
+
+    fn start_relay_health_check(&mut self) {
+        if self.relay_health_rx.is_some() {
+            return; // already checking
+        }
+        let url = self.settings.relay_url.trim().to_string();
+        if url.is_empty() {
+            self.relay_status = RelayStatus::NotConfigured;
+            return;
+        }
+        self.relay_status = RelayStatus::Checking;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.relay_health_rx = Some(rx);
+        let handle = self.runtime.clone();
+        handle.spawn(async move {
+            let result = match crate::transport::connect_relay(&url).await {
+                Ok((_ws, choice, _endpoint)) => {
+                    drop(_ws);
+                    log::info!(
+                        "relay health OK: {} rtt={:?}",
+                        choice.family.as_str(),
+                        choice.rtt_ms
+                    );
+                    Ok(())
+                }
+                Err(err) => {
+                    log::warn!("relay health FAIL: {err}");
+                    Err(format!("中继无法连接: {err}"))
+                }
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_relay_health(&mut self) {
+        if let Some(rx) = &mut self.relay_health_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.relay_health_rx = None;
+                    match result {
+                        Ok(()) => {
+                            self.relay_health_attempt = 0;
+                            self.relay_status = RelayStatus::Connected;
+                            // Schedule next periodic check in 60s
+                            self.relay_health_retry_at =
+                                Some(Instant::now() + Duration::from_secs(60));
+                        }
+                        Err(reason) => {
+                            self.relay_health_attempt += 1;
+                            self.relay_status = RelayStatus::Disconnected(reason);
+                            let delay = Duration::from_secs(
+                                2u64.saturating_pow(self.relay_health_attempt.min(4)),
+                            )
+                            .min(Duration::from_secs(30));
+                            self.relay_health_retry_at = Some(Instant::now() + delay);
+                        }
+                    }
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    // Task panicked or was dropped; treat as failure
+                    self.relay_health_rx = None;
+                    self.relay_health_attempt += 1;
+                    self.relay_status = RelayStatus::Disconnected("中继检测任务异常".into());
+                    let delay = Duration::from_secs(
+                        2u64.saturating_pow(self.relay_health_attempt.min(4)),
+                    )
+                    .min(Duration::from_secs(30));
+                    self.relay_health_retry_at = Some(Instant::now() + delay);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    // Still waiting for result
+                }
+            }
+        }
+        // Schedule a check if it's time and we're not already checking
+        if self.relay_health_rx.is_none()
+            && !self.settings.relay_url.trim().is_empty()
+        {
+            let should_check = match self.relay_health_retry_at {
+                Some(retry_at) => Instant::now() >= retry_at,
+                None => {
+                    self.relay_health_attempt = 0;
+                    true
+                }
+            };
+            if should_check {
+                self.start_relay_health_check();
+            }
+        }
+    }
+
+    fn restart_relay_health(&mut self) {
+        self.relay_health_rx = None;
+        self.relay_health_retry_at = None;
+        self.relay_health_attempt = 0;
+        self.relay_status = RelayStatus::NotConfigured;
+        if !self.settings.relay_url.trim().is_empty() {
+            self.start_relay_health_check();
+        }
     }
 
     fn show_relay_setup_dialog(&mut self, ctx: &egui::Context) {
@@ -2245,6 +2385,365 @@ impl AuroraApp {
             ui.add_space(10.0);
             self.notice_list(ui);
         }
+
+        // ── 本机共享（被控端） ──
+        #[cfg(not(target_os = "android"))]
+        {
+            ui.add_space(28.0);
+            widgets::section_label(ui, "HOST SESSION · 本机共享");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("共享本机屏幕")
+                            .size(30.0)
+                            .strong()
+                            .color(theme::text_hi()),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Aurora Desk 启动后始终处于被控状态，关闭程序才会停止共享。")
+                            .size(13.0)
+                            .color(theme::text_low()),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (color, text) = {
+                        let connected = matches!(self.host_status, Some(HostStatus::Connected { .. }));
+                        if connected {
+                            (theme::success(), "正在被控")
+                        } else {
+                            (theme::success(), "被控端运行中")
+                        }
+                    };
+                    widgets::pill(ui, text, color, true);
+                });
+            });
+            ui.add_space(18.0);
+
+            let total = ui.available_width();
+            let gap = 18.0;
+            let left_w = ((total - gap) * 0.56).max(360.0);
+            let right_w = (total - gap - left_w).max(300.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(left_w);
+                        glass::panel(ui, false, |ui| {
+                            ui.set_min_height(392.0);
+                            ui.horizontal(|ui| {
+                                widgets::step_badge(ui, "02");
+                                ui.add_space(2.0);
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("本次会话").size(15.0).strong());
+                                    ui.label(
+                                        RichText::new("会话码和密码只对本次共享有效")
+                                            .size(10.5)
+                                            .color(theme::text_low()),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (color, text) = {
+                                        let connected = matches!(self.host_status, Some(HostStatus::Connected { .. }));
+                                        if connected {
+                                            (theme::success(), "正在被控")
+                                        } else {
+                                            (theme::success(), "被控端运行中")
+                                        }
+                                    };
+                                    widgets::pill(ui, text, color, true);
+                                });
+                            });
+                            ui.add_space(18.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("会话码").size(11.5).color(theme::text_mid()),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
+                                        .on_hover_text("复制会话码与密码")
+                                        .clicked()
+                                    {
+                                        self.copy_share_pair(ui.ctx());
+                                    }
+                                    ui.label(
+                                        RichText::new("SHARE THIS CODE")
+                                            .size(8.5)
+                                            .color(theme::text_disabled()),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+                            let groups = code_groups(&self.share_code);
+                            let code_gap = 10.0;
+                            let block_w =
+                                ((ui.available_width() - code_gap * 2.0) / 3.0).max(80.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = code_gap;
+                                for (index, group) in groups.iter().enumerate() {
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        Vec2::new(block_w, 58.0),
+                                        Sense::click(),
+                                    );
+                                    if response
+                                        .on_hover_text("点击复制会话码与密码")
+                                        .clicked()
+                                    {
+                                        self.copy_share_pair(ui.ctx());
+                                    }
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        12.0,
+                                            theme::input_fill(),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        12.0,
+                                        Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgba_unmultiplied(
+                                                theme::success().r(),
+                                                theme::success().g(),
+                                                theme::success().b(),
+                                                55,
+                                            ),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        group,
+                                        FontId::monospace(21.0),
+                                        theme::accent_ice(),
+                                    );
+                                    if index + 1 < groups.len() {
+                                        // gap is handled by item spacing
+                                    }
+                                }
+                            });
+                            ui.add_space(13.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
+                                        .on_hover_text("复制会话码与密码")
+                                        .clicked()
+                                    {
+                                        self.copy_share_pair(ui.ctx());
+                                    }
+                                    if widgets::icon_button(ui, icons::Icon::Eye, 28.0)
+                                        .on_hover_text("显示 / 隐藏密码")
+                                        .clicked()
+                                    {
+                                        self.show_share_password = !self.show_share_password;
+                                    }
+                                    let masked =
+                                        self.mask_secrets || !self.show_share_password;
+                                    let display = if masked {
+                                        "••••••••••••".to_string()
+                                    } else {
+                                        self.share_password.clone()
+                                    };
+                                    ui.label(
+                                        RichText::new(display)
+                                            .font(FontId::monospace(17.0))
+                                            .color(theme::text_hi()),
+                                    );
+                                });
+                            });
+                            ui.add_space(18.0);
+                            ui.horizontal(|ui| {
+                                let available = ui.available_width();
+                                let primary_width = available * 0.62;
+                                // 被控端始终运行，显示运行状态
+                                let status_label = match &self.host_status {
+                                    Some(HostStatus::Connected { peer }) => format!("主控端 {peer} 已连接"),
+                                    Some(HostStatus::Starting) => "被控端启动中…".into(),
+                                    Some(HostStatus::WaitingPeer { .. }) => "等待主控端连接…".into(),
+                                    _ => "被控端运行中".into(),
+                                };
+                                widgets::primary_button(
+                                    ui,
+                                    &status_label,
+                                    primary_width,
+                                    42.0,
+                                    false,
+                                )
+                                .clicked();
+                                ui.add_space(2.0);
+                                if widgets::secondary_button(
+                                    ui,
+                                    "重新生成",
+                                    ui.available_width(),
+                                    42.0,
+                                )
+                                .clicked()
+                                {
+                                    // 共享始终运行，重新生成只需更新会话码
+                                    self.share_code = generate_session_code();
+                                    replace_secret(
+                                        &mut self.share_password,
+                                        generate_password(),
+                                    );
+                                    self.share_message =
+                                        "已生成新会话码，被控端仍在运行。".into();
+                                }
+                            });
+                            ui.add_space(14.0);
+                            paint_path_visual(ui, self.share_running);
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(
+                                    "被控端始终运行。重新生成会话码后，已连接的主控端会被断开。",
+                                )
+                                .size(9.5)
+                                .color(theme::text_disabled()),
+                            );
+                        });
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(right_w);
+                        glass::panel(ui, true, |ui| {
+                            ui.set_min_height(392.0);
+                            ui.horizontal(|ui| {
+                                icons::icon(
+                                    ui,
+                                    icons::Icon::Sliders,
+                                    14.0,
+                                    theme::accent(),
+                                );
+                                ui.label(RichText::new("共享选项").size(15.0).strong());
+                            });
+                            ui.add_space(14.0);
+                            if widgets::option_row(
+                                ui,
+                                "允许远程键鼠",
+                                "对方可操作鼠标与键盘",
+                                &mut self.settings.allow_input,
+                            ) {
+                                self.schedule_save();
+                            }
+                            ui.add_space(8.0);
+                            if widgets::option_row(
+                                ui,
+                                "剪贴板文本同步",
+                                "仅 UTF-8 文本，单次上限 12 KiB（默认开启）",
+                                &mut self.settings.allow_clipboard_text,
+                            ) {
+                                self.schedule_save();
+                            }
+                            ui.add_space(8.0);
+                            if widgets::option_row(
+                                ui,
+                                "剪贴板图片同步",
+                                "PNG 编码、最高 4096×4096，压缩后上限 4 MiB（默认开启）",
+                                &mut self.settings.allow_clipboard_image,
+                            ) {
+                                self.schedule_save();
+                            }
+                            ui.add_space(8.0);
+                            if widgets::option_row(
+                                ui,
+                                "允许文件互传",
+                                "仅在本次会话内生效（默认开启）",
+                                &mut self.settings.allow_file_transfer,
+                            ) {
+                                self.schedule_save();
+                            }
+                            ui.add_space(8.0);
+                    ui.add_space(8.0);
+                            widgets::divider(ui);
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("平台提示")
+                                    .size(9.5)
+                                    .color(theme::text_disabled()),
+                            );
+                            for line in platform_notes() {
+                                ui.label(
+                                    RichText::new(format!("· {line}"))
+                                        .size(9.5)
+                                        .color(theme::text_low()),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            let state_color = match self.host_status {
+                                Some(HostStatus::Connected { .. }) => theme::success(),
+                                Some(HostStatus::Error(_)) => theme::danger(),
+                                _ => theme::warning(),
+                            };
+                            ui.label(
+                                RichText::new(&self.share_message)
+                                    .size(10.0)
+                                    .color(state_color),
+                            );
+                            ui.add_space(10.0);
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(
+                                    theme::warning().r(),
+                                    theme::warning().g(),
+                                    theme::warning().b(),
+                                    14,
+                                ))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(
+                                        theme::warning().r(),
+                                        theme::warning().g(),
+                                        theme::warning().b(),
+                                        34,
+                                    ),
+                                ))
+                                .corner_radius(10)
+                                .inner_margin(Margin::symmetric(11, 9))
+                                .show(ui, |ui| {
+                                    ui.horizontal_top(|ui| {
+                                        icons::icon(
+                                            ui,
+                                            icons::Icon::Info,
+                                            13.0,
+                                            theme::warning(),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                            "Aurora Desk 启动后始终处于被控状态，主控端可随时连接。任务栏与系统通知可能被对方看到，请先整理桌面。",
+                                            )
+                                            .size(9.5)
+                                            .color(theme::warning()),
+                                        );
+                                    });
+                                });
+                        });
+                    },
+                );
+            });
+            ui.add_space(14.0);
+            egui::Frame::new()
+                .fill(theme::glass_fill(false))
+                .stroke(Stroke::new(1.0_f32, theme::glass_stroke_soft()))
+                .corner_radius(12)
+                .inner_margin(Margin::symmetric(14, 9))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        icons::icon(ui, icons::Icon::Shield, 14.0, theme::accent());
+                        ui.label(
+                            RichText::new(
+                                "共享默认全开启：键鼠、剪贴板与文件互传默认开启，可在上方逐项关闭；所有改动在下次启动共享时生效。",
+                            )
+                            .size(10.0)
+                            .color(theme::text_low()),
+                        );
+                    });
+                });
+        }
     }
 
     #[cfg(not(target_os = "android"))]
@@ -2262,16 +2761,19 @@ impl AuroraApp {
                 );
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("只在本次共享期间授权屏幕访问，随时可以停止。")
+                    RichText::new("Aurora Desk 启动后始终处于被控状态，关闭程序才会停止共享。")
                         .size(13.0)
                         .color(theme::text_low()),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (color, text) = if self.share_running {
-                    (theme::success(), "正在共享")
-                } else {
-                    (theme::text_mid(), "本机待机")
+                let (color, text) = {
+                    let connected = matches!(self.host_status, Some(HostStatus::Connected { .. }));
+                    if connected {
+                        (theme::success(), "正在被控")
+                    } else {
+                        (theme::success(), "被控端运行中")
+                    }
                 };
                 widgets::pill(ui, text, color, true);
             });
@@ -2303,10 +2805,13 @@ impl AuroraApp {
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (color, text) = if self.share_running {
-                                    (theme::success(), "运行中")
-                                } else {
-                                    (theme::text_mid(), "尚未启动")
+                                let (color, text) = {
+                                    let connected = matches!(self.host_status, Some(HostStatus::Connected { .. }));
+                                    if connected {
+                                        (theme::success(), "正在被控")
+                                    } else {
+                                        (theme::success(), "被控端运行中")
+                                    }
                                 };
                                 widgets::pill(ui, text, color, true);
                             });
@@ -2417,28 +2922,21 @@ impl AuroraApp {
                         ui.horizontal(|ui| {
                             let available = ui.available_width();
                             let primary_width = available * 0.62;
-                            if self.share_running {
-                                if widgets::danger_button(
-                                    ui,
-                                    "停止共享",
-                                    primary_width,
-                                    42.0,
-                                )
-                                .clicked()
-                                {
-                                    self.stop_host();
-                                }
-                            } else if widgets::primary_button(
+                            // 被控端始终运行，显示运行状态
+                            let status_label = match &self.host_status {
+                                Some(HostStatus::Connected { peer }) => format!("主控端 {peer} 已连接"),
+                                Some(HostStatus::Starting) => "被控端启动中…".into(),
+                                Some(HostStatus::WaitingPeer { .. }) => "等待主控端连接…".into(),
+                                _ => "被控端运行中".into(),
+                            };
+                            widgets::primary_button(
                                 ui,
-                                "启动被控",
+                                &status_label,
                                 primary_width,
                                 42.0,
-                                true,
+                                false,
                             )
-                            .clicked()
-                            {
-                                self.start_host();
-                            }
+                            .clicked();
                             ui.add_space(2.0);
                             if widgets::secondary_button(
                                 ui,
@@ -2448,16 +2946,14 @@ impl AuroraApp {
                             )
                             .clicked()
                             {
-                                if self.share_running {
-                                    self.stop_host();
-                                }
+                                // 共享始终运行，重新生成只需更新会话码
                                 self.share_code = generate_session_code();
                                 replace_secret(
                                     &mut self.share_password,
                                     generate_password(),
                                 );
                                 self.share_message =
-                                    "已生成新会话码，请重新启动共享。".into();
+                                    "已生成新会话码，被控端仍在运行。".into();
                             }
                         });
                         ui.add_space(14.0);
@@ -2465,7 +2961,7 @@ impl AuroraApp {
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(
-                                "重新生成会立即停止当前共享，并要求对方重新连接。",
+                                "被控端始终运行。重新生成会话码后，已连接的主控端会被断开。",
                             )
                             .size(9.5)
                             .color(theme::text_disabled()),
@@ -2526,15 +3022,7 @@ impl AuroraApp {
                             self.schedule_save();
                         }
                         ui.add_space(8.0);
-                        if widgets::option_row(
-                            ui,
-                            "启动时开启被控",
-                            "应用启动后自动共享，无需手动点击「启动被控」",
-                            &mut self.settings.start_host_on_launch,
-                        ) {
-                            self.schedule_save();
-                        }
-                        ui.add_space(12.0);
+                    ui.add_space(8.0);
                         widgets::divider(ui);
                         ui.add_space(10.0);
                         ui.label(
@@ -2589,7 +3077,7 @@ impl AuroraApp {
                                     );
                                     ui.label(
                                         RichText::new(
-                                            "开启「启动时开启被控」后应用启动即开始共享，否则需点击「启动被控」。任务栏与系统通知可能被对方看到，请先整理桌面。",
+                                            "Aurora Desk 启动后始终处于被控状态，主控端可随时连接。任务栏与系统通知可能被对方看到，请先整理桌面。",
                                         )
                                         .size(9.5)
                                         .color(theme::warning()),
@@ -2910,7 +3398,7 @@ impl AuroraApp {
                                 if settings_row(
                                     ui,
                                     "系统托盘",
-                                    "托盘图标：显示/隐藏窗口、开始/停止共享、彻底退出",
+                                    "托盘图标：显示/隐藏窗口、查看被控状态、彻底退出",
                                     |ui| {
                                         widgets::toggle(ui, &mut self.settings.tray_enabled)
                                             .changed()
@@ -3093,7 +3581,7 @@ impl AuroraApp {
                 ui.add_space(6.0);
                 for (index, step) in [
                     "「设置 → 网络与中继」填服务端 IP（公网可填 wss:// 域名）",
-                    "「允许被控」点「启动被控」",
+                    "「允许被控」查看会话码 — 启动后已自动共享",
                     "把会话码与密码通过可信渠道发给对方",
                 ]
                 .iter()
@@ -3394,6 +3882,30 @@ impl AuroraApp {
         );
         paint_hud_panel(ui, hud_left);
         paint_hud_panel(ui, hud_right);
+
+        let hud_center_width = 120.0_f32;
+        let hud_center = Rect::from_min_size(
+            egui::pos2(canvas.center().x - hud_center_width * 0.5, canvas.top() + 14.0),
+            Vec2::new(hud_center_width, 52.0),
+        );
+        paint_hud_panel(ui, hud_center);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(hud_center.shrink2(Vec2::new(6.0, 8.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                let (fullscreen_icon, fullscreen_label) = if immersive {
+                    (icons::Icon::FullscreenExit, "退出全屏")
+                } else {
+                    (icons::Icon::Fullscreen, "全屏")
+                };
+                if widgets::icon_text_button(ui, fullscreen_icon, fullscreen_label, 30.0).clicked()
+                {
+                    self.toggle_remote_fullscreen(ctx);
+                }
+            },
+        );
+
         icons::paint(
             ui.painter(),
             Rect::from_min_size(
@@ -3585,9 +4097,9 @@ impl AuroraApp {
             },
         );
         if response.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            ctx.set_cursor_icon(egui::CursorIcon::None);
         }
-        self.handle_input(ctx, image_rect, &[hud_left, hud_right, dock]);
+        self.handle_input(ctx, image_rect, &[hud_left, hud_right, hud_center, dock]);
     }
 
     fn file_window(&mut self, ctx: &egui::Context) {
@@ -3919,7 +4431,7 @@ impl AuroraApp {
             canvas
         };
         if response.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            ctx.set_cursor_icon(egui::CursorIcon::None);
         }
         self.handle_input(ctx, image_rect, &[]);
         ui.add_space(4.0);
@@ -4126,12 +4638,10 @@ impl AuroraApp {
                             self.push_notice("配对信息已复制".into(), theme::success());
                         }
                         if ui.button("重新生成").clicked() {
-                            if self.share_running {
-                                self.stop_host();
-                            }
+                            // 共享始终运行，仅更新会话码
                             self.share_code = generate_session_code();
                             replace_secret(&mut self.share_password, generate_password());
-                            self.share_message = "已生成新会话码，请重新启动共享。".into();
+                            self.share_message = "已生成新会话码，被控端仍在运行。".into();
                         }
                     });
                 });
@@ -4207,26 +4717,19 @@ impl AuroraApp {
                 });
         });
         ui.add_space(16.0);
-        let text = if self.share_running {
-            "停止共享"
-        } else {
-            "启动被控"
+        // 被控端始终运行，显示运行状态
+        let text = match &self.host_status {
+            Some(HostStatus::Connected { peer }) => format!("主控端 {peer} 已连接"),
+            Some(HostStatus::Starting) => "被控端启动中…".into(),
+            Some(HostStatus::WaitingPeer { .. }) => "等待主控端连接…".into(),
+            _ => "被控端运行中".into(),
         };
         let button = egui::Button::new(RichText::new(text).size(14.0).strong())
-            .fill(if self.share_running {
-                theme::card_hover()
-            } else {
-                theme::accent_dark()
-            })
+            .fill(theme::accent_dark())
             .corner_radius(10)
+            .sense(Sense::hover())
             .min_size(Vec2::new(220.0, 42.0));
-        if ui.add(button).clicked() {
-            if self.share_running {
-                self.stop_host();
-            } else {
-                self.start_host();
-            }
-        }
+        ui.add(button);
     }
 
     #[allow(dead_code)]
@@ -4402,13 +4905,14 @@ impl eframe::App for AuroraApp {
         self.handle_close_request(ctx);
         self.drain_background_commands(ctx);
         self.poll_relay_test();
-        if self.relay_setup_needed {
-            self.show_relay_setup_dialog(ctx);
-            return;
-        }
+        self.poll_relay_health();
         #[cfg(not(target_os = "android"))]
         self.poll_tray_events(ctx);
         if self.quit_requested {
+            return;
+        }
+        if self.relay_setup_needed {
+            self.show_relay_setup_dialog(ctx);
             return;
         }
         let mut appearance_changed = false;
@@ -4509,16 +5013,12 @@ impl eframe::App for AuroraApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.page {
                             Page::Connect => self.connect_page(ui, ctx),
-                            #[cfg(not(target_os = "android"))]
-                            Page::Share => self.share_page(ui),
                             Page::Settings => self.settings_page(ui),
                             Page::Help => self.help_page(ui),
                         });
                 } else {
                     match self.page {
                         Page::Connect => self.connect_page(ui, ctx),
-                        #[cfg(not(target_os = "android"))]
-                        Page::Share => self.share_page(ui),
                         Page::Settings => self.settings_page(ui),
                         Page::Help => self.help_page(ui),
                     }
@@ -4688,8 +5188,6 @@ fn ui_command_name(command: &UiCommand) -> &'static str {
 
 fn initial_page() -> Page {
     match std::env::var("AURORA_START_PAGE").as_deref() {
-        #[cfg(not(target_os = "android"))]
-        Ok("share") => Page::Share,
         Ok("settings") => Page::Settings,
         _ => Page::Connect,
     }

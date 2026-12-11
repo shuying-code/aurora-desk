@@ -130,6 +130,7 @@ pub struct Settings {
     pub file_receive_quota_gb: u32,
     /// Start the host engine (and therefore allow being controlled) as soon
     /// as the client launches. On by default.
+    #[serde(default = "default_start_host_on_launch")]
     pub start_host_on_launch: bool,
     pub dark_theme: bool,
     pub run_in_background: bool,
@@ -259,6 +260,10 @@ impl Settings {
         self.relay_url =
             crate::transport::relay_host(trimmed).unwrap_or_else(|_| trimmed.to_string());
     }
+}
+
+fn default_start_host_on_launch() -> bool {
+    true
 }
 
 fn default_device_name() -> String {

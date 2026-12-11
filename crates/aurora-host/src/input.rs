@@ -16,7 +16,7 @@ impl InputInjector {
     pub fn new(enabled: bool) -> Result<Self> {
         crate::platform::become_dpi_aware();
         let enigo = Enigo::new(&Settings {
-            open_prompt_to_get_permissions: false,
+            open_prompt_to_get_permissions: true,
             ..Settings::default()
         })
         .map_err(|err| anyhow::anyhow!("无法初始化输入注入: {err:?}"))?;
