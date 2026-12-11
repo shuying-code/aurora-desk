@@ -1668,7 +1668,7 @@ impl AuroraApp {
                 self.relay_setup_testing = false;
                 match result {
                     Ok(()) => {
-                        self.settings.relay_url = self.relay_setup_url.clone();
+                        self.settings.relay_url = self.relay_setup_url.trim().to_string();
                         self.settings.save();
                         self.relay_setup_needed = false;
                         self.relay_setup_error = None;
@@ -1710,104 +1710,113 @@ impl AuroraApp {
     }
 
     fn show_relay_setup_dialog(&mut self, ctx: &egui::Context) {
+        // Blocking first-run gate: the rest of the app stays hidden until the
+        // relay handshake succeeds. Keep the card centered in the viewport and
+        // size it from the available space so it fits any window size.
+        let card_width = (ctx.screen_rect().width() - 48.0).clamp(260.0, 520.0);
+        let card_height = (ctx.screen_rect().height() - 64.0).clamp(340.0, 380.0);
+        let title_size = if card_width < 380.0 { 22.0 } else { 28.0 };
+
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(Color32::TRANSPARENT)
-                    .inner_margin(Margin::symmetric(40, 30)),
+                    .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
-                ui.add_space(ui.available_height() * 0.15);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("欢迎使用 Aurora Desk")
-                            .size(30.0)
-                            .strong()
-                            .color(theme::text_hi()),
-                    );
-                });
-                ui.add_space(8.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("端到端加密远程桌面 · 请先配置中继服务器")
-                            .size(13.0)
-                            .color(theme::text_low()),
-                    );
-                });
-                ui.add_space(28.0);
-
-                let max_width = ui.available_width().min(520.0);
-                let left_margin = (ui.available_width() - max_width) / 2.0;
-                ui.add_space(left_margin.max(0.0));
-                ui.allocate_ui_with_layout(
-                    Vec2::new(max_width, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        glass::panel(ui, false, |ui| {
-                            ui.horizontal(|ui| {
-                                icons::icon(ui, icons::Icon::Globe, 14.0, theme::accent());
-                                ui.label(
-                                    RichText::new("中继服务器地址")
-                                        .size(14.0)
-                                        .strong(),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            widgets::divider(ui);
-                            ui.add_space(12.0);
+                let center = ui.max_rect().center();
+                let card_rect = Rect::from_center_size(center, Vec2::new(card_width, card_height));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+                    // Let the card shadow bleed outside the card rect.
+                    ui.set_clip_rect(ui.ctx().screen_rect());
+                    glass::panel(ui, false, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new(
-                                    "输入中继服务器地址以继续。支持 IP:端口、ws:// 或 wss:// 格式。\n\
-                                     例如: 192.168.1.10:8765 或 wss://relay.example.com",
-                                )
-                                .size(10.5)
-                                .color(theme::text_low()),
+                                RichText::new("欢迎使用 Aurora Desk")
+                                    .size(title_size)
+                                    .strong()
+                                    .color(theme::text_hi()),
                             );
-                            ui.add_space(10.0);
-                            widgets::text_input(
-                                ui,
-                                &mut self.relay_setup_url,
-                                "192.168.1.10:8765",
-                                ui.available_width(),
-                                FontId::monospace(14.0),
-                                false,
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("端到端加密远程桌面 · 请先连接中继服务器")
+                                    .size(12.0)
+                                    .color(theme::text_low()),
                             );
-                            ui.add_space(14.0);
-
-                            let can_test = !self.relay_setup_testing
-                                && !self.relay_setup_url.trim().is_empty();
-                            let label = if self.relay_setup_testing {
-                                "正在测试连接…"
-                            } else {
-                                "测试连接"
-                            };
-
-                            ui.horizontal(|ui| {
-                                let enter_pressed =
-                                    ui.input(|input| input.key_pressed(egui::Key::Enter));
-                                if widgets::primary_button(ui, label, 0.0, 40.0, can_test)
-                                    .clicked()
-                                    || (enter_pressed && can_test)
-                                {
-                                    self.start_relay_test();
-                                }
-                                ui.add_space(10.0);
-                                if self.relay_setup_testing {
-                                    ui.add(egui::Spinner::new().size(18.0));
-                                }
-                            });
-
-                            if let Some(error) = &self.relay_setup_error {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(error)
-                                        .size(11.0)
-                                        .color(theme::danger()),
-                                );
-                            }
                         });
-                    },
-                );
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            icons::icon(ui, icons::Icon::Globe, 14.0, theme::accent());
+                            ui.label(RichText::new("中继服务器地址").size(14.0).strong());
+                        });
+                        ui.add_space(6.0);
+                        widgets::divider(ui);
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(
+                                "输入中继服务器地址并点击「连接」。支持 IP:端口、ws:// 或 wss:// 格式。\n\
+                                 例如: 192.168.1.10:8765 或 wss://relay.example.com",
+                            )
+                            .size(10.5)
+                            .color(theme::text_low()),
+                        );
+                        ui.add_space(10.0);
+                        widgets::text_input(
+                            ui,
+                            &mut self.relay_setup_url,
+                            "192.168.1.10:8765",
+                            ui.available_width(),
+                            FontId::monospace(14.0),
+                            false,
+                        );
+                        ui.add_space(14.0);
+
+                        let can_connect = !self.relay_setup_testing
+                            && !self.relay_setup_url.trim().is_empty();
+                        let label = if self.relay_setup_testing {
+                            "正在连接…"
+                        } else {
+                            "连接"
+                        };
+                        let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        let clicked =
+                            widgets::primary_button(ui, label, 0.0, 44.0, can_connect).clicked();
+                        if clicked || (enter_pressed && can_connect) {
+                            self.start_relay_test();
+                        }
+
+                        if self.relay_setup_testing {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(16.0));
+                                ui.label(
+                                    RichText::new("正在连接中继服务器…")
+                                        .size(11.0)
+                                        .color(theme::text_low()),
+                                );
+                            });
+                        }
+
+                        if let Some(error) = &self.relay_setup_error {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(error).size(11.0).color(theme::danger()));
+                        }
+
+                        // Pin the hint to the bottom edge of the centered card.
+                        let footer_gap = ui.available_height() - 16.0;
+                        if footer_gap > 0.0 {
+                            ui.add_space(footer_gap);
+                        }
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("连接成功后才能开始使用客户端")
+                                    .size(10.5)
+                                    .color(theme::text_low()),
+                            );
+                        });
+                    });
+                });
             });
     }
 

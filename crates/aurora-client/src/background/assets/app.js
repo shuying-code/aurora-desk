@@ -76,6 +76,7 @@
       glyph: "◎",
       fields: [
         { key: "run_in_background", label: "后台运行", hint: "关闭窗口时隐藏到后台；关闭此项则先询问是否彻底退出", type: "toggle" },
+        { key: "launch_at_login", label: "开机自启", hint: "登录 Windows 后以后台模式启动（静默进入托盘）", type: "toggle" },
         { key: "web_ui_enabled", label: "浏览器 UI", hint: "仅监听 127.0.0.1", type: "toggle" },
         { key: "web_ui_port", label: "浏览器端口", hint: "1024–65535，修改后需重新打开", type: "number", min: 1024, max: 65535 },
         { key: "global_hotkey", label: "召唤快捷键", hint: "全局显示 / 隐藏客户端窗口", type: "text", placeholder: "Ctrl+Alt+Shift+A" },
