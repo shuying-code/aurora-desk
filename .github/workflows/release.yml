@@ -6,7 +6,7 @@ name: Release Build
 # - linux x64（tar.gz ×2）、arm64 / armv7（仅服务端 tar.gz，覆盖树莓派、
 #   刷了 Linux 的电视盒子 / NAS / SBC）
 # 服务端包 = aurora-relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）；
-# 客户端包 = aurora-client（控制端 GUI）+ aurora-host（被控端）+ aurora-p2p-probe。
+# 客户端包 = 单个 aurora-client（控制端 GUI；被控端 / P2P 诊断为其 host / probe 子命令）。
 # - android：aurora-client 打包为 controller 端 APK（arm64-v8a + armeabi-v7a，
 #   手机与 Android TV 盒子可安装）
 # - web：relay PWA/浏览器客户端 bundle（iOS Safari「添加到主屏幕」等）
@@ -111,17 +111,15 @@ jobs:
           Copy-Item target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm -Force
       - name: Build release binaries
         run: |
-          cargo build --release -p aurora-host --bin aurora-host
           cargo build --release -p aurora-relay --bin aurora-relay
           cargo build --release -p aurora-client --bin aurora-client
-          cargo build --release -p aurora-p2p --bin aurora-p2p-probe
       - name: Package (client / server split)
         shell: pwsh
         run: |
           # 服务端：relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）
           $packages = @(
             @{ Name = "aurora-server-windows-x64"; Bins = @("aurora-relay.exe") },
-            @{ Name = "aurora-client-windows-x64"; Bins = @("aurora-client.exe", "aurora-host.exe", "aurora-p2p-probe.exe") }
+            @{ Name = "aurora-client-windows-x64"; Bins = @("aurora-client.exe") }
           )
           foreach ($pkg in $packages) {
             $dir = "dist/$($pkg.Name)"
@@ -160,16 +158,14 @@ jobs:
           Copy-Item target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm -Force
       - name: Build release binaries (arm64)
         run: |
-          cargo build --release --target aarch64-pc-windows-msvc -p aurora-host --bin aurora-host
           cargo build --release --target aarch64-pc-windows-msvc -p aurora-relay --bin aurora-relay
           cargo build --release --target aarch64-pc-windows-msvc -p aurora-client --bin aurora-client
-          cargo build --release --target aarch64-pc-windows-msvc -p aurora-p2p --bin aurora-p2p-probe
       - name: Package (arm64, client / server split)
         shell: pwsh
         run: |
           $packages = @(
             @{ Name = "aurora-server-windows-arm64"; Bins = @("aurora-relay.exe") },
-            @{ Name = "aurora-client-windows-arm64"; Bins = @("aurora-client.exe", "aurora-host.exe", "aurora-p2p-probe.exe") }
+            @{ Name = "aurora-client-windows-arm64"; Bins = @("aurora-client.exe") }
           )
           foreach ($pkg in $packages) {
             $dir = "dist/$($pkg.Name)"
@@ -206,10 +202,8 @@ jobs:
           cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release -p aurora-host --bin aurora-host --target "$target"
             cargo build --release -p aurora-relay --bin aurora-relay --target "$target"
             cargo build --release -p aurora-client --bin aurora-client --target "$target"
-            cargo build --release -p aurora-p2p --bin aurora-p2p-probe --target "$target"
           done
           server="dist/aurora-server-macos-universal"
           client="dist/aurora-client-macos-universal"
@@ -222,16 +216,8 @@ jobs:
               "target/x86_64-apple-darwin/release/$bin"
             chmod +x "$server/$bin"
           done
-          # 客户端：被控端 host 与 P2P 连通性诊断 probe 为裸二进制，
-          # 控制端 GUI 打包成 .app bundle（见下方注释）
-          for bin in aurora-host aurora-p2p-probe; do
-            lipo -create \
-              -output "$client/$bin" \
-              "target/aarch64-apple-darwin/release/$bin" \
-              "target/x86_64-apple-darwin/release/$bin"
-            chmod +x "$client/$bin"
-          done
-          # GUI 客户端打包成 .app bundle：macOS TCC「屏幕录制/辅助功能」授权对无 bundle
+          # 客户端只有一个可执行文件，打包成 .app bundle：被控端 / P2P 诊断分别是
+          # `aurora-client host` / `aurora-client probe` 子命令；macOS TCC「屏幕录制/辅助功能」授权对无 bundle
           # 的裸二进制不稳定；ad-hoc 签名保证同一构建内一致（正式发布仍需 Developer ID）
           app="$client/Aurora Desk.app"
           mkdir -p "$app/Contents/MacOS"
@@ -348,7 +334,7 @@ jobs:
         with:
           name: aurora-server-linux-arm64
           path: dist/aurora-server-linux-arm64.tar.gz
-      # 以下为实验性：跨架构编译 ARM 客户端（GUI + host + probe），
+      # 以下为实验性：跨架构编译 ARM 客户端（GUI，host / probe 为子命令），
       # 需要整套 multiarch GTK/X11/pipewire 交叉开发库，失败仅缺该变体。
       - name: Install cross GUI deps (arm64)
         continue-on-error: true
@@ -374,15 +360,13 @@ jobs:
           BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_gnu: "--sysroot=/usr/aarch64-linux-gnu --target=aarch64-linux-gnu"
         run: |
           cargo build --release --target aarch64-unknown-linux-gnu \
-            -p aurora-host --bin aurora-host \
-            -p aurora-client --bin aurora-client \
-            -p aurora-p2p --bin aurora-p2p-probe
+            -p aurora-client --bin aurora-client
       - name: Package client bundle (arm64, experimental)
         continue-on-error: true
         run: |
           set -euo pipefail
           pkg=aurora-client-linux-arm64
-          bins=(aurora-client aurora-host aurora-p2p-probe)
+          bins=(aurora-client)
           found=0
           for bin in "${bins[@]}"; do
             src="target/aarch64-unknown-linux-gnu/release/${bin}"
@@ -446,15 +430,13 @@ jobs:
           BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf: "--sysroot=/usr/arm-linux-gnueabihf --target=armv7-linux-gnueabihf"
         run: |
           cargo build --release --target armv7-unknown-linux-gnueabihf \
-            -p aurora-host --bin aurora-host \
-            -p aurora-client --bin aurora-client \
-            -p aurora-p2p --bin aurora-p2p-probe
+            -p aurora-client --bin aurora-client
       - name: Package client bundle (armv7, experimental)
         continue-on-error: true
         run: |
           set -euo pipefail
           pkg=aurora-client-linux-armv7
-          bins=(aurora-client aurora-host aurora-p2p-probe)
+          bins=(aurora-client)
           found=0
           for bin in "${bins[@]}"; do
             src="target/armv7-unknown-linux-gnueabihf/release/${bin}"

@@ -15,15 +15,16 @@
 | Linux X11 | `aurora-server-linux-x64.tar.gz` / `aurora-client-linux-x64.tar.gz` | x86_64 | 同上；X11 代码路径，未实机验证 |
 | Linux x64（静态 musl） | `aurora-server-linux-x64-musl.tar.gz` | x86_64（静态链接） | 服务端包，可直接搬到无 glibc 的最小发行版 / 容器外运行 |
 | Linux ARM（SBC/树莓派/刷 Linux 的电视盒子与 NAS） | `aurora-server-linux-arm64.tar.gz`、`aurora-server-linux-armv7.tar.gz` | aarch64 / armv7 | 服务端包，relay + p2p 常驻设备的首选（无头场景） |
-| Linux ARM 客户端（实验性） | `aurora-client-linux-arm64.tar.gz`、`aurora-client-linux-armv7.tar.gz` | aarch64 / armv7 | 交叉编译 GUI + host + probe；缺 arm 交叉 GUI 库则缺席，不阻塞发布 |
+| Linux ARM 客户端（实验性） | `aurora-client-linux-arm64.tar.gz`、`aurora-client-linux-armv7.tar.gz` | aarch64 / armv7 | 交叉编译 GUI（host / probe 为子命令）；缺 arm 交叉 GUI 库则缺席，不阻塞发布 |
 | Android 手机 / Android TV 盒子 | `aurora-desk-viewer-arm64.apk`、`aurora-desk-viewer-armeabi-v7a.apk` | arm64-v8a / armeabi-v7a | controller 端（查看并控制其他设备），不能作为被控端 |
 | iOS / iPadOS / 任意带浏览器的电视盒子 | `aurora-web-mobile.zip`（PWA） | 浏览器 | Safari「添加到主屏幕」安装，浏览器 controller |
 | 服务器 / NAS | `ghcr.io/<owner>/<repo>/aurora-relay:latest` | linux/amd64 + linux/arm64 | relay 常驻服务，含同源 Web 控制台与 `/app` |
 
-服务端包 = `aurora-relay`（内嵌 Web 控制台、浏览器客户端与 P2P rendezvous）+
-`aurora-host`（被控端）+ `aurora-p2p-probe`（P2P 连通性诊断）。ARM 服务端包内的
-`aurora-p2p-probe` 便于在无头设备上诊断 NAT 打洞连通性；ARM 客户端包为实验变体，
-交叉编译缺库时缺席但不影响其余产物。
+服务端包 = `aurora-relay`（内嵌 Web 控制台、浏览器客户端与 P2P rendezvous）；
+ARM 服务端包额外附 `aurora-p2p-probe`，便于在无头设备上诊断 NAT 打洞连通性。
+客户端包只包含一个 `aurora-client`（桌面 GUI）：被控端与 P2P 诊断分别通过
+`aurora-client host` / `aurora-client probe` 子命令启动，不再单独发布
+host / probe 可执行文件。ARM 客户端包为实验变体，交叉编译缺库时缺席但不影响其余产物。
 
 所有 artifacts 由 [.github/workflows/release.yml](../.github/workflows/release.yml)
 以 workflow_dispatch 手动触发（无需任何输入）。release tag 使用 `vMM.mm.pp`
@@ -51,7 +52,7 @@ linux-arm64 / linux-armv7 / android / web / docker + release 各 job 完成。
 - X64 平台分 `aurora-server-*` / `aurora-client-*` 两个包；ARM 只出服务端包，
   内容为 `aurora-relay` + `aurora-p2p-probe`：
   ARM 定位是无头 relay 常驻设备
-  （NAS/电视盒子/服务器），被控端 `aurora-host` 依赖 xcap/enigo
+  （NAS/电视盒子/服务器），被控端（`aurora-client host`）依赖 xcap/enigo
   （X11/Wayland/pipewire 系统库）难以可靠交叉编译，且无头设备也用不到屏幕采集；
   主控端 GUI `aurora-client` 同样跳过，由 Windows/macOS/Android/浏览器承担。
 - `docker` 镜像不再在 buildx + QEMU 里重编 relay，改用
@@ -78,8 +79,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-all-split.ps
 
 - `dist\aurora-server-windows-x64.zip`：服务端，`aurora-relay.exe`（内嵌 Web 控制台、
   浏览器客户端与 P2P rendezvous）。
-- `dist\aurora-client-windows-x64.zip`：客户端，`aurora-client.exe`（控制端 GUI）
-  + `aurora-host.exe`（被控端）+ `aurora-p2p-probe.exe`（P2P 连通性诊断）。
+- `dist\aurora-client-windows-x64.zip`：客户端，仅一个 `aurora-client.exe`
+  （控制端 GUI；被控端用 `aurora-client.exe host ...`，P2P 诊断用
+  `aurora-client.exe probe ...`）。
 
 WASM 已是最新时可加 `-SkipWebCore` 跳过重建。
 
@@ -121,9 +123,9 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 ### Windows
 
-解压 `aurora-client-windows-x64.zip` 后直接运行 `aurora-client.exe`（控制端）或
-`aurora-host.exe`（被控端）；`aurora-server-windows-x64.zip` 是服务端包，
-内含 `aurora-relay.exe`。
+解压 `aurora-client-windows-x64.zip` 后直接运行 `aurora-client.exe`（控制端）；
+被控端用 `aurora-client.exe host ...`，P2P 诊断用 `aurora-client.exe probe ...`；
+`aurora-server-windows-x64.zip` 是服务端包，内含 `aurora-relay.exe`。
 二进制未签名，SmartScreen 可能拦截，需手动"仍要运行"。
 
 ### macOS
@@ -136,9 +138,9 @@ xattr -dr com.apple.quarantine aurora-client-macos-universal  # 未公证产物�
 ```
 
 控制端通过 `aurora-client-macos-universal/Aurora Desk.app` 运行（`.app` bundle 与
-ad-hoc 签名可让 macOS 的屏幕录制/辅助功能授权稳定绑定到应用）；`aurora-host`
-同在该客户端包内，为命令行工具；`aurora-relay` / `aurora-p2p-server` 在服务端包。
-同在该客户端包内，为命令行工具；`aurora-relay` 在服务端包。
+ad-hoc 签名可让 macOS 的屏幕录制/辅助功能授权稳定绑定到应用）；客户端包只含这一个
+可执行文件，headless 被控端用 `Aurora Desk.app/Contents/MacOS/aurora-client host ...`，
+P2P 诊断用同目录下的 `aurora-client probe ...`；`aurora-relay` 在服务端包。
 首次运行 host 需在「系统设置 → 隐私与安全性」授予屏幕录制与
 辅助功能，授权后重启应用。未用 Developer ID 签名未公证，替代分发的安装体验不可承诺。
 

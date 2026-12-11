@@ -4,7 +4,7 @@
 #   bash scripts/ci-build-linux.sh [平台后缀]
 # 平台后缀默认取 uname -m，例如 linux-x64 / linux-arm64。产物：
 #   dist/aurora-server-<平台>.tar.gz   relay + p2p-server（ARM 另附 p2p-probe）
-#   dist/aurora-client-<平台>.tar.gz   client + host + p2p-probe（ARM 默认不产出）
+#   dist/aurora-client-<平台>.tar.gz   client（host / probe 为子命令；ARM 默认不产出）
 set -euo pipefail
 
 base="${1:-linux-$(uname -m)}"
@@ -82,7 +82,7 @@ cp -R docs "dist/$server_pkg/docs"
 tar -czf "dist/$server_pkg.tar.gz" -C dist "$server_pkg"
 echo "packaged: dist/$server_pkg.tar.gz"
 
-# 客户端包：控制端 GUI aurora-client + 被控端 aurora-host + P2P 诊断 aurora-p2p-probe
+# 客户端包：只有控制端 GUI aurora-client（被控端 / P2P 诊断分别是 host / probe 子命令）
 if [ "$skip_client" = "0" ]; then
   mkdir -p "dist/$client_pkg"
   cp target/release/aurora-client "dist/$client_pkg/"
