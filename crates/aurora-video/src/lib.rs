@@ -35,6 +35,12 @@ pub fn gpus() -> &'static [Gpu] {
 }
 
 const MAX_PIXELS: usize = 3840 * 4320;
+const MIN_BITRATE: u64 = 400_000;
+/// Ceiling for the quality-derived H.264 bitrate. The historical 20 Mbps cap
+/// starved 4K original-quality frames and kept the link congested; 27 Mbps
+/// fits a 30 Mbps uplink after TLS/WebSocket framing, and can be raised via
+/// `AURORA_H264_MAX_BITRATE` (bits per second) as bandwidth grows.
+const DEFAULT_MAX_BITRATE: u64 = 27_000_000;
 const START_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(350);
 const PREROLL_DRAIN: Duration = Duration::from_millis(80);
@@ -69,6 +75,17 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
                 .map(|directory| directory.join(name))
                 .find(|file| file.is_file())
         })
+}
+
+fn max_bitrate() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        env::var("AURORA_H264_MAX_BITRATE")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value >= MIN_BITRATE)
+            .unwrap_or(DEFAULT_MAX_BITRATE)
+    })
 }
 
 fn raw_size(width: u32, height: u32) -> Result<usize> {
@@ -503,8 +520,7 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
         let size = format!("{width}x{height}");
         let bitrate = (u64::from(width) * u64::from(height) * u64::from(quality.clamp(20, 92))
             / 24)
-            .clamp(400_000, 20_000_000)
-            .to_string();
+            .clamp(MIN_BITRATE, max_bitrate());
         let vf = if codec_name == "h264_vaapi" {
             "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload"
         } else {
@@ -545,21 +561,30 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
                 "0",
                 "-flags",
                 "+low_delay",
-                "-b:v",
-                &bitrate,
             ])
-            .args(backend.options)
-            .args([
-                "-bsf:v",
-                "dump_extra=freq=keyframe",
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "avi",
-                "-flush_packets",
-                "1",
-                "pipe:1",
-            ]);
+            .arg("-b:v")
+            .arg(bitrate.to_string());
+        // 输入固定标注 30 fps，宿主可能在 60/120 fps 下喂帧；没有
+        // `maxrate`/`bufsize` 时部分硬件编码器按名义帧率线性放大每帧
+        // 预算，实际码流成倍超出链路。编码器支持时补上硬上限。
+        if supports_encoder_option(path, codec_name, "maxrate") {
+            command
+                .arg("-maxrate")
+                .arg(bitrate.to_string())
+                .arg("-bufsize")
+                .arg((bitrate / 2).max(MIN_BITRATE).to_string());
+        }
+        command.args(backend.options).args([
+            "-bsf:v",
+            "dump_extra=freq=keyframe",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "avi",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]);
         let mut started = false;
         let pipe = Pipe::new(
             &mut command,

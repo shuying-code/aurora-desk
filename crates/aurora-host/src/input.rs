@@ -10,6 +10,8 @@ const MAX_WHEEL_DELTA: i32 = 2_400;
 pub struct InputInjector {
     enigo: Enigo,
     enabled: bool,
+    keys_down: Vec<String>,
+    buttons_down: [bool; 3],
 }
 
 impl InputInjector {
@@ -20,10 +22,18 @@ impl InputInjector {
             ..Settings::default()
         })
         .map_err(|err| anyhow::anyhow!("无法初始化输入注入: {err:?}"))?;
-        Ok(Self { enigo, enabled })
+        Ok(Self {
+            enigo,
+            enabled,
+            keys_down: Vec::new(),
+            buttons_down: [false; 3],
+        })
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled && !enabled {
+            self.release_all();
+        }
         self.enabled = enabled;
     }
 
@@ -57,11 +67,25 @@ impl InputInjector {
         if !self.enabled {
             return Ok(());
         }
+        let index = match button {
+            MouseButton::Left => 0,
+            MouseButton::Right => 1,
+            MouseButton::Middle => 2,
+        };
         let button = match button {
             MouseButton::Left => Button::Left,
             MouseButton::Right => Button::Right,
             MouseButton::Middle => Button::Middle,
         };
+        match action {
+            MouseEventKind::Down => {
+                if self.buttons_down[index] {
+                    return Ok(());
+                }
+                self.buttons_down[index] = true;
+            }
+            MouseEventKind::Up => self.buttons_down[index] = false,
+        }
         let direction = match action {
             MouseEventKind::Down => Direction::Press,
             MouseEventKind::Up => Direction::Release,
@@ -105,19 +129,54 @@ impl InputInjector {
                     .text(text)
                     .map_err(|err| anyhow::anyhow!("文本输入失败: {err:?}"))?;
             }
-            KeyEvent::Down { key } | KeyEvent::Up { key } => {
-                let key = parse_key(key)?;
-                let direction = if matches!(event, KeyEvent::Down { .. }) {
-                    Direction::Press
-                } else {
-                    Direction::Release
-                };
+            KeyEvent::Down { key } => match self.keys_down.iter().any(|held| held == key) {
+                true => return Ok(()),
+                false => {
+                    let parsed = parse_key(key)?;
+                    self.keys_down.push(key.clone());
+                    self.enigo
+                        .key(parsed, Direction::Press)
+                        .map_err(|err| anyhow::anyhow!("按键注入失败: {err:?}"))?;
+                }
+            },
+            KeyEvent::Up { key } => {
+                let parsed = parse_key(key)?;
+                self.keys_down.retain(|held| held != key);
                 self.enigo
-                    .key(key, direction)
+                    .key(parsed, Direction::Release)
                     .map_err(|err| anyhow::anyhow!("按键注入失败: {err:?}"))?;
             }
         }
         Ok(())
+    }
+
+    /// Releases every held key and button tracked by this injector.
+    ///
+    /// Called when input gets disabled or when the session ends, so a
+    /// disconnect can never leave Ctrl held or a mouse button stuck on the
+    /// host machine.
+    fn release_all(&mut self) {
+        let held: Vec<_> = self.keys_down.drain(..).collect();
+        for key in held {
+            let _ = self.key(&KeyEvent::Up { key });
+        }
+        for index in 0..self.buttons_down.len() {
+            if !self.buttons_down[index] {
+                continue;
+            }
+            let button = [MouseButton::Left, MouseButton::Right, MouseButton::Middle][index];
+            if self.button(button, MouseEventKind::Up).is_ok() {
+                self.buttons_down[index] = false;
+            }
+        }
+    }
+}
+
+impl Drop for InputInjector {
+    fn drop(&mut self) {
+        if self.enabled {
+            self.release_all();
+        }
     }
 }
 

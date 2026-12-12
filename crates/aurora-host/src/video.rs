@@ -247,10 +247,22 @@ impl AdaptiveVideo {
 
     pub(crate) fn settings(&self, preferred: &QualityUpdate) -> QualityUpdate {
         let level = u32::from(self.level);
-        let width = preferred.max_width * (100 - level * 15) / 100;
+        // 原画模式（4K/92）只通过降低帧率泄压：改分辨率或画质会迫使硬件
+        // 编码器重开并在控制端触发整帧重同步，视觉上就是画面反复跳变。
+        let original = preferred.quality >= 90 && preferred.max_width >= 3840;
+        let width = if original {
+            preferred.max_width
+        } else {
+            preferred.max_width * (100 - level * 15) / 100
+        };
+        let quality = if original {
+            preferred.quality
+        } else {
+            preferred.quality.saturating_sub(self.level * 10).max(20)
+        };
         let fps = u32::from(preferred.target_fps) * (100 - level * 20) / 100;
         QualityUpdate {
-            quality: preferred.quality.saturating_sub(self.level * 10).max(20),
+            quality,
             max_width: width.max(preferred.max_width.min(480)),
             // 帧率下限固定 30：即使在压力降级期间也不低于用户可选范围。
             target_fps: fps.max(30) as u8,
@@ -379,9 +391,10 @@ mod tests {
         assert!(!video.observe(true, start + Duration::from_secs(1)));
         assert!(video.observe(true, start + Duration::from_millis(1100)));
         let reduced = video.settings(&preferred);
-        assert!(reduced.max_width < preferred.max_width);
+        // 原画模式只降帧率：分辨率与画质保持不变，避免重开编码器与整帧重同步。
+        assert_eq!(reduced.max_width, preferred.max_width);
+        assert_eq!(reduced.quality, preferred.quality);
         assert!(reduced.target_fps < preferred.target_fps);
-        assert!(reduced.quality < preferred.quality);
         assert_eq!(reduced.monitor_id, preferred.monitor_id);
         assert!(!video.observe(false, start + Duration::from_millis(5500)));
         assert!(video.observe(false, start + Duration::from_millis(7000)));
@@ -401,9 +414,10 @@ mod tests {
         assert!(!video.observe_produce(true, start + Duration::from_secs(1)));
         assert!(video.observe_produce(true, start + Duration::from_millis(1500)));
         let reduced = video.settings(&preferred);
-        assert!(reduced.max_width < preferred.max_width);
+        // 原画模式只降帧率：分辨率与画质保持不变，避免重开编码器与整帧重同步。
+        assert_eq!(reduced.max_width, preferred.max_width);
+        assert_eq!(reduced.quality, preferred.quality);
         assert!(reduced.target_fps < preferred.target_fps);
-        assert!(reduced.quality < preferred.quality);
         assert!(video.observe_produce(false, start + Duration::from_millis(7000)));
         assert_eq!(video.settings(&preferred), preferred);
     }
@@ -421,9 +435,10 @@ mod tests {
         assert!(!video.observe_bandwidth(true, start + Duration::from_secs(1)));
         assert!(video.observe_bandwidth(true, start + Duration::from_millis(1500)));
         let reduced = video.settings(&preferred);
-        assert!(reduced.max_width < preferred.max_width);
+        // 原画模式只降帧率：分辨率与画质保持不变，避免重开编码器与整帧重同步。
+        assert_eq!(reduced.max_width, preferred.max_width);
+        assert_eq!(reduced.quality, preferred.quality);
         assert!(reduced.target_fps < preferred.target_fps);
-        assert!(reduced.quality < preferred.quality);
         assert!(video.observe_bandwidth(false, start + Duration::from_secs(7)));
         assert_eq!(video.settings(&preferred), preferred);
     }
@@ -437,12 +452,31 @@ mod tests {
         assert!(!video.observe(true, start + Duration::from_secs(3)));
         // Bandwidth cleared, but the recent writer pressure holds the level.
         assert!(!video.observe_bandwidth(false, start + Duration::from_secs(7)));
-        assert_eq!(video.settings(&QualityUpdate::default()).max_width, 3264);
+        // 原画偏好下分辨率不参与降级，压力只压帧率。
+        assert_eq!(video.settings(&QualityUpdate::default()).max_width, 3840);
         assert!(video.observe_bandwidth(false, start + Duration::from_secs(9)));
         assert_eq!(
             video.settings(&QualityUpdate::default()),
             QualityUpdate::default()
         );
+    }
+
+    #[test]
+    fn non_original_preference_still_adapts_resolution_and_quality() {
+        let start = Instant::now();
+        let mut video = AdaptiveVideo::new(start);
+        let preferred = QualityUpdate {
+            quality: 80,
+            max_width: 1920,
+            target_fps: 60,
+            monitor_id: None,
+        };
+        assert!(!video.observe(true, start + Duration::from_secs(1)));
+        assert!(video.observe(true, start + Duration::from_millis(1100)));
+        let reduced = video.settings(&preferred);
+        assert!(reduced.max_width < preferred.max_width);
+        assert!(reduced.quality < preferred.quality);
+        assert!(reduced.target_fps < preferred.target_fps);
     }
 
     #[test]

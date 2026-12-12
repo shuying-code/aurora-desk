@@ -92,7 +92,16 @@ pub fn capture_jpeg(
 /// cache refreshes only when a display disappears or a requested id is not
 /// present.
 pub struct CaptureCache {
-    monitors: Vec<(u32, Monitor)>,
+    monitors: Vec<CachedMonitor>,
+}
+
+/// A platform monitor handle plus its physical pixel origin, cached so the
+/// cursor overlay does not re-read DEVMODE on every frame.
+struct CachedMonitor {
+    id: u32,
+    monitor: Monitor,
+    x: i32,
+    y: i32,
 }
 
 impl CaptureCache {
@@ -115,24 +124,23 @@ impl CaptureCache {
     }
 
     pub fn capture_rgba(&mut self, monitor_id: u32) -> Result<RgbaImage> {
-        let monitor = match self.find(monitor_id) {
-            Some(monitor) => monitor,
-            None => {
-                self.refresh()?;
-                self.find(monitor_id)
-                    .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?
-            }
-        };
-        let rgba = match monitor.capture_image() {
+        if self.find(monitor_id).is_none() {
+            self.refresh()?;
+        }
+        let mut rgba = match self
+            .find(monitor_id)
+            .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?
+            .monitor
+            .capture_image()
+        {
             Ok(image) => image,
             Err(first_error) => {
                 // A monitor can be re-plugged while sharing. Refresh once and
                 // retry with the new platform handle before failing the frame.
                 self.refresh()?;
-                let monitor = self
-                    .find(monitor_id)
-                    .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
-                monitor
+                self.find(monitor_id)
+                    .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?
+                    .monitor
                     .capture_image()
                     .with_context(|| format!("屏幕采集失败: {first_error}"))?
             }
@@ -141,21 +149,27 @@ impl CaptureCache {
         if width == 0 || height == 0 {
             return Err(anyhow!("采集到空画面"));
         }
+        let cached = self
+            .find(monitor_id)
+            .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
+        crate::cursor::overlay(&mut rgba, cached.x, cached.y);
         Ok(rgba)
     }
 
-    fn find(&self, monitor_id: u32) -> Option<&Monitor> {
-        self.monitors
-            .iter()
-            .find(|(id, _)| *id == monitor_id)
-            .map(|(_, monitor)| monitor)
+    fn find(&self, monitor_id: u32) -> Option<&CachedMonitor> {
+        self.monitors.iter().find(|cached| cached.id == monitor_id)
     }
 
     fn refresh(&mut self) -> Result<()> {
         self.monitors = Monitor::all()
             .context("无法重新枚举显示器")?
             .into_iter()
-            .filter_map(|monitor| Some((monitor.id().ok()?, monitor)))
+            .filter_map(|monitor| {
+                let id = monitor.id().ok()?;
+                let x = monitor.x().unwrap_or(0);
+                let y = monitor.y().unwrap_or(0);
+                Some(CachedMonitor { id, monitor, x, y })
+            })
             .collect();
         Ok(())
     }
@@ -222,7 +236,12 @@ pub fn capture_rgba(target: &CaptureTarget) -> Result<(RgbaImage, u32, u32)> {
         .into_iter()
         .find(|monitor| monitor.id().ok() == Some(target.monitor.id))
         .ok_or_else(|| anyhow!("显示器 {} 已断开", target.monitor.id))?;
-    let image = monitor.capture_image().context("屏幕采集失败")?;
+    let mut image = monitor.capture_image().context("屏幕采集失败")?;
+    crate::cursor::overlay(
+        &mut image,
+        monitor.x().unwrap_or(0),
+        monitor.y().unwrap_or(0),
+    );
     let width = image.width();
     let height = image.height();
     if width == 0 || height == 0 {

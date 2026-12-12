@@ -1,4 +1,5 @@
 pub mod capture;
+pub(crate) mod cursor;
 pub(crate) mod dirty;
 pub mod input;
 mod lockout;
@@ -13,7 +14,10 @@ use std::{
     fmt,
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -577,7 +581,8 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
     }
     info!(code = %redact_code(code), peer = %client_name, primary, "controller authenticated");
 
-    let codec = if room.gpu.available() && client_os.ends_with(aurora_proto::H264_HELLO_SUFFIX) {
+    let client_h264 = client_os.ends_with(aurora_proto::H264_HELLO_SUFFIX);
+    let codec = if room.gpu.available() && client_h264 {
         Codec::H264
     } else {
         Codec::Jpeg
@@ -652,6 +657,7 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         room.capture.clone(),
         room.gpu.clone(),
         codec,
+        client_h264,
         recorder.take(),
     )
     .await
@@ -873,6 +879,7 @@ async fn stream_loop(
     shared_capture: Arc<SharedCapture>,
     gpu: Arc<video::GpuEncoders>,
     initial_codec: Codec,
+    client_h264: bool,
     mut recorder: Option<Recorder>,
 ) -> Result<()> {
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
@@ -880,6 +887,7 @@ async fn stream_loop(
     let (nudge_tx, nudge_rx) = watch::channel(());
     let (force_tx, force_rx) = watch::channel(());
     let (codec_tx, codec_rx) = watch::channel(initial_codec);
+    let jpeg_requested = Arc::new(AtomicBool::new(false));
     let capture_initial = state.target.monitor.id;
     let (pending_tx, pending_rx) = latest::channel::<PendingEncode>();
     let encode_tx = capture_tx.clone();
@@ -896,8 +904,17 @@ async fn stream_loop(
         );
     });
     let encoder_codec = codec_tx.clone();
+    let encoder_gpu = gpu.clone();
+    let encode_no_jpeg = jpeg_requested.clone();
     let encode_task = tokio::task::spawn_blocking(move || {
-        encode_stage(pending_rx, encode_tx, &encoder_codec, &gpu);
+        encode_stage(
+            pending_rx,
+            encode_tx,
+            &encoder_codec,
+            &encoder_gpu,
+            client_h264,
+            &encode_no_jpeg,
+        );
     });
     let mut video = AdaptiveVideo::new(Instant::now());
     let mut bandwidth = video::BandwidthMeter::new();
@@ -1119,13 +1136,31 @@ async fn stream_loop(
                         }
                     }
                     ControlMessage::SetVideoCodec(Codec::Jpeg) => {
+                        jpeg_requested.store(true, Ordering::Relaxed);
                         codec_tx.send_if_modified(|codec| {
                             let changed = *codec != Codec::Jpeg;
                             *codec = Codec::Jpeg;
                             changed
                         });
                     }
-                    ControlMessage::SetVideoCodec(Codec::H264) => {}
+                    ControlMessage::SetVideoCodec(Codec::H264) => {
+                        // 会话中途升级请求：握手协商之外再补一条恢复路径。
+                        if client_h264 && gpu.available() {
+                            jpeg_requested.store(false, Ordering::Relaxed);
+                            codec_tx.send_if_modified(|codec| {
+                                let changed = *codec != Codec::H264;
+                                *codec = Codec::H264;
+                                changed
+                            });
+                        } else {
+                            let _ = link
+                                .send_host(HostMessage::Notice {
+                                    level: aurora_proto::NoticeLevel::Info,
+                                    text: "被控端未配置 FFmpeg，无法启用 H.264 硬件编码".into(),
+                                })
+                                .await;
+                        }
+                    }
                     ControlMessage::RequestKeyframe => {
                         let _ = force_tx.send_replace(());
                     }
@@ -1643,6 +1678,7 @@ enum CaptureWake {
     Input,
     Keyframe,
     Settings,
+    Codec,
 }
 
 /// Capture stage: grabs monitor pixels on the target frame cadence and hands
@@ -1683,7 +1719,7 @@ fn capture_stage(
         let wake = runtime.block_on(async {
             tokio::select! {
                 biased;
-                changed = codec.changed() => changed.ok().map(|()| CaptureWake::Settings),
+                changed = codec.changed() => changed.ok().map(|()| CaptureWake::Codec),
                 changed = settings.changed() => changed.ok().map(|()| CaptureWake::Settings),
                 changed = force_full.changed() => changed.ok().map(|()| CaptureWake::Keyframe),
                 changed = nudge.changed() => changed.ok().map(|()| CaptureWake::Input),
@@ -1731,8 +1767,9 @@ fn capture_stage(
                 continue;
             }
         };
+        // 只有编码切换与监控器切换需要整帧重同步；帧率档位调整不再触发。
         let keyframe_requested = partials_since_full >= KEYFRAME_MAX_PARTIALS
-            || matches!(wake, CaptureWake::Keyframe | CaptureWake::Settings);
+            || matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec);
         let full_width = sample.pixels.width();
         let full_height = sample.pixels.height();
         let (delivery_width, delivery_height) =
@@ -1846,10 +1883,13 @@ fn encode_stage(
     events: mpsc::Sender<CaptureEvent>,
     codec: &watch::Sender<Codec>,
     gpu: &video::GpuEncoders,
+    client_h264: bool,
+    jpeg_requested: &AtomicBool,
 ) {
     let runtime = tokio::runtime::Handle::current();
     while let Some(job) = runtime.block_on(pending.recv()) {
-        let outcome = encode_job(job, codec, gpu).map_err(|error| error.to_string());
+        let outcome = encode_job(job, codec, gpu, client_h264, jpeg_requested)
+            .map_err(|error| error.to_string());
         match runtime.block_on(events.reserve()) {
             Ok(permit) => match outcome {
                 Ok(frame) => permit.send(CaptureEvent::Frame(frame)),
@@ -1864,6 +1904,8 @@ fn encode_job(
     job: PendingEncode,
     selected: &watch::Sender<Codec>,
     gpu: &video::GpuEncoders,
+    client_h264: bool,
+    jpeg_requested: &AtomicBool,
 ) -> Result<CapturedFrame> {
     let started = Instant::now();
     let rect = job.rect;
@@ -1875,6 +1917,21 @@ fn encode_job(
                 selected.send_replace(Codec::Jpeg);
                 None
             }
+        }
+    } else if client_h264
+        && job.rect.is_none()
+        && gpu.available()
+        && !jpeg_requested.load(Ordering::Relaxed)
+    {
+        // 自愈探测：编码故障降级到 JPEG 后，用整帧重试同一硬件槽位
+        //（槽位自带 15 秒重试间隔）。成功即切回 H.264，失败继续 JPEG。
+        match gpu.encode(job.pixels.clone(), job.quality.quality) {
+            Ok(hardware) => {
+                tracing::info!("hardware encoder recovered; returning to H.264");
+                selected.send_replace(Codec::H264);
+                Some(hardware)
+            }
+            Err(_) => None,
         }
     } else {
         None

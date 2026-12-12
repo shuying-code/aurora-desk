@@ -81,6 +81,8 @@ cargo fmt --all -- --check
 
 桌面 host 与原生客户端会在可执行文件旁或系统 PATH 中查找 FFmpeg。也可以在各端分别设置 AURORA_FFMPEG 为 FFmpeg 的绝对路径。设置 AURORA_FFMPEG=off 可强制使用 JPEG，适合对照测试或驱动兼容性排查。
 
+H.264 码率上限默认 27 Mbps（为 30 Mbps 上行预留 TLS/WebSocket 余量），可在被控端用 AURORA_H264_MAX_BITRATE（单位 bit/s）随带宽调整。
+
 两端共用同一套 GPU 枚举与自适应逻辑（`aurora-video`）：启动时先列出本机全部 GPU（Windows 走 DXGI、Linux 走 `/sys/class/drm`、macOS 为 VideoToolbox 单设备），随后按枚举结果调整硬件编解码探测顺序——主显示器所在显卡的厂商后端排在最前，其余厂商后端作为回退，Media Foundation 与 ARM/嵌入式路径保留在最后。多显卡场景下还会尽量把 FFmpeg 绑定到具体的适配器（如 `h264_amf -device N`，仅在当前 FFmpeg 支持该参数时启用），避免误选虚拟显示驱动或无驱动的适配器。
 
 被控端启动时打印 GPU 列表到日志；`aurora-client host --list-gpus` 可直接输出检测到的 GPU 与最终的 H.264 编解码适配计划。控制端启动时同样记录 GPU 列表，解码器按枚举到的厂商调整顺序。

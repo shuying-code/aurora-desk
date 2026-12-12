@@ -180,16 +180,23 @@
   }
 
   async function sendCommand(command, successMessage) {
-    const response = await api("/api/command", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(command),
-    });
-    if (!response.ok) {
-      const detail = await response.text();
-      throw new Error(detail || `请求失败（HTTP ${response.status}）`);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 2500);
+    try {
+      const response = await api("/api/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(command),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(detail || `请求失败（HTTP ${response.status}）`);
+      }
+      if (successMessage) toast(successMessage, "success");
+    } finally {
+      window.clearTimeout(timeoutId);
     }
-    if (successMessage) toast(successMessage, "success");
   }
 
   function quietCommand(command) {
@@ -208,13 +215,17 @@
   }
 
   async function flushInput() {
+    if (state.inputSending) return;
     state.inputSending = true;
-    while (state.inputQueue.length && !state.quitting) {
-      try {
-        await sendCommand(state.inputQueue.shift());
-      } catch (_) {}
+    try {
+      while (state.inputQueue.length && !state.quitting) {
+        try {
+          await sendCommand(state.inputQueue.shift());
+        } catch (_) {}
+      }
+    } finally {
+      state.inputSending = false;
     }
-    state.inputSending = false;
   }
 
   async function waitForProcessExit() {

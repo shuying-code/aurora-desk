@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 #[cfg(not(target_os = "android"))]
 use aurora_host::{HostConfig, HostSession, HostStatus};
@@ -189,6 +192,7 @@ pub struct AuroraApp {
     last_modifiers: egui::Modifiers,
     last_pointer_sent: Option<(u32, f64, f64)>,
     pressed_mouse: [bool; 3],
+    held_keys: HashSet<egui::Key>,
     file_window_open: bool,
     file_upload_path: String,
     file_offers: Vec<FileOfferView>,
@@ -272,6 +276,7 @@ impl AuroraApp {
             last_modifiers: egui::Modifiers::default(),
             last_pointer_sent: None,
             pressed_mouse: [false; 3],
+            held_keys: HashSet::new(),
             file_window_open: false,
             file_upload_path: String::new(),
             file_offers: Vec::new(),
@@ -557,6 +562,7 @@ impl AuroraApp {
                         self.route = None;
                         self.last_pointer_sent = None;
                         self.pressed_mouse = [false; 3];
+                        self.held_keys.clear();
                         self.last_modifiers = egui::Modifiers::default();
                         self.remote.remote_monitors = monitors.clone();
                         if let Some(first) = monitors.first() {
@@ -846,12 +852,16 @@ impl AuroraApp {
         };
         let modifiers = ctx.input(|input| input.modifiers);
         let modifier_events = modifier_events(self.last_modifiers, modifiers);
-        self.last_modifiers = modifiers;
-        if !ctx.wants_keyboard_input() {
-            for event in modifier_events {
+        // A local text field can grab the keyboard between the press and the
+        // release of a modifier; dropping that release would leave Ctrl/Shift/
+        // Alt stuck down on the host. Releases therefore always pass through.
+        let wants_local_keyboard = ctx.wants_keyboard_input();
+        for event in modifier_events {
+            if !wants_local_keyboard || matches!(event, KeyEvent::Up { .. }) {
                 self.send_key(event);
             }
         }
+        self.last_modifiers = modifiers;
 
         let (pointer, scroll, mouse_events) = ctx.input(|input| {
             let mouse_events = input
@@ -895,16 +905,94 @@ impl AuroraApp {
                 false if self.pressed_mouse[index] => MouseEventKind::Up,
                 _ => continue,
             };
-            let (x, y) = normalize(pos);
-            if self.try_command(ControllerCommand::MouseButtonAt {
-                monitor_id: monitor.id,
-                x,
-                y,
-                button,
-                action,
-            }) {
-                self.last_pointer_sent = Some((monitor.id, x, y));
-                self.pressed_mouse[index] = pressed;
+            if contains(pos) {
+                let (x, y) = normalize(pos);
+                if self.try_command(ControllerCommand::MouseButtonAt {
+                    monitor_id: monitor.id,
+                    x,
+                    y,
+                    button,
+                    action,
+                }) {
+                    self.last_pointer_sent = Some((monitor.id, x, y));
+                    self.pressed_mouse[index] = pressed;
+                }
+            } else if !pressed {
+                // A release outside the picture must not yank the remote
+                // cursor onto the image edge; release in place instead.
+                if self.try_command(ControllerCommand::MouseButton { button, action }) {
+                    self.pressed_mouse[index] = false;
+                }
+            }
+        }
+        // Self-healing: egui keeps the authoritative button state. A pointer
+        // grab that ends outside the window emits PointerGone without a
+        // release event, and the command queue can drop individual events;
+        // reconcile any mismatch instead of leaving the remote button stuck.
+        let (press_origin, buttons_down) = ctx.input(|input| {
+            (
+                input.pointer.press_origin(),
+                [
+                    input.pointer.button_down(egui::PointerButton::Primary),
+                    input.pointer.button_down(egui::PointerButton::Secondary),
+                    input.pointer.button_down(egui::PointerButton::Middle),
+                ],
+            )
+        });
+        for (index, down) in buttons_down.into_iter().enumerate() {
+            if down == self.pressed_mouse[index] {
+                continue;
+            }
+            let button = [MouseButton::Left, MouseButton::Right, MouseButton::Middle][index];
+            let action = if down {
+                MouseEventKind::Down
+            } else {
+                MouseEventKind::Up
+            };
+            if down {
+                // Only restore a missed press that actually started over the
+                // remote image; dragging in from a widget must not click.
+                let Some((x, y)) = press_origin.filter(|pos| contains(*pos)).map(normalize) else {
+                    continue;
+                };
+                if self.try_command(ControllerCommand::MouseButtonAt {
+                    monitor_id: monitor.id,
+                    x,
+                    y,
+                    button,
+                    action,
+                }) {
+                    self.last_pointer_sent = Some((monitor.id, x, y));
+                    self.pressed_mouse[index] = true;
+                }
+            } else if self.try_command(ControllerCommand::MouseButton { button, action }) {
+                self.pressed_mouse[index] = false;
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            // egui 0.31 clears the pointer position on PointerGone but keeps
+            // the button state and never synthesizes a release, so a button
+            // released outside the window can stay down forever. Ask Windows
+            // for the physical button state and release anything that is no
+            // longer actually pressed.
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+            const BUTTONS: [(i32, usize); 3] = [(0x01, 0), (0x02, 1), (0x04, 2)]; // VK_LBUTTON / VK_RBUTTON / VK_MBUTTON
+            for (vk, index) in BUTTONS {
+                if !self.pressed_mouse[index] {
+                    continue;
+                }
+                let physically_down = unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
+                if physically_down {
+                    continue;
+                }
+                if self.try_command(ControllerCommand::MouseButton {
+                    button: [MouseButton::Left, MouseButton::Right, MouseButton::Middle][index],
+                    action: MouseEventKind::Up,
+                }) {
+                    self.pressed_mouse[index] = false;
+                }
             }
         }
         if let Some((x, y)) = hovered {
@@ -930,36 +1018,45 @@ impl AuroraApp {
             }
         }
 
-        if pointer_in_image.is_some() && !ctx.wants_keyboard_input() {
-            let mut key_events = Vec::new();
-            ctx.input(|input| {
-                for event in &input.events {
-                    match event {
-                        egui::Event::Text(text)
-                            if !text.is_empty() && !shortcut_modifier_active(modifiers) =>
-                        {
-                            key_events.push(aurora_proto::KeyEvent::Text { text: text.clone() });
+        let wants_remote_keys = pointer_in_image.is_some() && !ctx.wants_keyboard_input();
+        let mut key_events = Vec::new();
+        ctx.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::Text(text)
+                        if !text.is_empty() && !shortcut_modifier_active(modifiers) =>
+                    {
+                        if wants_remote_keys {
+                            key_events.push(KeyEvent::Text { text: text.clone() });
                         }
-                        egui::Event::Key {
-                            key,
-                            pressed,
-                            repeat,
-                            ..
-                        } => {
-                            if *repeat {
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed,
+                        repeat,
+                        ..
+                    } => {
+                        if *repeat {
+                            continue;
+                        }
+                        if let Some(event) = key_event_from_key(*key, *pressed, modifiers) {
+                            if *pressed {
+                                if !wants_remote_keys {
+                                    continue;
+                                }
+                                self.held_keys.insert(*key);
+                            } else if !self.held_keys.remove(key) {
                                 continue;
                             }
-                            if let Some(event) = key_event_from_key(*key, *pressed, modifiers) {
-                                key_events.push(event);
-                            }
+                            key_events.push(event);
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
-            });
-            for event in key_events {
-                self.send_key(event);
             }
+        });
+        for event in key_events {
+            self.send_key(event);
         }
     }
 

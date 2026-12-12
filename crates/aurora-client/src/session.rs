@@ -554,7 +554,7 @@ async fn connect_once(
     let hello = ControlMessage::Hello {
         version: aurora_proto::PROTOCOL_VERSION,
         client_name: config.client_name.clone(),
-        client_os: std::env::consts::OS.into(),
+        client_os,
         app_version: env!("CARGO_PKG_VERSION").into(),
     };
     send_control(&mut session, &mut wire, &hello)
@@ -917,6 +917,17 @@ async fn connected_loop(
     send_control(&mut session, wire, &ControlMessage::RequestKeyframe)
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
+    // 解码器可用时主动请求 H.264：即使握手回落到 JPEG，也能在会话内
+    // 恢复硬件编码，避免 4K 原画长期走 JPEG 拥塞链路。
+    if ffmpeg.is_some() {
+        send_control(
+            &mut session,
+            wire,
+            &ControlMessage::SetVideoCodec(Codec::H264),
+        )
+        .await
+        .map_err(|err| Failure::Network(err.to_string()))?;
+    }
 
     let (decode_tx, decode_rx) = latest::channel();
     let (fallback_tx, mut fallback_rx) = tokio::sync::oneshot::channel();
@@ -930,6 +941,7 @@ async fn connected_loop(
             ffmpeg,
             h264: None,
             fallback: Some(fallback_tx),
+            h264_retry_at: None,
         },
     ));
     let mut fallback_pending = true;
@@ -2250,6 +2262,7 @@ struct NativeDecoder {
     ffmpeg: Option<std::path::PathBuf>,
     h264: Option<aurora_video::Decoder>,
     fallback: Option<tokio::sync::oneshot::Sender<()>>,
+    h264_retry_at: Option<Instant>,
 }
 
 impl NativeDecoder {
@@ -2270,19 +2283,27 @@ impl NativeDecoder {
                 decode_jpeg_rgba(&frame.data)?
             }
             Codec::H264 => {
-                if self.fallback.is_none() {
-                    return Err("已切换至 JPEG，正在等待新画面".into());
+                // 解码后端故障后按 10 秒节流重试：被控端编码器自愈回到
+                // H.264 时仍能恢复画面，而不是永远卡在 JPEG。
+                if let Some(at) = self.h264_retry_at {
+                    if Instant::now() < at {
+                        return Err("H.264 解码重试冷却中".into());
+                    }
                 }
                 let packet = Arc::new(std::mem::take(&mut frame.data));
                 let (width, height) = (frame.width, frame.height);
                 match self.decode_h264(width, height, packet) {
-                    Ok(rgba) => (rgba, width, height),
+                    Ok(rgba) => {
+                        self.h264_retry_at = None;
+                        (rgba, width, height)
+                    }
                     Err(error) => {
                         self.h264.take();
+                        self.h264_retry_at = Some(Instant::now() + Duration::from_secs(10));
                         if let Some(fallback) = self.fallback.take() {
                             let _ = fallback.send(());
                         }
-                        return Err(format!("H.264 硬件解码不可用，已请求 JPEG: {error}"));
+                        return Err(format!("H.264 硬件解码不可用: {error}"));
                     }
                 }
             }
