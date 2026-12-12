@@ -294,10 +294,22 @@ impl AuroraApp {
         let background = BackgroundRuntime::start(background_config.clone(), move || {
             repaint_ctx.request_repaint();
         });
+        let share_code = if settings.keep_share_session && !settings.share_code.is_empty() {
+            settings.share_code.clone()
+        } else {
+            generate_session_code()
+        };
+        let share_password = if settings.keep_share_session && !settings.share_password.is_empty() {
+            settings.share_password.clone()
+        } else {
+            generate_password()
+        };
+        #[cfg(not(target_os = "android"))]
+        let tray_repaint_ctx = cc.egui_ctx.clone();
         #[cfg(not(target_os = "android"))]
         let tray = settings
             .tray_enabled
-            .then(|| crate::tray::Tray::create())
+            .then(|| crate::tray::Tray::create(move || tray_repaint_ctx.request_repaint()))
             .flatten();
         let mut app = Self {
             runtime,
@@ -321,8 +333,8 @@ impl AuroraApp {
             window_fit_done: false,
             latency_samples: VecDeque::new(),
             latency_fps_clamped: false,
-            share_code: generate_session_code(),
-            share_password: generate_password(),
+            share_code,
+            share_password,
             share_running: false,
             share_message: "被控端正在启动，启动完成后把会话码和密码发给对方。".into(),
             #[cfg(not(target_os = "android"))]
@@ -364,6 +376,13 @@ impl AuroraApp {
             relay_health_retry_at: None,
             relay_health_attempt: 0,
         };
+        if app.settings.keep_share_session
+            && (app.settings.share_code.is_empty() || app.settings.share_password.is_empty())
+        {
+            app.settings.share_code = app.share_code.clone();
+            app.settings.share_password = app.share_password.clone();
+            app.schedule_save();
+        }
         if start_hidden {
             // Start as a background worker: minimal footprint and no taskbar
             // button. Minimized (not SW_HIDE) keeps egui's repaint loop alive
@@ -462,6 +481,54 @@ impl AuroraApp {
                 self.share_message = format!("无法启动被控端：{error}");
                 self.host_status = Some(HostStatus::Error(error.to_string()));
             }
+        }
+    }
+
+    fn set_keep_share_session(&mut self, keep: bool) {
+        self.settings.keep_share_session = keep;
+        if keep {
+            self.settings.share_code = self.share_code.clone();
+            self.settings.share_password = self.share_password.clone();
+            self.push_notice("会话码和密码将长期保持不变".into(), theme::success());
+        } else {
+            self.settings.share_code.clear();
+            self.settings.share_password.clear();
+            self.push_notice(
+                "会话码和密码将在下次生成或重启后更新".into(),
+                theme::text_low(),
+            );
+        }
+        self.save_settings_now();
+    }
+
+    fn regenerate_share_code(&mut self) -> bool {
+        if self.settings.keep_share_session {
+            self.push_notice(
+                "已勾选长期不变，请先取消勾选再重新生成".into(),
+                theme::warning(),
+            );
+            return false;
+        }
+        self.share_code = generate_session_code();
+        replace_secret(&mut self.share_password, generate_password());
+        self.settings.share_code.clear();
+        self.settings.share_password.clear();
+        self.share_message = "已生成新会话码，被控端仍在运行。".into();
+        true
+    }
+
+    fn share_credentials_keep_toggle(&mut self, ui: &mut egui::Ui) {
+        let mut keep = self.settings.keep_share_session;
+        let response = ui
+            .add(egui::Checkbox::new(
+                &mut keep,
+                RichText::new("长期不变").size(9.5).color(theme::text_low()),
+            ))
+            .on_hover_text(
+                "勾选后会话码和密码保存在本机并保持不变，重新生成按钮将不可用",
+            );
+        if response.changed() {
+            self.set_keep_share_session(keep);
         }
     }
 
@@ -1627,10 +1694,9 @@ impl AuroraApp {
             }
             crate::tray::TrayAction::ShareRegenerate => {
                 // 共享始终运行，重新生成会话码
-                self.share_code = generate_session_code();
-                replace_secret(&mut self.share_password, generate_password());
-                self.share_message = "已生成新会话码，被控端仍在运行。".into();
-                self.push_notice("托盘：已生成新会话码".into(), theme::accent());
+                if self.regenerate_share_code() {
+                    self.push_notice("托盘：已生成新会话码".into(), theme::accent());
+                }
             }
             crate::tray::TrayAction::Quit => {
                 self.show_native_window(ctx);
@@ -1660,9 +1726,7 @@ impl AuroraApp {
             }
             UiCommand::ShareRegenerate => {
                 // 共享始终运行，重新生成会话码
-                self.share_code = generate_session_code();
-                replace_secret(&mut self.share_password, generate_password());
-                self.share_message = "已生成新会话码，被控端仍在运行。".into();
+                self.regenerate_share_code();
             }
             UiCommand::Connect { code, password } => {
                 let code = code.trim().to_string();
@@ -2652,7 +2716,7 @@ impl AuroraApp {
         });
         ui.add_space(14.0);
         let chip_gap = 12.0;
-        let chip_width = ((ui.available_width() - chip_gap * 2.0) / 3.0).max(160.0);
+        let chip_width = ((ui.available_width() - chip_gap * 2.0) / 3.0).max(120.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = chip_gap;
             widgets::capability_chip(
@@ -2736,8 +2800,13 @@ impl AuroraApp {
                                 ui.add_space(2.0);
                                 ui.vertical(|ui| {
                                     ui.label(RichText::new("本次会话").size(15.0).strong());
+                                    let share_subtitle = if self.settings.keep_share_session {
+                                        "会话码和密码长期保存，重新打开保持不变"
+                                    } else {
+                                        "会话码和密码只对本次共享有效"
+                                    };
                                     ui.label(
-                                        RichText::new("会话码和密码只对本次共享有效")
+                                        RichText::new(share_subtitle)
                                             .size(10.5)
                                             .color(theme::text_low()),
                                     );
@@ -2825,6 +2894,7 @@ impl AuroraApp {
                             ui.add_space(13.0);
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
+                                self.share_credentials_keep_toggle(ui);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
                                         .on_hover_text("复制会话码与密码")
@@ -2855,7 +2925,9 @@ impl AuroraApp {
                             ui.add_space(18.0);
                             ui.horizontal(|ui| {
                                 let available = ui.available_width();
-                                let primary_width = available * 0.62;
+                                let button_gap = 2.0;
+                                ui.spacing_mut().item_spacing.x = button_gap;
+                                let primary_width = (available - button_gap) * 0.62;
                                 // 被控端始终运行，显示运行状态
                                 let status_label = match &self.host_status {
                                     Some(HostStatus::Connected { peer }) => format!("主控端 {peer} 已连接"),
@@ -2871,34 +2943,38 @@ impl AuroraApp {
                                     false,
                                 )
                                 .clicked();
-                                ui.add_space(2.0);
-                                if widgets::secondary_button(
+                                let secondary_width =
+                                    (available - primary_width - button_gap).max(80.0);
+                                let can_regenerate = !self.settings.keep_share_session;
+                                if widgets::secondary_button_enabled(
                                     ui,
                                     "重新生成",
-                                    ui.available_width(),
+                                    secondary_width,
                                     42.0,
+                                    can_regenerate,
                                 )
+                                .on_hover_text(if can_regenerate {
+                                    "生成一组新的会话码和密码"
+                                } else {
+                                    "已勾选长期不变，取消勾选后才能重新生成"
+                                })
                                 .clicked()
                                 {
-                                    // 共享始终运行，重新生成只需更新会话码
-                                    self.share_code = generate_session_code();
-                                    replace_secret(
-                                        &mut self.share_password,
-                                        generate_password(),
-                                    );
-                                    self.share_message =
-                                        "已生成新会话码，被控端仍在运行。".into();
+                                    self.regenerate_share_code();
                                 }
                             });
                             ui.add_space(14.0);
                             paint_path_visual(ui, self.share_running);
                             ui.add_space(8.0);
+                            let keep_hint = if self.settings.keep_share_session {
+                                "已启用长期不变；取消勾选后才能重新生成会话码和密码。"
+                            } else {
+                                "被控端始终运行。重新生成会话码后，已连接的主控端会被断开。"
+                            };
                             ui.label(
-                                RichText::new(
-                                    "被控端始终运行。重新生成会话码后，已连接的主控端会被断开。",
-                                )
-                                .size(9.5)
-                                .color(theme::text_disabled()),
+                                RichText::new(keep_hint)
+                                    .size(9.5)
+                                    .color(theme::text_disabled()),
                             );
                         });
                     },
@@ -2926,12 +3002,15 @@ impl AuroraApp {
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         icons::icon(ui, icons::Icon::Info, 13.0, theme::warning());
-                        ui.label(
-                            RichText::new(
-                                "Aurora Desk 启动后始终处于被控状态，主控端可随时连接。任务栏与系统通知可能被对方看到，请先整理桌面。",
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Aurora Desk 启动后始终处于被控状态，主控端可随时连接。任务栏与系统通知可能被对方看到，请先整理桌面。",
+                                )
+                                .size(9.5)
+                                .color(theme::warning()),
                             )
-                            .size(9.5)
-                            .color(theme::warning()),
+                            .wrap(),
                         );
                     });
                 });
@@ -3005,9 +3084,6 @@ impl AuroraApp {
                         .size(11.5)
                         .color(theme::text_low()),
                 );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                security_badge(ui);
             });
         });
     }
@@ -3197,8 +3273,13 @@ impl AuroraApp {
                 ui.add_space(2.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new("本次会话").size(15.0).strong());
+                    let share_subtitle = if self.settings.keep_share_session {
+                        "会话码和密码长期保存，重新打开保持不变"
+                    } else {
+                        "会话码和密码只对本次共享有效"
+                    };
                     ui.label(
-                        RichText::new("会话码和密码只对本次共享有效")
+                        RichText::new(share_subtitle)
                             .size(10.5)
                             .color(theme::text_low()),
                     );
@@ -3278,6 +3359,7 @@ impl AuroraApp {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
+                self.share_credentials_keep_toggle(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
                         .on_hover_text("复制会话码与密码")
@@ -3307,7 +3389,9 @@ impl AuroraApp {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let available = ui.available_width();
-                let primary_width = available * 0.62;
+                let button_gap = 2.0;
+                ui.spacing_mut().item_spacing.x = button_gap;
+                let primary_width = (available - button_gap) * 0.62;
                 let status_label = match &self.host_status {
                     Some(HostStatus::Connected { peer }) => format!("主控端 {peer} 已连接"),
                     Some(HostStatus::Starting) => "被控端启动中…".into(),
@@ -3315,24 +3399,37 @@ impl AuroraApp {
                     _ => "被控端运行中".into(),
                 };
                 widgets::primary_button(ui, &status_label, primary_width, 42.0, false).clicked();
-                ui.add_space(2.0);
-                if widgets::secondary_button(ui, "重新生成", ui.available_width(), 42.0)
-                    .clicked()
+                let secondary_width = (available - primary_width - button_gap).max(80.0);
+                let can_regenerate = !self.settings.keep_share_session;
+                if widgets::secondary_button_enabled(
+                    ui,
+                    "重新生成",
+                    secondary_width,
+                    42.0,
+                    can_regenerate,
+                )
+                .on_hover_text(if can_regenerate {
+                    "生成一组新的会话码和密码"
+                } else {
+                    "已勾选长期不变，取消勾选后才能重新生成"
+                })
+                .clicked()
                 {
-                    self.share_code = generate_session_code();
-                    replace_secret(&mut self.share_password, generate_password());
-                    self.share_message = "已生成新会话码，被控端仍在运行。".into();
+                    self.regenerate_share_code();
                 }
             });
             ui.add_space(10.0);
             paint_path_visual(ui, self.share_running);
             ui.add_space(6.0);
+            let keep_hint = if self.settings.keep_share_session {
+                "已启用长期不变；取消勾选后才能重新生成会话码和密码。"
+            } else {
+                "被控端始终运行。重新生成会话码后，已连接的主控端会被断开。"
+            };
             ui.label(
-                RichText::new(
-                    "被控端始终运行。重新生成会话码后，已连接的主控端会被断开。",
-                )
-                .size(9.5)
-                .color(theme::text_disabled()),
+                RichText::new(keep_hint)
+                    .size(9.5)
+                    .color(theme::text_disabled()),
             );
         });
     }
@@ -3360,12 +3457,15 @@ impl AuroraApp {
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     icons::icon(ui, icons::Icon::Info, 13.0, theme::warning());
-                    ui.label(
-                        RichText::new(
-                            "Aurora Desk 启动后始终处于被控状态，主控端可随时连接。任务栏与系统通知可能被对方看到，请先整理桌面。",
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Aurora Desk 启动后始终处于被控状态，主控端可随时连接。任务栏与系统通知可能被对方看到，请先整理桌面。",
+                            )
+                            .size(9.5)
+                            .color(theme::warning()),
                         )
-                        .size(9.5)
-                        .color(theme::warning()),
+                        .wrap(),
                     );
                 });
             });
@@ -3572,13 +3672,7 @@ impl AuroraApp {
                             .clicked()
                             {
                                 // 共享始终运行，重新生成只需更新会话码
-                                self.share_code = generate_session_code();
-                                replace_secret(
-                                    &mut self.share_password,
-                                    generate_password(),
-                                );
-                                self.share_message =
-                                    "已生成新会话码，被控端仍在运行。".into();
+                                self.regenerate_share_code();
                             }
                         });
                         ui.add_space(14.0);
@@ -5052,9 +5146,7 @@ impl AuroraApp {
                         }
                         if ui.button("重新生成").clicked() {
                             // 共享始终运行，仅更新会话码
-                            self.share_code = generate_session_code();
-                            replace_secret(&mut self.share_password, generate_password());
-                            self.share_message = "已生成新会话码，被控端仍在运行。".into();
+                            self.regenerate_share_code();
                         }
                     });
                 });

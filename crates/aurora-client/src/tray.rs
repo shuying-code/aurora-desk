@@ -4,8 +4,11 @@
 //! quit) so the app remains controllable while its native window is hidden
 //! in the background.
 
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem, MenuId},
+    menu::{Menu, MenuEvent, MenuItem},
     Icon, TrayIcon, TrayIconBuilder,
 };
 
@@ -20,21 +23,18 @@ pub enum TrayAction {
     Quit,
 }
 
-/// Thin wrapper over [tray_icon] that polls [MenuEvent::receiver] directly
-/// so every menu click is delivered without relying on the deprecated global
-/// handler.
+/// Thin wrapper over [tray_icon]. Menu events are forwarded through the
+/// platform callback into a process-local channel so the egui event loop can
+/// consume them without polling the global menu channel. [MenuEvent]'s
+/// handler is process-global, so only one [Tray] should exist per process.
 pub struct Tray {
     _icon: Option<TrayIcon>,
     _menu: Option<Menu>,
-    show_id: MenuId,
-    hide_id: MenuId,
-    share_id: MenuId,
-    share_new_id: MenuId,
-    quit_id: MenuId,
+    events: Receiver<TrayAction>,
 }
 
 impl Tray {
-    pub fn create() -> Option<Self> {
+    pub fn create(repaint: impl Fn() + Send + Sync + 'static) -> Option<Self> {
         let menu = Menu::new();
         let show = MenuItem::new("显示 Aurora Desk", true, None);
         let hide = MenuItem::new("隐藏窗口", true, None);
@@ -51,39 +51,48 @@ impl Tray {
             .with_icon(icon)
             .build()
             .ok()?;
+        let show_id = show.id().clone();
+        let hide_id = hide.id().clone();
+        let share_id = share.id().clone();
+        let share_new_id = share_new.id().clone();
+        let quit_id = quit.id().clone();
+        let (event_tx, event_rx) = mpsc::channel();
+        let event_tx = Arc::new(Mutex::new(event_tx));
+        let repaint = Arc::new(repaint);
+        // The native menu runs its own modal loop, after which winit may stay
+        // idle. Wake egui explicitly so queued actions are handled promptly.
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            log::debug!("tray menu event: {}", event.id.0);
+            let action = if event.id == show_id {
+                Some(TrayAction::ShowWindow)
+            } else if event.id == hide_id {
+                Some(TrayAction::HideWindow)
+            } else if event.id == share_id {
+                Some(TrayAction::ShareStart)
+            } else if event.id == share_new_id {
+                Some(TrayAction::ShareRegenerate)
+            } else if event.id == quit_id {
+                Some(TrayAction::Quit)
+            } else {
+                None
+            };
+            if let Some(action) = action {
+                if let Ok(tx) = event_tx.lock() {
+                    let _ = tx.send(action);
+                }
+                repaint();
+            }
+        }));
         Some(Self {
             _icon: Some(tray),
             _menu: Some(menu),
-            show_id: show.id().clone(),
-            hide_id: hide.id().clone(),
-            share_id: share.id().clone(),
-            share_new_id: share_new.id().clone(),
-            quit_id: quit.id().clone(),
+            events: event_rx,
         })
     }
 
-    /// Drain all pending menu events and return the first recognised action,
-    /// or `None` when the queue is empty.
+    /// Return the next pending tray action, or `None` when the queue is empty.
     pub fn try_recv(&self) -> Option<TrayAction> {
-        loop {
-            match MenuEvent::receiver().try_recv() {
-                Ok(event) => {
-                    if event.id == self.show_id {
-                        return Some(TrayAction::ShowWindow);
-                    } else if event.id == self.hide_id {
-                        return Some(TrayAction::HideWindow);
-                    } else if event.id == self.share_id {
-                        return Some(TrayAction::ShareStart);
-                    } else if event.id == self.share_new_id {
-                        return Some(TrayAction::ShareRegenerate);
-                    } else if event.id == self.quit_id {
-                        return Some(TrayAction::Quit);
-                    }
-                    // Unknown id — keep draining.
-                }
-                Err(_) => return None,
-            }
-        }
+        self.events.try_recv().ok()
     }
 }
 

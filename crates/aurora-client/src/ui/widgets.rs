@@ -192,13 +192,30 @@ pub fn text_input(
 }
 
 pub fn secondary_button(ui: &mut Ui, text: &str, width: f32, height: f32) -> Response {
+    secondary_button_enabled(ui, text, width, height, true)
+}
+
+pub fn secondary_button_enabled(
+    ui: &mut Ui,
+    text: &str,
+    width: f32,
+    height: f32,
+    enabled: bool,
+) -> Response {
     let width = if width <= 0.0 {
         ui.available_width()
     } else {
         width
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width.max(80.0), height), Sense::click());
-    let hovered = response.hovered();
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width.max(80.0), height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && response.hovered();
     ui.painter().rect_filled(
         rect,
         theme::radius_sm() as f32,
@@ -219,9 +236,17 @@ pub fn secondary_button(ui: &mut Ui, text: &str, width: f32, height: f32) -> Res
         egui::Align2::CENTER_CENTER,
         text,
         FontId::proportional(12.5),
-        theme::text_hi(),
+        if enabled {
+            theme::text_hi()
+        } else {
+            theme::text_disabled()
+        },
     );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 pub fn danger_button(ui: &mut Ui, text: &str, width: f32, height: f32) -> Response {
@@ -288,13 +313,14 @@ pub fn icon_text_button(ui: &mut Ui, icon: Icon, text: &str, height: f32) -> Res
 }
 
 pub fn capability_chip(ui: &mut Ui, icon: Icon, title: &str, detail: &str, width: f32) {
+    let horizontal_padding = 24.0;
     let frame = egui::Frame::new()
         .fill(theme::glass_fill(false))
         .stroke(Stroke::new(1.0_f32, theme::glass_stroke_soft()))
         .corner_radius(theme::radius_md())
         .inner_margin(Margin::symmetric(12, 7));
     frame.show(ui, |ui| {
-        ui.set_width(width.max(120.0));
+        ui.set_width((width - horizontal_padding).max(96.0));
         ui.horizontal(|ui| {
             let (icon_rect, _) = ui.allocate_exact_size(vec2(23.0, 23.0), Sense::hover());
             ui.painter().rect_filled(

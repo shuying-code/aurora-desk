@@ -74,6 +74,15 @@ pub struct Settings {
     pub relay_url: String,
     /// Empty disables the optional UDP P2P data plane.
     pub p2p_server: String,
+    /// Keep the current share code and password across client restarts.
+    #[serde(default)]
+    pub keep_share_session: bool,
+    /// Stored locally only while `keep_share_session` is enabled.
+    #[serde(default)]
+    pub share_code: String,
+    /// Stored locally only while `keep_share_session` is enabled.
+    #[serde(default)]
+    pub share_password: String,
     pub display_name: String,
     pub quality: u8,
     pub max_width: u32,
@@ -113,6 +122,9 @@ impl Default for Settings {
         Self {
             relay_url: String::new(),
             p2p_server: String::new(),
+            keep_share_session: false,
+            share_code: String::new(),
+            share_password: String::new(),
             display_name: default_device_name(),
             quality: ORIGINAL_QUALITY,
             max_width: ORIGINAL_MAX_WIDTH,
@@ -189,6 +201,10 @@ impl Settings {
         self.allow_clipboard_image = true;
         self.allow_file_transfer = true;
         self.relay_url = self.relay_url.trim().to_string();
+        if !self.keep_share_session {
+            self.share_code.clear();
+            self.share_password.clear();
+        }
         if self.display_name.trim().is_empty() {
             self.display_name = default_device_name();
         }
@@ -398,5 +414,31 @@ mod tests {
         assert_eq!(settings.quality, ORIGINAL_QUALITY);
         assert_eq!(settings.max_width, ORIGINAL_MAX_WIDTH);
         assert!((MIN_TARGET_FPS..=MAX_TARGET_FPS).contains(&settings.target_fps));
+    }
+
+    #[test]
+    fn persistent_share_session_defaults_off_and_roundtrips() {
+        let settings = Settings::default();
+        assert!(!settings.keep_share_session);
+        assert!(settings.share_code.is_empty());
+        assert!(settings.share_password.is_empty());
+
+        let settings: Settings = serde_json::from_str(
+            r#"{"keep_share_session":true,"share_code":"ABC-DEF-GHJ","share_password":"Abcdef1234567890"}"#,
+        )
+        .unwrap();
+        assert!(settings.keep_share_session);
+        assert_eq!(settings.share_code, "ABC-DEF-GHJ");
+        assert_eq!(settings.share_password, "Abcdef1234567890");
+
+        let mut settings = settings;
+        settings.clamp();
+        assert_eq!(settings.share_code, "ABC-DEF-GHJ");
+        assert_eq!(settings.share_password, "Abcdef1234567890");
+
+        settings.keep_share_session = false;
+        settings.clamp();
+        assert!(settings.share_code.is_empty());
+        assert!(settings.share_password.is_empty());
     }
 }
