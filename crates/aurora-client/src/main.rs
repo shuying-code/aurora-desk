@@ -10,6 +10,15 @@ fn main() {
     attach_parent_console();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 被控端在普通权限下按需提权的输入助手进程。
+    #[cfg(windows)]
+    if let Some((port, token)) = input_helper_request(&args) {
+        if let Err(err) = aurora_host::elevated::run_input_helper(port, &token) {
+            eprintln!("aurora-desk input helper failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     match args.first().map(String::as_str) {
         Some("host") => cli::run_host(args[1..].to_vec()),
         Some("probe") => cli::run_probe(args[1..].to_vec()),
@@ -20,6 +29,24 @@ fn main() {
             }
         }
     }
+}
+
+/// 解析 `--input-helper-port <端口> --input-helper-token <令牌>`，识别被
+/// UAC 提升后重新启动的本进程。
+#[cfg(windows)]
+fn input_helper_request(args: &[String]) -> Option<(u16, String)> {
+    let port = args
+        .iter()
+        .position(|arg| arg == "--input-helper-port")
+        .and_then(|index| args.get(index + 1))?
+        .parse::<u16>()
+        .ok()?;
+    let token = args
+        .iter()
+        .position(|arg| arg == "--input-helper-token")
+        .and_then(|index| args.get(index + 1))?
+        .clone();
+    Some((port, token))
 }
 
 /// 把进程挂到启动它的终端上，并让 stdout/stderr 指向该控制台。

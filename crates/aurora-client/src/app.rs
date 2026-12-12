@@ -431,6 +431,7 @@ impl AuroraApp {
             max_width: self.settings.max_width,
             target_fps: self.settings.target_fps,
             allow_input: self.settings.allow_input,
+            elevate_input: self.settings.elevate_input,
             allow_clipboard: self.settings.allow_clipboard_text
                 || self.settings.allow_clipboard_image,
             record_dir: None,
@@ -2462,6 +2463,20 @@ impl AuroraApp {
             self.remote_session_page(ui, ctx);
             return;
         }
+        // 常规窗口使用一屏可见、四周留白的双栏布局；窄窗口/小屏退回
+        // 单栏纵向布局（内容较多时允许整体滚动）。
+        #[cfg(not(target_os = "android"))]
+        {
+            if ui.available_width() >= 940.0 && ui.available_height() >= 580.0 {
+                self.connect_page_wide(ui);
+                return;
+            }
+        }
+        self.connect_page_column(ui);
+    }
+
+    /// 窄窗口回退布局。卡片内容与双栏版 `connect_page_wide` 需要同步维护。
+    fn connect_page_column(&mut self, ui: &mut egui::Ui) {
         ui.add_space(2.0);
         widgets::section_label(ui, "SECURE ACCESS · 安全接入");
         ui.add_space(6.0);
@@ -2921,6 +2936,439 @@ impl AuroraApp {
                     });
                 });
         }
+    }
+
+    /// 宽窗口「连接远程」双栏布局：左栏远程接入、右栏本机共享，一屏展示
+    /// 且四周留白。内容与 `connect_page_column` 的对应卡片保持同步。
+    #[cfg(not(target_os = "android"))]
+    fn connect_page_wide(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 18,
+                right: 18,
+                top: 6,
+                bottom: 12,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                Self::connect_page_compact_header(ui);
+                ui.add_space(12.0);
+                let gap = 18.0;
+                let total = (ui.available_width() - gap).max(0.0);
+                let left_w = (total * 0.555).max(430.0);
+                let right_w = (total - left_w).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 452.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(left_w);
+                            self.connect_card_wide(ui);
+                            ui.add_space(12.0);
+                            self.connect_capability_chips_wide(ui);
+                        },
+                    );
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, 452.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(right_w);
+                            self.share_card_wide(ui);
+                            ui.add_space(12.0);
+                            Self::share_warning_box(ui);
+                        },
+                    );
+                });
+                if !self.notices.is_empty() {
+                    ui.add_space(10.0);
+                    self.notice_list(ui);
+                }
+            });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn connect_page_compact_header(ui: &mut egui::Ui) {
+        widgets::section_label(ui, "AURORA ACCESS · 安全接入");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("连接远程")
+                        .size(24.0)
+                        .strong()
+                        .color(theme::text_hi()),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("输入会话码与密码建立端到端加密直连，本机共享随时待命。")
+                        .size(11.5)
+                        .color(theme::text_low()),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                security_badge(ui);
+            });
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn connect_card_wide(&mut self, ui: &mut egui::Ui) {
+        let busy = matches!(
+            self.status,
+            ControllerStatus::Connecting
+                | ControllerStatus::WaitingPeer
+                | ControllerStatus::Authenticating
+                | ControllerStatus::Reconnecting { .. }
+        );
+        glass::panel(ui, false, |ui| {
+            ui.set_min_height(320.0);
+            ui.horizontal(|ui| {
+                widgets::step_badge(ui, "01");
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("会话接入").size(15.0).strong());
+                    ui.label(
+                        RichText::new("会话码由被控端生成，密码不经过中继")
+                            .size(10.5)
+                            .color(theme::text_low()),
+                    );
+                });
+            });
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("会话码").size(11.5).color(theme::text_mid()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("会话码 + 密码可直接粘贴 · Ctrl+V")
+                            .size(8.5)
+                            .color(theme::text_disabled()),
+                    );
+                });
+            });
+            ui.add_space(5.0);
+            let input_width = ui.available_width();
+            let code_response = widgets::text_input(
+                ui,
+                &mut self.code_input,
+                "ABC-DEF-GHJ",
+                input_width,
+                FontId::monospace(21.0),
+                false,
+            );
+            if code_response.changed()
+                && ui.input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Paste(_)))
+                })
+            {
+                if let Some((code, password)) = parse_share_pair(&self.code_input) {
+                    replace_secret(&mut self.password_input, password);
+                    self.code_input = code;
+                    self.connect_error = None;
+                    self.push_notice("已自动识别会话码与密码".into(), theme::success());
+                }
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(if self.show_password {
+                                    "隐藏"
+                                } else {
+                                    "显示"
+                                })
+                                .size(9.5)
+                                .color(theme::text_low()),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.show_password = !self.show_password;
+                    }
+                    icons::icon(ui, icons::Icon::Eye, 13.0, theme::text_low());
+                });
+            });
+            ui.add_space(5.0);
+            widgets::text_input(
+                ui,
+                &mut self.password_input,
+                "至少 12 位，由对方提供",
+                input_width,
+                FontId::monospace(17.0),
+                !self.show_password,
+            );
+            ui.add_space(12.0);
+            let can_connect = !busy;
+            let label = if busy {
+                "正在建立安全连接…"
+            } else {
+                "建立安全连接"
+            };
+            let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if widgets::primary_button(ui, label, 0.0, 42.0, can_connect).clicked()
+                || (enter_pressed && can_connect)
+            {
+                self.connect();
+            }
+            if let Some(error) = &self.connect_error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(error).size(11.0).color(theme::danger()));
+            }
+            if busy {
+                ui.add_space(6.0);
+                if widgets::danger_button(ui, "退出连接", ui.available_width(), 34.0).clicked() {
+                    self.disconnect();
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                icons::icon(ui, icons::Icon::Lock, 12.0, theme::success());
+                ui.label(
+                    RichText::new("密码仅用于本地密钥派生，不会发送到中继。")
+                        .size(10.0)
+                        .color(theme::text_low()),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for (index, text) in ["端到端加密", "P2P 优先", "多显示器"].iter().enumerate() {
+                    if index > 0 {
+                        ui.label(
+                            RichText::new("·").size(9.0).color(theme::text_disabled()),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(*text).size(9.0).color(theme::text_disabled()),
+                    );
+                }
+            });
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn connect_capability_chips_wide(&mut self, ui: &mut egui::Ui) {
+        let chip_gap = 12.0;
+        let chip_width = ((ui.available_width() - chip_gap * 2.0) / 3.0).max(140.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = chip_gap;
+            widgets::capability_chip(
+                ui,
+                icons::Icon::Lock,
+                "端到端私密通道",
+                "Noise XX · ChaCha20-Poly1305",
+                chip_width,
+            );
+            widgets::capability_chip(
+                ui,
+                icons::Icon::Network,
+                "直连优先",
+                "P2P 可用时自动绕过中继",
+                chip_width,
+            );
+            widgets::capability_chip(
+                ui,
+                icons::Icon::Spark,
+                match self.settings.ui_skin {
+                    UiSkin::StarMist => "星雾玻璃界面",
+                    UiSkin::FrostGlass => "霜镜科技界面",
+                },
+                match self.settings.ui_skin {
+                    UiSkin::StarMist => "可切换云母与纯色回退",
+                    UiSkin::FrostGlass => "透明磨砂 · 精密网格 · 可切回星雾",
+                },
+                chip_width,
+            );
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn share_card_wide(&mut self, ui: &mut egui::Ui) {
+        glass::panel(ui, false, |ui| {
+            ui.set_min_height(340.0);
+            ui.horizontal(|ui| {
+                widgets::step_badge(ui, "02");
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("本次会话").size(15.0).strong());
+                    ui.label(
+                        RichText::new("会话码和密码只对本次共享有效")
+                            .size(10.5)
+                            .color(theme::text_low()),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (color, text) = {
+                        let connected =
+                            matches!(self.host_status, Some(HostStatus::Connected { .. }));
+                        if connected {
+                            (theme::success(), "正在被控")
+                        } else {
+                            (theme::success(), "被控端运行中")
+                        }
+                    };
+                    widgets::pill(ui, text, color, true);
+                });
+            });
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("会话码").size(11.5).color(theme::text_mid()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
+                        .on_hover_text("复制会话码与密码")
+                        .clicked()
+                    {
+                        self.copy_share_pair(ui.ctx());
+                    }
+                    ui.label(
+                        RichText::new("SHARE THIS CODE")
+                            .size(8.5)
+                            .color(theme::text_disabled()),
+                    );
+                });
+            });
+            ui.add_space(5.0);
+            let groups = code_groups(&self.share_code);
+            let code_gap = 10.0;
+            let block_w = ((ui.available_width() - code_gap * 2.0) / 3.0).max(80.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = code_gap;
+                for group in groups.iter() {
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::new(block_w, 54.0), Sense::click());
+                    if response
+                        .on_hover_text("点击复制会话码与密码")
+                        .clicked()
+                    {
+                        self.copy_share_pair(ui.ctx());
+                    }
+                    ui.painter()
+                        .rect_filled(rect, 12.0, theme::input_fill());
+                    ui.painter().rect_stroke(
+                        rect,
+                        12.0,
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                theme::success().r(),
+                                theme::success().g(),
+                                theme::success().b(),
+                                55,
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        group,
+                        FontId::monospace(21.0),
+                        theme::accent_ice(),
+                    );
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
+                        .on_hover_text("复制会话码与密码")
+                        .clicked()
+                    {
+                        self.copy_share_pair(ui.ctx());
+                    }
+                    if widgets::icon_button(ui, icons::Icon::Eye, 28.0)
+                        .on_hover_text("显示 / 隐藏密码")
+                        .clicked()
+                    {
+                        self.show_share_password = !self.show_share_password;
+                    }
+                    let masked = self.mask_secrets || !self.show_share_password;
+                    let display = if masked {
+                        "••••••••••••".to_string()
+                    } else {
+                        self.share_password.clone()
+                    };
+                    ui.label(
+                        RichText::new(display)
+                            .font(FontId::monospace(17.0))
+                            .color(theme::text_hi()),
+                    );
+                });
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let available = ui.available_width();
+                let primary_width = available * 0.62;
+                let status_label = match &self.host_status {
+                    Some(HostStatus::Connected { peer }) => format!("主控端 {peer} 已连接"),
+                    Some(HostStatus::Starting) => "被控端启动中…".into(),
+                    Some(HostStatus::WaitingPeer { .. }) => "等待主控端连接…".into(),
+                    _ => "被控端运行中".into(),
+                };
+                widgets::primary_button(ui, &status_label, primary_width, 42.0, false).clicked();
+                ui.add_space(2.0);
+                if widgets::secondary_button(ui, "重新生成", ui.available_width(), 42.0)
+                    .clicked()
+                {
+                    self.share_code = generate_session_code();
+                    replace_secret(&mut self.share_password, generate_password());
+                    self.share_message = "已生成新会话码，被控端仍在运行。".into();
+                }
+            });
+            ui.add_space(10.0);
+            paint_path_visual(ui, self.share_running);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "被控端始终运行。重新生成会话码后，已连接的主控端会被断开。",
+                )
+                .size(9.5)
+                .color(theme::text_disabled()),
+            );
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn share_warning_box(ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(
+                theme::warning().r(),
+                theme::warning().g(),
+                theme::warning().b(),
+                14,
+            ))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(
+                    theme::warning().r(),
+                    theme::warning().g(),
+                    theme::warning().b(),
+                    34,
+                ),
+            ))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(11, 9))
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    icons::icon(ui, icons::Icon::Info, 13.0, theme::warning());
+                    ui.label(
+                        RichText::new(
+                            "Aurora Desk 启动后始终处于被控状态，主控端可随时连接。任务栏与系统通知可能被对方看到，请先整理桌面。",
+                        )
+                        .size(9.5)
+                        .color(theme::warning()),
+                    );
+                });
+            });
     }
 
     #[cfg(not(target_os = "android"))]
@@ -4624,6 +5072,20 @@ impl AuroraApp {
                     ui.add_space(10.0);
                     if ui
                         .checkbox(&mut self.settings.allow_input, "允许远程键鼠")
+                        .changed()
+                    {
+                        self.schedule_save();
+                    }
+                    #[cfg(target_os = "windows")]
+                    if ui
+                        .add(egui::Checkbox::new(
+                            &mut self.settings.elevate_input,
+                            "控制管理员窗口（UAC 授权）",
+                        ))
+                        .on_hover_text(
+                            "主控端操作键鼠时弹出 UAC 授权，通过后可控制任务管理器等管理员窗口；\
+                             拒绝授权则保持普通权限",
+                        )
                         .changed()
                     {
                         self.schedule_save();

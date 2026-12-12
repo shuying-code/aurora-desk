@@ -170,7 +170,7 @@ async fn run() -> Result<(), String> {
         client_name: "Aurora Smoke".into(),
         quality: 92,
         max_width: 3840,
-        target_fps: 30,
+        target_fps: 60,
         input_enabled: !args.frames_only,
         allow_clipboard: false,
         allow_clipboard_image: false,

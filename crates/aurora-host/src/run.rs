@@ -20,10 +20,13 @@ pub struct Args {
     pub name: Option<String>,
     #[arg(long)]
     pub monitor: Option<u32>,
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(30..=120))]
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u8).range(30..=120))]
     pub fps: u8,
     #[arg(long)]
     pub no_input: bool,
+    /// 不请求管理员权限：远程键鼠将无法控制任务管理器等管理员窗口
+    #[arg(long)]
+    pub no_elevate_input: bool,
     #[arg(long)]
     pub clipboard: bool,
     #[arg(long, value_name = "DIR")]
@@ -40,6 +43,12 @@ pub struct Args {
     pub show_password: bool,
     #[arg(long)]
     pub list_gpus: bool,
+    /// 内部参数：管理员输入助手的回环端口（由主进程自动传入）
+    #[arg(long, hide = true)]
+    pub input_helper_port: Option<u16>,
+    /// 内部参数：管理员输入助手的握手令牌（由主进程自动传入）
+    #[arg(long, hide = true)]
+    pub input_helper_token: Option<String>,
 }
 
 fn mask_password(password: &str) -> String {
@@ -116,6 +125,15 @@ fn read_password_file(path: &std::path::Path) -> anyhow::Result<String> {
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if let Some(port) = args.input_helper_port {
+        return crate::elevated::run_input_helper(
+            port,
+            args.input_helper_token.as_deref().unwrap_or_default(),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (&args.input_helper_port, &args.input_helper_token);
     if args.list_gpus {
         print_gpu_report();
         return Ok(());
@@ -147,6 +165,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         max_width: 3840,
         target_fps: args.fps,
         allow_input: !args.no_input,
+        elevate_input: !args.no_elevate_input,
         allow_clipboard: args.clipboard,
         record_dir: args.record,
         file_receive_dir: args.receive_dir,

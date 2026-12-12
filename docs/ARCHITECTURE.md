@@ -229,6 +229,9 @@ logical_h = monitor.height / scale_factor
 - 按键名通过受控映射表转换，不接受任意系统扫描码。
 - `--no-input`/`allow_input=false` 会跳过注入。
 - 注入错误只记录类别与坐标，不记录用户文本内容。
+- Windows 普通权限下收到首个远程输入事件时，host 会通过 UAC 拉起隐藏的
+  提权输入助手（`--input-helper-*` 回环握手后经 127.0.0.1 转发事件），用于
+  控制任务管理器等管理员窗口；`--no-elevate-input`/设置项可关闭。
 
 真实回环验证：
 
@@ -306,7 +309,7 @@ E:\Codex\2026-11-28\f-codex\outputs\aurora-gui-share.png
 
 ## 12. 性能与边界
 
-- 默认原画（质量 92、最大宽度 3840）、30 fps。
+- 默认原画（质量 92、最大宽度 3840）、60 fps。
 - `2026-12-04` 本轮真实 P2P smoke：显示器 `3840×2160`、`scale_factor=1.5`，输出 `1600×900` 帧，JPEG `174303` 字节（超过 2 个 60 KiB 分片，至少 3 片）。
 - 同一 smoke 的 P2P 统计：host `p2p_udp_datagrams_sent=784` / `received=84`，client `udp_sent=94` / `udp_received=909`，`p2p_frames>0`；`frame via_p2p=true`，证明真实屏幕帧走了 UDP P2P 而不是仅 relay。
 - 输入屏障延迟 `3/1/5/25/2/1 ms`，这是本机回环下的处理确认，不是公网端到端延迟。

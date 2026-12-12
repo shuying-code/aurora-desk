@@ -535,7 +535,7 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
                 "-video_size",
                 &size,
                 "-framerate",
-                "30",
+                "60",
                 "-i",
                 "pipe:0",
                 "-an",
@@ -564,7 +564,7 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
             ])
             .arg("-b:v")
             .arg(bitrate.to_string());
-        // 输入固定标注 30 fps，宿主可能在 60/120 fps 下喂帧；没有
+        // 输入默认标注 60 fps，宿主也可能在 30/120 fps 下喂帧；没有
         // `maxrate`/`bufsize` 时部分硬件编码器按名义帧率线性放大每帧
         // 预算，实际码流成倍超出链路。编码器支持时补上硬上限。
         if supports_encoder_option(path, codec_name, "maxrate") {

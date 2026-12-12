@@ -202,7 +202,7 @@ impl Default for QualityUpdate {
             // 全链路固定原画质：最高 JPEG 质量 + 原始分辨率上限。
             quality: 92,
             max_width: 3840,
-            target_fps: 30,
+            target_fps: 60,
             monitor_id: None,
         }
     }

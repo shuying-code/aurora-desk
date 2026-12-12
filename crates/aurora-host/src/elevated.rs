@@ -1,0 +1,349 @@
+//! Windows-only elevation bridge for input injection into administrator
+//! windows.
+//!
+//! 任务管理器等以管理员权限运行的窗口受 UIPI 保护：普通权限进程注入的
+//! 键鼠事件会被丢弃。本模块在被控端以普通权限运行时，按需通过 UAC
+//! 拉起一个隐藏的提权子进程，并把远程输入事件经 127.0.0.1 回环转发给
+//! 它，由子进程执行 `SendInput` / `SetCursorPos`，从而恢复对管理员窗口
+//! 的控制。UAC 安全桌面与锁屏界面不在本文范围内。
+
+use anyhow::{bail, Context, Result};
+use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+    os::windows::ffi::OsStrExt,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
+
+const UAC_CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One input event forwarded from the non-elevated host to the elevated helper.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum AdminEvent {
+    Pointer {
+        x: i32,
+        y: i32,
+    },
+    Button {
+        button: MouseButton,
+        action: MouseEventKind,
+    },
+    Wheel {
+        horizontal: i32,
+        vertical: i32,
+    },
+    Key(KeyEvent),
+}
+
+/// Owned by [`crate::input::InputInjector`]. Lazily starts the elevated
+/// helper on the first forwarded event and then queues every event to it.
+pub(crate) struct AdminBridge {
+    state: State,
+}
+
+enum State {
+    /// UAC consent not requested yet.
+    Idle,
+    /// The helper was launched; waiting for it to connect back and
+    /// authenticate. Events keep being applied locally until then.
+    Pending {
+        sender: mpsc::Sender<String>,
+        ready: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
+    },
+    /// Helper connected and authenticated; relay everything to it.
+    Ready { sender: mpsc::Sender<String> },
+    /// Elevation was declined or the helper died; inject locally forever.
+    Disabled,
+}
+
+impl AdminBridge {
+    pub(crate) fn new() -> Option<Self> {
+        if crate::platform::is_elevated() {
+            // 进程本身已提权，注入可直接作用于管理员窗口，无需子进程。
+            return None;
+        }
+        Some(Self { state: State::Idle })
+    }
+
+    /// Routes `event` to the elevated helper when one is available.
+    ///
+    /// Returns `true` when the event was consumed by the helper; the caller
+    /// falls back to local injection on `false`.
+    pub(crate) fn forward(&mut self, event: &AdminEvent) -> bool {
+        loop {
+            match self.state {
+                State::Disabled => return false,
+                State::Ready { ref sender } => {
+                    let Ok(line) = serde_json::to_string(event) else {
+                        return false;
+                    };
+                    if sender.send(line).is_ok() {
+                        return true;
+                    }
+                    log::warn!("管理员输入助手已退出，恢复本进程直接注入");
+                    self.state = State::Disabled;
+                    return false;
+                }
+                State::Pending {
+                    ref sender,
+                    ref ready,
+                    ref alive,
+                } => {
+                    if !alive.load(Ordering::Acquire) {
+                        log::warn!("管理员输入助手未能建立通道，恢复本进程直接注入");
+                        self.state = State::Disabled;
+                        return false;
+                    }
+                    if !ready.load(Ordering::Acquire) {
+                        // UAC 尚未授权：本事件先由本进程注入，授权完成后的事件再走助手。
+                        return false;
+                    }
+                    self.state = State::Ready {
+                        sender: sender.clone(),
+                    };
+                }
+                State::Idle => {
+                    let Some((sender, ready, alive)) = Self::start() else {
+                        log::info!("管理员输入助手不可用，保持普通权限注入");
+                        self.state = State::Disabled;
+                        return false;
+                    };
+                    log::info!("已请求管理员权限：UAC 授权后即可控制任务管理器等管理员窗口");
+                    self.state = State::Pending {
+                        sender,
+                        ready,
+                        alive,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Binds the loopback listener, launches the elevated helper and spawns
+    /// the relay writer thread. Returns the event queue plus the handshake
+    /// flags shared with the writer thread.
+    fn start() -> Option<(mpsc::Sender<String>, Arc<AtomicBool>, Arc<AtomicBool>)> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let token = format!("{:032x}", rand::random::<u128>());
+        let (sender, receiver) = mpsc::channel::<String>();
+        let ready = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (ready_clone, alive_clone) = (ready.clone(), alive.clone());
+        std::thread::Builder::new()
+            .name("aurora-admin-input".into())
+            .spawn(move || {
+                // ShellExecuteW("runas") 会阻塞到用户答复 UAC 弹窗，必须放在
+                // 后台线程，避免拖住主控端的整个输入/画面循环。
+                if let Err(error) = Self::launch_helper(port, &token) {
+                    log::info!("管理员输入助手未启动: {error}");
+                    return;
+                }
+                relay_writer(listener, token, receiver, ready_clone, alive_clone)
+            })
+            .ok()?;
+        Some((sender, ready, alive))
+    }
+
+    /// Launches the current executable again under the UAC `runas` verb.
+    /// The elevated instance activates its internal input-helper mode based
+    /// on the `--input-helper-*` arguments and connects back to `port`.
+    fn launch_helper(port: u16, token: &str) -> Result<(), String> {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        let executable: Vec<u16> = executable
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+        let parameters = format!("--input-helper-port {port} --input-helper-token {token}\0");
+        let parameters: Vec<u16> = parameters.encode_utf16().collect();
+
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                executable.as_ptr(),
+                parameters.as_ptr(),
+                std::ptr::null(),
+                SW_HIDE,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err(format!("UAC 授权被取消（ShellExecuteW 返回 {result:?}）"));
+        }
+        Ok(())
+    }
+}
+
+/// Sets `alive` back to `false` whenever the relay thread exits, so the
+/// injector stops trying to queue events into a dead channel.
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Accepts the elevated helper's connection, authenticates its token, then
+/// streams every queued event to it until the channel closes.
+fn relay_writer(
+    listener: TcpListener,
+    token: String,
+    receiver: mpsc::Receiver<String>,
+    ready: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+) {
+    let _guard = AliveGuard(alive);
+    let Some(mut stream) = accept_with_timeout(&listener, UAC_CONSENT_TIMEOUT) else {
+        log::warn!("等待管理员输入助手连接超时");
+        return;
+    };
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone),
+        Err(_) => return,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() || line.trim() != token {
+        log::warn!("管理员输入助手令牌校验失败");
+        return;
+    }
+    if let Err(error) = stream.write_all(b"ack\n") {
+        log::warn!("管理员输入助手握手失败: {error}");
+        return;
+    }
+    ready.store(true, Ordering::Release);
+    log::info!("管理员输入助手已就绪，键鼠事件改由提权进程注入");
+    while let Ok(line) = receiver.recv() {
+        if stream.write_all(line.as_bytes()).is_err() || stream.write_all(b"\n").is_err() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// Polls `listener` in non-blocking mode until the helper connects back or
+/// the UAC consent window expires.
+fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {
+    listener.set_nonblocking(true).ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                return Some(stream);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Entry point of the elevated helper process. Connects back to the host,
+/// authenticates with the token and applies every received event locally.
+///
+/// `allow_admin` on the injector is forced to `false` so the helper can
+/// never spawn a helper of its own.
+pub fn run_input_helper(port: u16, token: &str) -> Result<()> {
+    let stream =
+        TcpStream::connect(("127.0.0.1", port)).context("无法连接主进程的管理员输入通道")?;
+    let mut stream = BufReader::new(stream);
+    stream
+        .get_mut()
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .ok();
+    stream.get_mut().write_all(token.as_bytes())?;
+    stream.get_mut().write_all(b"\n")?;
+    stream.get_mut().flush()?;
+    stream
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .ok();
+    let mut acknowledgement = String::new();
+    stream.read_line(&mut acknowledgement)?;
+    if acknowledgement.trim() != "ack" {
+        bail!("主进程未确认管理员输入通道");
+    }
+    // 后续只需读，不再依赖超时；空闲时阻塞在 read 上，主进程退出时收到 EOF。
+    stream.get_mut().set_read_timeout(None).ok();
+    let mut injector = crate::input::InputInjector::new(true, false)?;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match stream.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let Ok(event) = serde_json::from_str::<AdminEvent>(line.trim()) else {
+            // 事件可能包含主控端输入的文本，日志只记录数量，不落内容。
+            log::warn!("忽略无法解析的管理员输入事件");
+            continue;
+        };
+        if let Err(error) = apply(&mut injector, event) {
+            log::warn!("管理员输入助手注入失败: {error}");
+        }
+    }
+    Ok(())
+}
+
+fn apply(injector: &mut crate::input::InputInjector, event: AdminEvent) -> Result<()> {
+    match event {
+        AdminEvent::Pointer { x, y } => injector.pointer(x, y),
+        AdminEvent::Button { button, action } => injector.button(button, action),
+        AdminEvent::Wheel {
+            horizontal,
+            vertical,
+        } => injector.wheel(horizontal, vertical),
+        AdminEvent::Key(event) => injector.key(&event),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_events_roundtrip_through_json() {
+        let events = [
+            AdminEvent::Pointer { x: -1, y: 2 },
+            AdminEvent::Button {
+                button: MouseButton::Right,
+                action: MouseEventKind::Down,
+            },
+            AdminEvent::Wheel {
+                horizontal: 3,
+                vertical: -4,
+            },
+            AdminEvent::Key(KeyEvent::Down {
+                key: "ControlLeft".into(),
+            }),
+            AdminEvent::Key(KeyEvent::Text {
+                text: "你好 A1".into(),
+            }),
+        ];
+        for event in events {
+            let json = serde_json::to_string(&event).unwrap();
+            let decoded: AdminEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(format!("{event:?}"), format!("{decoded:?}"));
+        }
+    }
+}

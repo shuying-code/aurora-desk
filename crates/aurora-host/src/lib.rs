@@ -1,6 +1,8 @@
 pub mod capture;
 pub(crate) mod cursor;
 pub(crate) mod dirty;
+#[cfg(windows)]
+pub mod elevated;
 pub mod input;
 mod lockout;
 mod platform;
@@ -89,6 +91,9 @@ pub struct HostConfig {
     pub max_width: u32,
     pub target_fps: u8,
     pub allow_input: bool,
+    /// 允许被控端在普通权限下按需请求管理员权限（Windows UAC），以便远程
+    /// 键鼠能操作任务管理器等管理员窗口。`--no-elevate-input` 可关闭。
+    pub elevate_input: bool,
     pub allow_clipboard: bool,
     /// Optional directory for local MJPEG session recording. JPEG codec
     /// sessions record full frames and composite partial updates there.
@@ -118,6 +123,7 @@ impl fmt::Debug for HostConfig {
             .field("max_width", &self.max_width)
             .field("target_fps", &self.target_fps)
             .field("allow_input", &self.allow_input)
+            .field("elevate_input", &self.elevate_input)
             .field("allow_clipboard", &self.allow_clipboard)
             .field("record_dir", &self.record_dir)
             .field("file_receive_dir", &self.file_receive_dir)
@@ -138,8 +144,9 @@ impl Default for HostConfig {
             monitor_id: None,
             quality: 92,
             max_width: 3840,
-            target_fps: 30,
+            target_fps: 60,
             allow_input: true,
+            elevate_input: true,
             allow_clipboard: false,
             record_dir: None,
             file_receive_dir: None,
@@ -317,10 +324,11 @@ async fn serve_once(
     let (host_info, targets) = tokio::task::spawn_blocking({
         let device_name = config.device_name.clone();
         let allow_input = config.allow_input;
+        let elevate_input = config.elevate_input;
         move || -> Result<_> {
             let monitors = host_info(&device_name)?;
             if allow_input {
-                if let Err(error) = InputInjector::new(true) {
+                if let Err(error) = InputInjector::new(true, elevate_input) {
                     warn!(%error, "input injection unavailable; continuing in view-only mode");
                 }
             }
@@ -635,7 +643,9 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         Codec::Jpeg
     };
     let injector = if primary && config.allow_input {
-        let built = tokio::task::spawn_blocking(|| InputInjector::new(true)).await;
+        let elevate_input = config.elevate_input;
+        let built =
+            tokio::task::spawn_blocking(move || InputInjector::new(true, elevate_input)).await;
         match built {
             Ok(Ok(injector)) => Some(injector),
             Ok(Err(error)) => {
@@ -1918,15 +1928,10 @@ fn capture_stage(
             last_cursor = None;
         }
         let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
-        // Idle screens settle into a 10 Hz capture cadence so a static
-        // desktop stops paying the full target frame rate; the 1-in-N diff
-        // keeps detecting motion within a fraction of a second, and any
-        // input/settings wake still lands on the very next tick.
-        let paced = if idle_ticks >= IDLE_DIFF_EVERY_N * 3 {
-            interval.max(Duration::from_millis(100))
-        } else {
-            interval
-        };
+        // 始终按目标帧率节拍采样，不做空闲降频：画面动作与输入唤醒最多延迟
+        // 一帧间隔即可被捕捉；静止画面仍由 1-in-N 瓦片差分跳过编码，保持
+        // 零视频流量，只付出采样与周期差分的 CPU 开销。
+        let paced = interval;
         let tick_start = tokio::time::Instant::now();
         next_slot = Some(tick_start + paced);
         let started = Instant::now();

@@ -553,7 +553,7 @@
       showViewer();
       const monitorId = event.monitors && event.monitors.length ? event.monitors[0].id : 0;
       currentMonitorId = monitorId;
-      const qualityMessage = callNumber("aurora_set_quality", 72, 1600, 20, -1);
+      const qualityMessage = callNumber("aurora_set_quality", 72, 1600, 60, -1);
       sendPayload(qualityMessage.payload);
       sendPayload(call0("aurora_request_keyframe").payload);
       return;

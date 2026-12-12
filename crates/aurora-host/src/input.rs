@@ -12,11 +12,21 @@ pub struct InputInjector {
     enabled: bool,
     keys_down: Vec<String>,
     buttons_down: [bool; 3],
+    /// On Windows, forwards events to an elevated helper process so input
+    /// reaches administrator windows (Task Manager, property dialogs, …).
+    /// `None` when the process is already elevated, the feature is disabled
+    /// or the bridge is not supported on this platform.
+    #[cfg(windows)]
+    admin: Option<crate::elevated::AdminBridge>,
 }
 
 impl InputInjector {
-    pub fn new(enabled: bool) -> Result<Self> {
+    /// `allow_admin` additionally permits (on Windows) the lazy launch of an
+    /// elevated input helper when the first remote input event arrives.
+    pub fn new(enabled: bool, allow_admin: bool) -> Result<Self> {
         crate::platform::become_dpi_aware();
+        #[cfg(not(windows))]
+        let _ = allow_admin;
         let enigo = Enigo::new(&Settings {
             open_prompt_to_get_permissions: true,
             ..Settings::default()
@@ -27,6 +37,10 @@ impl InputInjector {
             enabled,
             keys_down: Vec::new(),
             buttons_down: [false; 3],
+            #[cfg(windows)]
+            admin: (enabled && allow_admin)
+                .then(crate::elevated::AdminBridge::new)
+                .flatten(),
         })
     }
 
@@ -40,6 +54,12 @@ impl InputInjector {
     pub fn pointer(&mut self, x: i32, y: i32) -> Result<()> {
         if !self.enabled {
             return Ok(());
+        }
+        #[cfg(windows)]
+        if let Some(admin) = self.admin.as_mut() {
+            if admin.forward(&crate::elevated::AdminEvent::Pointer { x, y }) {
+                return Ok(());
+            }
         }
         // enigo's absolute move normalizes the point against the primary
         // monitor only, so scaled or secondary monitors land at the wrong
@@ -66,6 +86,12 @@ impl InputInjector {
     pub fn button(&mut self, button: MouseButton, action: MouseEventKind) -> Result<()> {
         if !self.enabled {
             return Ok(());
+        }
+        #[cfg(windows)]
+        if let Some(admin) = self.admin.as_mut() {
+            if admin.forward(&crate::elevated::AdminEvent::Button { button, action }) {
+                return Ok(());
+            }
         }
         let index = match button {
             MouseButton::Left => 0,
@@ -102,6 +128,15 @@ impl InputInjector {
         if !self.enabled {
             return Ok(());
         }
+        #[cfg(windows)]
+        if let Some(admin) = self.admin.as_mut() {
+            if admin.forward(&crate::elevated::AdminEvent::Wheel {
+                horizontal,
+                vertical,
+            }) {
+                return Ok(());
+            }
+        }
         if !wheel_delta_allowed(horizontal, vertical) {
             bail!("滚轮增量超出范围");
         }
@@ -121,6 +156,12 @@ impl InputInjector {
     pub fn key(&mut self, event: &KeyEvent) -> Result<()> {
         if !self.enabled {
             return Ok(());
+        }
+        #[cfg(windows)]
+        if let Some(admin) = self.admin.as_mut() {
+            if admin.forward(&crate::elevated::AdminEvent::Key(event.clone())) {
+                return Ok(());
+            }
         }
         match event {
             KeyEvent::Text { text } => {

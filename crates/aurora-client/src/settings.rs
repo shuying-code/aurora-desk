@@ -80,6 +80,10 @@ pub struct Settings {
     pub target_fps: u8,
     pub auto_reconnect: bool,
     pub allow_input: bool,
+    /// Windows：远程控制时自动弹出 UAC 请求管理员权限，以获得对任务管理器
+    /// 等管理员窗口的键鼠控制（被控端已在管理员权限下运行时不重复提示）。
+    #[serde(default = "default_true")]
+    pub elevate_input: bool,
     pub allow_clipboard_text: bool,
     pub allow_clipboard_image: bool,
     pub allow_file_transfer: bool,
@@ -112,9 +116,10 @@ impl Default for Settings {
             display_name: default_device_name(),
             quality: ORIGINAL_QUALITY,
             max_width: ORIGINAL_MAX_WIDTH,
-            target_fps: 30,
+            target_fps: 60,
             auto_reconnect: true,
             allow_input: true,
+            elevate_input: true,
             allow_clipboard_text: true,
             allow_clipboard_image: true,
             allow_file_transfer: true,
@@ -226,6 +231,10 @@ impl Settings {
 }
 
 fn default_start_host_on_launch() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 

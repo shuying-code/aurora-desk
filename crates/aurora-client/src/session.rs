@@ -98,7 +98,7 @@ impl Default for ControllerConfig {
             client_name: format!("Aurora Desk ({})", std::env::consts::OS),
             quality: crate::settings::ORIGINAL_QUALITY,
             max_width: crate::settings::ORIGINAL_MAX_WIDTH,
-            target_fps: 30,
+            target_fps: 60,
             input_enabled: true,
             allow_clipboard: false,
             allow_clipboard_image: false,
