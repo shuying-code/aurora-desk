@@ -15,70 +15,6 @@ use mozjpeg::{ColorSpace, Compress};
 use parking_lot::Mutex;
 use xcap::Monitor;
 
-/// Draws the local cursor as a visible indicator onto the captured image.
-///
-/// A shadowed dot is drawn at the cursor position so the pointer is
-/// unmissable on high-resolution monitors and across display scaling.
-/// The dot size scales with the captured image resolution so that it
-/// stays equally prominent after downscaling — matching the visual size
-/// of the controller-side pointer. The host's hardware cursor is already
-/// composited into the framebuffer by the platform; this indicator adds
-/// a high-contrast accent without obscuring the real cursor shape.
-#[cfg(windows)]
-fn draw_cursor_indicator(image: &mut RgbaImage, monitor_x: i32, monitor_y: i32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-    let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
-    if unsafe { GetCursorPos(&mut point) } == 0 {
-        return;
-    }
-    let rel_x = point.x - monitor_x;
-    let rel_y = point.y - monitor_y;
-    let (img_w, img_h) = (image.width() as i32, image.height() as i32);
-    if rel_x < 0 || rel_y < 0 || rel_x >= img_w || rel_y >= img_h {
-        return;
-    }
-    let (cx, cy) = (rel_x as u32, rel_y as u32);
-    let w = img_w as u32;
-    let h = img_h as u32;
-    // Scale the indicator size so a ~6 px dot on a 1920×1080 monitor
-    // grows to ~12 px on a 4K panel, keeping post-downscale visibility
-    // consistent with the controller-side pointer.
-    let base_dim = img_w.min(img_h).max(1) as u32;
-    let dot = (base_dim as f32 / 320.0).round() as u32;
-    let dot = dot.max(3).min(16);
-    let inner = (dot.max(2) - 2).max(1);
-    let offset = (dot - inner) / 2;
-    // Helper to blend a pixel with alpha
-    let blend = |r: u8, g: u8, b: u8, a: u8, bg: &mut [u8; 4]| {
-        let fa = a as u32;
-        let fb = 255 - fa;
-        bg[0] = ((r as u32 * fa + bg[0] as u32 * fb) / 255) as u8;
-        bg[1] = ((g as u32 * fa + bg[1] as u32 * fb) / 255) as u8;
-        bg[2] = ((b as u32 * fa + bg[2] as u32 * fb) / 255) as u8;
-    };
-    let mut put = |x: u32, y: u32, r: u8, g: u8, b: u8, a: u8| {
-        if x < w && y < h {
-            let idx = ((y * w + x) * 4) as usize;
-            let px = image.as_mut();
-            blend(r, g, b, a, (&mut px[idx..idx + 4]).try_into().unwrap());
-        }
-    };
-    // Shadowed dot scaled to the frame: dark square, bright centre.
-    for dy in 0..dot {
-        for dx in 0..dot {
-            put(cx + dx, cy + dy, 0, 0, 0, 160);
-        }
-    }
-    for dy in 0..inner {
-        for dx in 0..inner {
-            put(cx + offset + dx, cy + offset + dy, 255, 255, 255, 220);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn draw_cursor_indicator(_image: &mut RgbaImage, _monitor_x: i32, _monitor_y: i32) {}
-
 #[derive(Debug, Clone)]
 pub struct CaptureTarget {
     pub monitor: MonitorInfo,
@@ -187,8 +123,7 @@ impl CaptureCache {
                     .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?
             }
         };
-        let (mx, my) = (monitor.x().unwrap_or(0), monitor.y().unwrap_or(0));
-        let mut rgba = match monitor.capture_image() {
+        let rgba = match monitor.capture_image() {
             Ok(image) => image,
             Err(first_error) => {
                 // A monitor can be re-plugged while sharing. Refresh once and
@@ -202,7 +137,6 @@ impl CaptureCache {
                     .with_context(|| format!("屏幕采集失败: {first_error}"))?
             }
         };
-        draw_cursor_indicator(&mut rgba, mx, my);
         let (width, height) = (rgba.width(), rgba.height());
         if width == 0 || height == 0 {
             return Err(anyhow!("采集到空画面"));
@@ -288,9 +222,7 @@ pub fn capture_rgba(target: &CaptureTarget) -> Result<(RgbaImage, u32, u32)> {
         .into_iter()
         .find(|monitor| monitor.id().ok() == Some(target.monitor.id))
         .ok_or_else(|| anyhow!("显示器 {} 已断开", target.monitor.id))?;
-    let mut image = monitor.capture_image().context("屏幕采集失败")?;
-    let (mx, my) = (monitor.x().unwrap_or(0), monitor.y().unwrap_or(0));
-    draw_cursor_indicator(&mut image, mx, my);
+    let image = monitor.capture_image().context("屏幕采集失败")?;
     let width = image.width();
     let height = image.height();
     if width == 0 || height == 0 {

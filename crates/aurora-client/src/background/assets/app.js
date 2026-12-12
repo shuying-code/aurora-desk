@@ -22,24 +22,6 @@
     keyCapture: false,
   };
 
-  const QUALITY_PRESETS = [
-    { key: "smooth", label: "流畅", detail: "低码率", values: { quality: 48, max_width: 960, target_fps: 30 } },
-    { key: "standard", label: "标准", detail: "均衡", values: { quality: 72, max_width: 1600, target_fps: 20 } },
-    { key: "hd", label: "高清", detail: "高画质", values: { quality: 80, max_width: 1920, target_fps: 16 } },
-    { key: "original", label: "原画", detail: "最高画质", values: { quality: 92, max_width: 3840, target_fps: 12 } },
-  ];
-
-  function qualityPresetOf(settings) {
-    return (
-      QUALITY_PRESETS.find(
-        (preset) =>
-          Number(settings.quality) === preset.values.quality &&
-          Number(settings.max_width) === preset.values.max_width &&
-          Number(settings.target_fps) === preset.values.target_fps,
-      ) || null
-    );
-  }
-
   function normalizeSessionCode(value) {
     const alnum = String(value || "").replace(/[^0-9A-Za-z]/g, "").toUpperCase();
     if (alnum.length !== 9) return null;
@@ -132,10 +114,8 @@
       title: "显示与性能",
       glyph: "▣",
       fields: [
-        { key: "video_preset", label: "清晰度", hint: "流畅优先 / 画质优先 一键预设", type: "video_preset" },
-        { key: "quality", label: "画质", hint: "JPEG 压缩质量", type: "range", min: 20, max: 92, step: 1, suffix: "%" },
-        { key: "max_width", label: "最大宽度", hint: "发送端缩放上限", type: "range", min: 480, max: 3840, step: 20, suffix: " px" },
-        { key: "target_fps", label: "目标帧率", hint: "远端画面刷新上限", type: "range", min: 1, max: 30, step: 1, suffix: " fps" },
+        { key: "quality_note", label: "清晰度", hint: "固定为原画 · 原始分辨率", type: "note" },
+        { key: "target_fps", label: "目标帧率", hint: "远端画面刷新上限", type: "range", min: 30, max: 120, step: 1, suffix: " fps" },
       ],
     },
     {
@@ -410,10 +390,6 @@
       : "等待首帧…";
     $("frame-bytes").textContent = `视频 ${Math.round((controller.jpeg_bytes || 0) / 1024)} KiB`;
 
-    const settings = state.snapshot?.settings || {};
-    const qualityPreset = qualityPresetOf(settings);
-    $("quality-select").value = qualityPreset ? qualityPreset.key : "custom";
-
     const monitors = controller.monitors || [];
     const wrap = $("monitor-wrap");
     const select = $("monitor-select");
@@ -578,35 +554,11 @@
         select.appendChild(option);
       });
       control.appendChild(select);
-    } else if (field.type === "video_preset") {
-      const select = document.createElement("select");
-      select.id = "settings-video-preset";
-      const custom = document.createElement("option");
-      custom.value = "";
-      custom.textContent = "自定义";
-      select.appendChild(custom);
-      QUALITY_PRESETS.forEach((preset) => {
-        const option = document.createElement("option");
-        option.value = preset.label;
-        option.textContent = `${preset.detail} · ${preset.values.max_width}p · ${preset.values.target_fps}fps`;
-        select.appendChild(option);
-      });
-      select.addEventListener("change", () => {
-        const index = select.selectedIndex - 1;
-        if (index < 0) return;
-        const preset = QUALITY_PRESETS[index];
-        for (const [key, value] of [
-          ["quality", preset.values.quality],
-          ["max_width", preset.values.max_width],
-          ["target_fps", preset.values.target_fps],
-        ]) {
-          const input = document.querySelector(`[data-field="${key}"]`);
-          if (!input) continue;
-          input.value = String(value);
-          input.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-      });
-      control.appendChild(select);
+    } else if (field.type === "note") {
+      const note = document.createElement("span");
+      note.className = "settings-note";
+      note.textContent = "原画 · 原始分辨率";
+      control.appendChild(note);
     } else {
       const input = document.createElement("input");
       input.type = field.type === "number" ? "number" : "text";
@@ -639,11 +591,6 @@
         if (output) output.textContent = `${input.value}${suffix}`;
       }
     });
-    const presetSelect = $("settings-video-preset");
-    if (presetSelect) {
-      const preset = qualityPresetOf(settings);
-      presetSelect.selectedIndex = preset ? QUALITY_PRESETS.indexOf(preset) + 1 : 0;
-    }
     setSaveState(false);
   }
 
@@ -763,18 +710,6 @@
     $("disconnect-button").addEventListener("click", () => quietCommand({ type: "disconnect" }));
     $("connect-cancel").addEventListener("click", () => quietCommand({ type: "disconnect" }));
     $("keyframe-button").addEventListener("click", () => quietCommand({ type: "request_keyframe" }));
-    $("quality-select").addEventListener("change", async (event) => {
-      const preset = QUALITY_PRESETS.find((option) => option.key === event.target.value);
-      if (!preset) return;
-      const settings = { ...(state.snapshot?.settings || {}), ...preset.values };
-      try {
-        await sendCommand({ type: "save_settings", settings }, `清晰度已切换为「${preset.label}」`);
-        setSaveState(false);
-      } catch (error) {
-        toast(error.message, "error");
-        event.target.value = "custom";
-      }
-    });
     $("monitor-select").addEventListener("change", (event) => {
       quietCommand({ type: "select_monitor", id: Number(event.target.value) });
     });

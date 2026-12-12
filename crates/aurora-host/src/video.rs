@@ -252,7 +252,8 @@ impl AdaptiveVideo {
         QualityUpdate {
             quality: preferred.quality.saturating_sub(self.level * 10).max(20),
             max_width: width.max(preferred.max_width.min(480)),
-            target_fps: fps.max(u32::from(preferred.target_fps.min(15))) as u8,
+            // 帧率下限固定 30：即使在压力降级期间也不低于用户可选范围。
+            target_fps: fps.max(30) as u8,
             monitor_id: preferred.monitor_id,
         }
     }
@@ -370,8 +371,10 @@ mod tests {
         let start = Instant::now();
         let mut video = AdaptiveVideo::new(start);
         let preferred = QualityUpdate {
+            quality: 92,
+            max_width: 3840,
+            target_fps: 60,
             monitor_id: Some(2),
-            ..QualityUpdate::default()
         };
         assert!(!video.observe(true, start + Duration::from_secs(1)));
         assert!(video.observe(true, start + Duration::from_millis(1100)));
@@ -390,8 +393,10 @@ mod tests {
         let start = Instant::now();
         let mut video = AdaptiveVideo::new(start);
         let preferred = QualityUpdate {
+            quality: 92,
+            max_width: 3840,
+            target_fps: 60,
             monitor_id: Some(2),
-            ..QualityUpdate::default()
         };
         assert!(!video.observe_produce(true, start + Duration::from_secs(1)));
         assert!(video.observe_produce(true, start + Duration::from_millis(1500)));
@@ -408,8 +413,10 @@ mod tests {
         let start = Instant::now();
         let mut video = AdaptiveVideo::new(start);
         let preferred = QualityUpdate {
+            quality: 92,
+            max_width: 3840,
+            target_fps: 60,
             monitor_id: Some(2),
-            ..QualityUpdate::default()
         };
         assert!(!video.observe_bandwidth(true, start + Duration::from_secs(1)));
         assert!(video.observe_bandwidth(true, start + Duration::from_millis(1500)));
@@ -430,7 +437,7 @@ mod tests {
         assert!(!video.observe(true, start + Duration::from_secs(3)));
         // Bandwidth cleared, but the recent writer pressure holds the level.
         assert!(!video.observe_bandwidth(false, start + Duration::from_secs(7)));
-        assert_eq!(video.settings(&QualityUpdate::default()).max_width, 1360);
+        assert_eq!(video.settings(&QualityUpdate::default()).max_width, 3264);
         assert!(video.observe_bandwidth(false, start + Duration::from_secs(9)));
         assert_eq!(
             video.settings(&QualityUpdate::default()),

@@ -269,7 +269,9 @@ sequenceDiagram
 | `Ping` | `sequence` | 应用层保活 |
 | `Bye` | 无 | 正常结束 |
 
-`QualityUpdate` 默认值为质量 72、最大宽度 1600、目标 20 fps、未指定显示器。坐标必须限制在 `0.0..=1.0`；host 会根据 `monitor_id` 找到显示器，把归一化坐标映射到 DPI 缩放后的逻辑桌面坐标再注入。当前 Windows `enigo` 注入路径不是物理像素坐标。
+`QualityUpdate` 默认值为质量 92、最大宽度 3840、目标 30 fps、未指定显示器。
+host 忽略控制端下发的质量与分辨率（全链路固定原画），目标帧率钳制到 30–120。
+坐标必须限制在 `0.0..=1.0`；host 会根据 `monitor_id` 找到显示器，把归一化坐标映射到 DPI 缩放后的逻辑桌面坐标再注入。当前 Windows `enigo` 注入路径不是物理像素坐标。
 
 ### 5.2 host 消息：host -> controller
 

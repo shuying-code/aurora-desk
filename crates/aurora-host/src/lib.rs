@@ -132,8 +132,8 @@ impl Default for HostConfig {
             password: None,
             device_name: default_device_name(),
             monitor_id: None,
-            quality: 65,
-            max_width: 1600,
+            quality: 92,
+            max_width: 3840,
             target_fps: 30,
             allow_input: true,
             allow_clipboard: false,
@@ -613,9 +613,9 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         targets: room.targets.clone(),
         target: selected,
         quality: QualityUpdate {
-            quality: config.quality.clamp(20, 92),
-            max_width: config.max_width.clamp(1280, 3840),
-            target_fps: config.target_fps.clamp(15, 120),
+            quality: 92,
+            max_width: 3840,
+            target_fps: config.target_fps.clamp(30, 120),
             monitor_id: None,
         },
         injector,
@@ -1622,9 +1622,10 @@ async fn stream_loop(
 }
 
 fn apply_quality(state: &mut SharedState, update: QualityUpdate) {
-    state.quality.quality = update.quality.clamp(20, 92);
-    state.quality.max_width = update.max_width.clamp(1280, 3840);
-    state.quality.target_fps = update.target_fps.clamp(15, 120);
+    // 忽略控制端下发的质量与分辨率：全链路固定原画质。
+    state.quality.quality = 92;
+    state.quality.max_width = 3840;
+    state.quality.target_fps = update.target_fps.clamp(30, 120);
     if let Some(id) = update.monitor_id {
         if let Some(target) = state.targets.iter().find(|target| target.monitor.id == id) {
             state.target = target.clone();

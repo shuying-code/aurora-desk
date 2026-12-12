@@ -39,8 +39,6 @@ struct Args {
     timeout: Duration,
     reconnect: bool,
     marker: Option<PathBuf>,
-    quality: u8,
-    max_width: u32,
     p2p: Option<String>,
     require_p2p: bool,
     upload: Option<PathBuf>,
@@ -62,8 +60,6 @@ impl Args {
         let mut timeout = Duration::from_secs(30);
         let mut reconnect = false;
         let mut marker = None;
-        let mut quality = 72_u8;
-        let mut max_width = 1280_u32;
         let mut p2p = std::env::var("AURORA_P2P").ok();
         let mut require_p2p = std::env::var_os("AURORA_REQUIRE_P2P").is_some();
         let mut upload = None;
@@ -85,18 +81,6 @@ impl Args {
                 "--reconnect" => reconnect = true,
                 "--frames-only" => frames_only = true,
                 "--marker" => marker = Some(PathBuf::from(value("--marker")?)),
-                "--quality" => {
-                    quality = value("--quality")?
-                        .parse::<u8>()
-                        .map_err(|_| "--quality 必须是 20-95 的整数".to_string())?
-                        .clamp(20, 95);
-                }
-                "--max-width" => {
-                    max_width = value("--max-width")?
-                        .parse::<u32>()
-                        .map_err(|_| "--max-width 必须是整数".to_string())?
-                        .max(320);
-                }
                 "--p2p" => p2p = Some(value("--p2p")?),
                 "--require-p2p" => require_p2p = true,
                 "--upload" => upload = Some(PathBuf::from(value("--upload")?)),
@@ -118,7 +102,7 @@ impl Args {
                     println!(
                         "aurora-smoke --relay URL --code CODE [--password PASSWORD] \
                          [--output FILE] [--timeout SECS] [--frames-only] [--reconnect] [--marker FILE] \
-                         [--quality 20-95] [--max-width PX] [--p2p IP:PORT] [--require-p2p]\n\
+                         [--p2p IP:PORT] [--require-p2p]\n\
                          [--upload FILE] [--download NAME] [--download-dir DIR]\n\
                          也可通过 AURORA_RELAY / AURORA_CODE / AURORA_PASSWORD / AURORA_P2P / \
                          AURORA_REQUIRE_P2P / AURORA_SMOKE_OUTPUT / AURORA_DOWNLOAD_DIR 提供参数。"
@@ -154,8 +138,6 @@ impl Args {
             timeout,
             reconnect,
             marker,
-            quality,
-            max_width,
             p2p,
             require_p2p,
             upload,
@@ -186,9 +168,9 @@ async fn run() -> Result<(), String> {
         code: args.code.clone(),
         password: args.password.clone(),
         client_name: "Aurora Smoke".into(),
-        quality: args.quality,
-        max_width: args.max_width,
-        target_fps: 15,
+        quality: 92,
+        max_width: 3840,
+        target_fps: 30,
         input_enabled: !args.frames_only,
         allow_clipboard: false,
         allow_clipboard_image: false,

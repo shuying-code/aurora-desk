@@ -96,8 +96,8 @@ impl Default for ControllerConfig {
             code: String::new(),
             password: String::new(),
             client_name: format!("Aurora Desk ({})", std::env::consts::OS),
-            quality: 65,
-            max_width: 1600,
+            quality: crate::settings::ORIGINAL_QUALITY,
+            max_width: crate::settings::ORIGINAL_MAX_WIDTH,
             target_fps: 30,
             input_enabled: true,
             allow_clipboard: false,
@@ -473,9 +473,12 @@ async fn run_controller(
                     return;
                 }
                 ControllerCommand::SetQuality(update) => {
-                    config.quality = update.quality.clamp(20, 95);
-                    config.max_width = update.max_width.clamp(1280, 3840);
-                    config.target_fps = update.target_fps.clamp(15, 120);
+                    config.quality = crate::settings::ORIGINAL_QUALITY;
+                    config.max_width = crate::settings::ORIGINAL_MAX_WIDTH;
+                    config.target_fps = update.target_fps.clamp(
+                        crate::settings::MIN_TARGET_FPS,
+                        crate::settings::MAX_TARGET_FPS,
+                    );
                 }
                 _ => {}
             }

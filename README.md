@@ -270,7 +270,7 @@ cargo run -p aurora-relay --offline
 
 ```powershell
 $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
-'<配对密码>' | cargo run -p aurora-host --offline -- --relay ws://127.0.0.1:18765 --password-stdin --quality 72 --max-width 1600 --fps 20
+'<配对密码>' | cargo run -p aurora-host --offline -- --relay ws://127.0.0.1:18765 --password-stdin --fps 30
 ```
 
 GUI 默认开启剪贴板同步（可在「共享选项」中逐项关闭）；headless host 需要时加 `--clipboard`。单条文本上限 12 KiB；图片为双向 PNG，解码上限 4096×4096、编码后上限 4 MiB。文件剪贴板未实现。

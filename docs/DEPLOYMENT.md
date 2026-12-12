@@ -134,7 +134,7 @@ curl -s https://desk.example.com/api/status
 
 ```powershell
 '<配对密码>' | .\aurora-client.exe host --relay wss://desk.example.com `
-  --password-stdin --quality 72 --max-width 1600 --fps 20 `
+  --password-stdin --fps 30 `
   --p2p <P2P服务IP:8766> `
   --receive-dir D:\AuroraDesk\receive --share-dir D:\AuroraDesk\share
 ```

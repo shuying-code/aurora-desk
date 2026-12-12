@@ -21,7 +21,7 @@ use crate::session::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
     FileDirection, RouteInfo, TransportStats,
 };
-use crate::settings::{Settings, UiMaterial, UiSkin, VideoPreset};
+use crate::settings::{Settings, UiMaterial, UiSkin};
 use crate::theme;
 use crate::ui::{
     background::{FrostGlassBackground, StarMistBackground},
@@ -999,20 +999,6 @@ impl AuroraApp {
         }));
     }
 
-    fn apply_quality_preset(&mut self, preset: VideoPreset) {
-        let (quality, max_width, target_fps) = preset.values();
-        self.settings.quality = quality;
-        self.settings.max_width = max_width;
-        self.settings.target_fps = target_fps;
-        self.schedule_save();
-        self.command(ControllerCommand::SetQuality(aurora_proto::QualityUpdate {
-            quality,
-            max_width,
-            target_fps,
-            monitor_id: self.current_monitor().map(|monitor| monitor.id),
-        }));
-    }
-
     fn sync_background_runtime(&mut self) {
         let config = BackgroundConfig::from_settings(&self.settings);
         if config != self.background_config {
@@ -1745,7 +1731,7 @@ impl AuroraApp {
                     ui.add_space(18.0);
                     for (label, value) in [
                         ("中继", self.settings.relay_url.clone()),
-                        ("画质", format!("{}% · {}p 上限", self.settings.quality, self.settings.max_width)),
+                        ("画质", "原画 · 原始分辨率".to_string()),
                         ("帧率", format!("目标 {} fps", self.settings.target_fps)),
                     ] {
                         ui.horizontal(|ui| {
@@ -2325,10 +2311,7 @@ impl AuroraApp {
                         widgets::metric_row(
                             ui,
                             "画面规格",
-                            &format!(
-                                "{}% · ≤ {}p",
-                                self.settings.quality, self.settings.max_width
-                            ),
+                            "原画 · 原始分辨率",
                             None,
                         );
                         ui.add_space(4.0);
@@ -3179,51 +3162,13 @@ impl AuroraApp {
                             });
                             ui.add_space(10.0);
                             settings_group(ui, "显示与性能", icons::Icon::Monitor, |ui| {
-                                settings_row(ui, "清晰度", "一键切换整体传输预设", |ui| {
-                                    let preset = VideoPreset::from_values(
-                                        self.settings.quality,
-                                        self.settings.max_width,
-                                        self.settings.target_fps,
+                                settings_row(ui, "清晰度", "固定为原画质，无其他档位", |ui| {
+                                    ui.label(
+                                        RichText::new("原画 · 原始分辨率")
+                                            .color(theme::text_mid()),
                                     );
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        for option in VideoPreset::ALL {
-                                            if ui
-                                                .selectable_label(
-                                                    preset == Some(option),
-                                                    option.label(),
-                                                )
-                                                .on_hover_text(option.detail())
-                                                .clicked()
-                                            {
-                                                self.apply_quality_preset(option);
-                                            }
-                                        }
-                                    });
                                     false
                                 });
-                                if settings_row(ui, "画质", "JPEG 压缩质量", |ui| {
-                                    ui.spacing_mut().slider_width = 138.0;
-                                    ui.add(
-                                        egui::Slider::new(&mut self.settings.quality, 20..=92)
-                                            .suffix("%"),
-                                    )
-                                    .changed()
-                                }) {
-                                    self.schedule_save();
-                                    self.sync_quality();
-                                }
-                                if settings_row(ui, "最大宽度", "发送端缩放上限", |ui| {
-                                    ui.spacing_mut().slider_width = 138.0;
-                                    ui.add(
-                                        egui::Slider::new(&mut self.settings.max_width, 1280..=3840)
-                                            .suffix(" px"),
-                                    )
-                                    .changed()
-                                }) {
-                                    self.schedule_save();
-                                    self.sync_quality();
-                                }
                                 if settings_row(
                                     ui,
                                     "目标帧率",
@@ -4042,35 +3987,11 @@ impl AuroraApp {
                             }
                         });
                 }
-                let preset = VideoPreset::from_values(
-                    self.settings.quality,
-                    self.settings.max_width,
-                    self.settings.target_fps,
+                ui.label(
+                    RichText::new("清晰度 · 原画")
+                        .size(10.0)
+                        .color(theme::text_mid()),
                 );
-                egui::ComboBox::from_id_salt("dock-quality-picker")
-                    .selected_text(
-                        RichText::new(format!(
-                            "清晰度 · {}",
-                            preset.map(VideoPreset::label).unwrap_or("自定义")
-                        ))
-                        .size(10.0),
-                    )
-                    .width(98.0)
-                    .show_ui(ui, |ui| {
-                        for option in VideoPreset::ALL {
-                            let selected = preset == Some(option);
-                            let label = format!("{} · {}", option.label(), option.detail());
-                            if ui.selectable_label(selected, label).clicked() {
-                                self.apply_quality_preset(option);
-                            }
-                        }
-                        if ui
-                            .selectable_label(preset.is_none(), "自定义（在设置中微调）")
-                            .clicked()
-                        {
-                            self.page = Page::Settings;
-                        }
-                    });
                 if widgets::icon_text_button(ui, icons::Icon::Keyboard, "键鼠", 30.0).clicked() {
                     self.push_notice("键鼠已由当前窗口接管".into(), theme::success());
                 }
@@ -4111,7 +4032,7 @@ impl AuroraApp {
             },
         );
         if response.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
+            ctx.set_cursor_icon(egui::CursorIcon::Default);
         }
         self.handle_input(ctx, image_rect, &[hud_left, hud_right, hud_center, dock]);
     }
@@ -4445,7 +4366,7 @@ impl AuroraApp {
             canvas
         };
         if response.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
+            ctx.set_cursor_icon(egui::CursorIcon::Default);
         }
         self.handle_input(ctx, image_rect, &[]);
         ui.add_space(4.0);
@@ -4789,31 +4710,10 @@ impl AuroraApp {
                             self.schedule_save();
                         }
                         ui.end_row();
-                        ui.label("画质");
-                        if ui
-                            .add(egui::Slider::new(&mut self.settings.quality, 20..=92).suffix("%"))
-                            .changed()
-                        {
-                            self.schedule_save();
-                            self.sync_quality();
-                        }
-                        ui.end_row();
-                        ui.label("最大宽度");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.settings.max_width, 1280..=3840)
-                                    .suffix(" px"),
-                            )
-                            .changed()
-                        {
-                            self.schedule_save();
-                            self.sync_quality();
-                        }
-                        ui.end_row();
                         ui.label("目标帧率");
                         if ui
                             .add(
-                                egui::Slider::new(&mut self.settings.target_fps, 15..=120)
+                                egui::Slider::new(&mut self.settings.target_fps, 30..=120)
                                     .suffix(" fps"),
                             )
                             .changed()

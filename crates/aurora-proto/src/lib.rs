@@ -185,8 +185,9 @@ pub struct QualityUpdate {
 impl Default for QualityUpdate {
     fn default() -> Self {
         Self {
-            quality: 65,
-            max_width: 1600,
+            // 全链路固定原画质：最高 JPEG 质量 + 原始分辨率上限。
+            quality: 92,
+            max_width: 3840,
             target_fps: 30,
             monitor_id: None,
         }

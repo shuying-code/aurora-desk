@@ -20,11 +20,7 @@ pub struct Args {
     pub name: Option<String>,
     #[arg(long)]
     pub monitor: Option<u32>,
-    #[arg(long, default_value_t = 72)]
-    pub quality: u8,
-    #[arg(long, default_value_t = 1600)]
-    pub max_width: u32,
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(30..=120))]
     pub fps: u8,
     #[arg(long)]
     pub no_input: bool,
@@ -147,8 +143,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         code: args.code,
         password,
         monitor_id: args.monitor,
-        quality: args.quality,
-        max_width: args.max_width,
+        quality: 92,
+        max_width: 3840,
         target_fps: args.fps,
         allow_input: !args.no_input,
         allow_clipboard: args.clipboard,

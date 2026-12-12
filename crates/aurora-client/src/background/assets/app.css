@@ -480,7 +480,7 @@ h1 { font-size: clamp(28px, 3vw, 38px); line-height: 1.18; letter-spacing: -.025
     #03060a;
 }
 
-#screen { display: block; max-width: 100%; max-height: calc(100vh - 260px); cursor: none; outline: none; }
+#screen { display: block; max-width: 100%; max-height: calc(100vh - 260px); cursor: default; outline: none; }
 
 .canvas-empty { position: absolute; display: flex; flex-direction: column; align-items: center; gap: 7px; color: var(--text-low); }
 .canvas-empty strong { color: var(--text-mid); font-size: 13px; font-weight: 500; }
@@ -562,6 +562,7 @@ h1 { font-size: clamp(28px, 3vw, 38px); line-height: 1.18; letter-spacing: -.025
 .settings-control { width: min(230px, 52%); display: flex; justify-content: flex-end; align-items: center; }
 .settings-control input[type="text"], .settings-control input[type="number"], .settings-control select { height: 32px; font-size: 11px; }
 .settings-control input[type="range"] { width: 132px; accent-color: var(--accent); }
+.settings-note { color: var(--text-mid); font-size: 11px; }
 .range-wrap { display: flex; align-items: center; gap: 9px; }
 .range-value { min-width: 52px; text-align: right; color: var(--text-mid); font-family: var(--mono); font-size: 10px; }
 .switch { position: relative; display: inline-flex; width: 38px; height: 21px; flex: none; }

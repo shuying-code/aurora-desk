@@ -146,15 +146,13 @@ $env:RUST_LOG = 'aurora_host=info,warn'
 '<配对密码>' | cargo run -p aurora-host --offline -- `
   --relay ws://127.0.0.1:18765 `
   --password-stdin `
-  --quality 72 `
-  --max-width 1600 `
-  --fps 20
+  --fps 30
 ```
 
 host 参数：
 
 ```text
---relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --clipboard --p2p --receive-dir --receive-quota-gb --share-dir --show-password --list-gpus
+--relay --code --password --password-stdin --password-file --name --monitor --fps --no-input --clipboard --p2p --receive-dir --receive-quota-gb --share-dir --show-password --list-gpus
 ```
 
 host 默认在本地 stdout 打印会话码和掩码密码。需要完整密码完成本机配对时，显式加 `--show-password`；完整值不得贴进公开 issue、聊天记录或验收截图。密码推荐用 `--password-stdin` 或 `--password-file`，避免 `--password` 出现在进程命令行。
@@ -176,7 +174,7 @@ cargo run -p aurora-client --bin aurora-smoke --offline -- `
 `aurora-smoke` 参数：
 
 ```text
---relay --code --password --output --timeout --frames-only --reconnect --marker --quality --max-width --p2p --require-p2p --upload --download --download-dir
+--relay --code --password --output --timeout --frames-only --reconnect --marker --p2p --require-p2p --upload --download --download-dir
 ```
 
 也支持环境变量 `AURORA_RELAY`、`AURORA_CODE`、`AURORA_PASSWORD`、`AURORA_P2P`、`AURORA_REQUIRE_P2P`、`AURORA_SMOKE_OUTPUT`、`AURORA_DOWNLOAD_DIR`。它会：
@@ -341,13 +339,13 @@ cargo run -p aurora-relay --release --offline
 # 终端 3：host（密码用 --password-file 或 --password-stdin，避免命令行泄漏）
 cargo run -p aurora-host --release --offline -- `
   --relay ws://127.0.0.1:18765 --code ABC-DEF-GHJ --password-file <密码文件> `
-  --p2p 127.0.0.1:18766 --max-width 1600 --quality 72 --fps 20
+  --p2p 127.0.0.1:18766 --fps 30
 
 # 终端 4：smoke
 $env:AURORA_PASSWORD = '<配对密码>'
 cargo run -p aurora-client --bin aurora-smoke --release --offline -- `
   --relay ws://127.0.0.1:18765 --code ABC-DEF-GHJ --password $env:AURORA_PASSWORD `
-  --p2p 127.0.0.1:18766 --require-p2p --max-width 1600 --quality 72 `
+  --p2p 127.0.0.1:18766 --require-p2p `
   --timeout 60 --output E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-data-frame-2026-12-04.png
 ```
 

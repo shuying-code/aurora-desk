@@ -67,7 +67,7 @@
 
 ### Host
 
-- [x] `aurora-host` CLI：`--relay --code --password --password-stdin --password-file --name --monitor --quality --max-width --fps --no-input --clipboard --record --p2p --show-password --list-gpus`。
+- [x] `aurora-host` CLI：`--relay --code --password --password-stdin --password-file --name --monitor --fps --no-input --clipboard --record --p2p --show-password --list-gpus`（画质固定原画，`--fps` 30–120）。
 - [x] 会话码生成与本地 stdout 掩码密码；完整密码仅 `--show-password` 显式输出，且不进入 tracing 日志。
 - [x] Noise responder 与 `Hello` / `Welcome`。
 - [x] `xcap` 真实显示器枚举、主屏选择。

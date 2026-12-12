@@ -58,57 +58,15 @@ impl UiSkin {
     }
 }
 
-/// 远程控制的一键清晰度预设，同时调节画质、分辨率上限与目标帧率。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoPreset {
-    /// 低速网络优先流畅度。
-    Smooth,
-    /// 默认值，速度与画质折中。
-    Standard,
-    /// 高分辨率，适合局域网或高速链路。
-    Hd,
-    /// 尽可能保留画质，帧率较低。
-    Original,
-}
-
-impl VideoPreset {
-    pub const ALL: [Self; 4] = [Self::Smooth, Self::Standard, Self::Hd, Self::Original];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Smooth => "流畅",
-            Self::Standard => "标准",
-            Self::Hd => "高清",
-            Self::Original => "原画",
-        }
-    }
-
-    pub fn detail(self) -> &'static str {
-        match self {
-            Self::Smooth => "1280p · 24fps · 低码率",
-            Self::Standard => "1600p · 30fps · 均衡",
-            Self::Hd => "1920p · 60fps · 高画质",
-            Self::Original => "2160p · 30fps · 最高画质",
-        }
-    }
-
-    /// 返回（画质、最大宽度、目标帧率）。
-    pub fn values(self) -> (u8, u32, u8) {
-        match self {
-            Self::Smooth => (45, 1280, 24),
-            Self::Standard => (65, 1600, 30),
-            Self::Hd => (78, 1920, 60),
-            Self::Original => (92, 3840, 30),
-        }
-    }
-
-    /// 当前三项参数与某个预设完全一致时返回该预设，否则视为自定义。
-    pub fn from_values(quality: u8, max_width: u32, target_fps: u8) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|preset| preset.values() == (quality, max_width, target_fps))
-    }
-}
+/// 全链路唯一的画面档位：原画质。
+///
+/// 客户端与服务端都不再提供清晰度/分辨率选项：画面始终按显示器原生
+/// 分辨率传输，JPEG 压缩质量固定为最高档，只有帧率在
+/// [`MIN_TARGET_FPS`]..=[`MAX_TARGET_FPS`] 之间可选。
+pub const ORIGINAL_QUALITY: u8 = 92;
+pub const ORIGINAL_MAX_WIDTH: u32 = 3840;
+pub const MIN_TARGET_FPS: u8 = 30;
+pub const MAX_TARGET_FPS: u8 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -152,8 +110,8 @@ impl Default for Settings {
             relay_url: String::new(),
             p2p_server: String::new(),
             display_name: default_device_name(),
-            quality: 65,
-            max_width: 1600,
+            quality: ORIGINAL_QUALITY,
+            max_width: ORIGINAL_MAX_WIDTH,
             target_fps: 30,
             auto_reconnect: true,
             allow_input: true,
@@ -217,9 +175,9 @@ impl Settings {
     }
 
     pub fn clamp(&mut self) {
-        self.quality = self.quality.clamp(20, 92);
-        self.max_width = self.max_width.clamp(1280, 3840);
-        self.target_fps = self.target_fps.clamp(15, 120);
+        self.quality = ORIGINAL_QUALITY;
+        self.max_width = ORIGINAL_MAX_WIDTH;
+        self.target_fps = self.target_fps.clamp(MIN_TARGET_FPS, MAX_TARGET_FPS);
         self.relay_url = self.relay_url.trim().to_string();
         if self.display_name.trim().is_empty() {
             self.display_name = default_device_name();
@@ -307,8 +265,8 @@ mod tests {
     fn defaults_are_safe_and_valid() {
         let mut settings = Settings::default();
         settings.clamp();
-        assert!(settings.quality >= 20 && settings.quality <= 92);
-        assert!(settings.max_width >= 480);
+        assert_eq!(settings.quality, ORIGINAL_QUALITY);
+        assert_eq!(settings.max_width, ORIGINAL_MAX_WIDTH);
         assert!(!settings.display_name.trim().is_empty());
         assert!(settings.allow_input);
         assert!(settings.allow_clipboard_text);
@@ -340,9 +298,9 @@ mod tests {
             ..Settings::default()
         };
         settings.clamp();
-        assert_eq!(settings.quality, 92);
-        assert_eq!(settings.max_width, 1280);
-        assert_eq!(settings.target_fps, 15);
+        assert_eq!(settings.quality, ORIGINAL_QUALITY);
+        assert_eq!(settings.max_width, ORIGINAL_MAX_WIDTH);
+        assert_eq!(settings.target_fps, MIN_TARGET_FPS);
         assert_eq!(settings.file_receive_quota_gb, 1024);
         assert_eq!(settings.web_ui_port, 1024);
         assert!(!settings.display_name.trim().is_empty());
@@ -421,22 +379,10 @@ mod tests {
     }
 
     #[test]
-    fn video_presets_match_distinct_values_and_default_is_standard() {
-        for preset in VideoPreset::ALL {
-            let (quality, max_width, target_fps) = preset.values();
-            assert_eq!(
-                VideoPreset::from_values(quality, max_width, target_fps),
-                Some(preset)
-            );
-        }
-        assert_eq!(
-            VideoPreset::from_values(
-                Settings::default().quality,
-                Settings::default().max_width,
-                Settings::default().target_fps,
-            ),
-            Some(VideoPreset::Standard)
-        );
-        assert_eq!(VideoPreset::from_values(75, 1600, 20), None);
+    fn default_video_settings_are_original_quality() {
+        let settings = Settings::default();
+        assert_eq!(settings.quality, ORIGINAL_QUALITY);
+        assert_eq!(settings.max_width, ORIGINAL_MAX_WIDTH);
+        assert!((MIN_TARGET_FPS..=MAX_TARGET_FPS).contains(&settings.target_fps));
     }
 }

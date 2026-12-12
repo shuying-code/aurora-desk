@@ -249,8 +249,8 @@ pub extern "C" fn aurora_ping(sequence: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn aurora_set_quality(
-    quality: u32,
-    max_width: u32,
+    _quality: u32,
+    _max_width: u32,
     target_fps: u32,
     monitor_id: i32,
 ) -> i32 {
@@ -258,9 +258,10 @@ pub extern "C" fn aurora_set_quality(
         seal_control(
             session,
             &ControlMessage::SetQuality(QualityUpdate {
-                quality: quality.clamp(20, 95) as u8,
-                max_width: max_width.clamp(1280, 3840),
-                target_fps: target_fps.clamp(15, 120) as u8,
+                // 全链路固定原画质，只有帧率允许在 30..=120 之间。
+                quality: 92,
+                max_width: 3840,
+                target_fps: target_fps.clamp(30, 120) as u8,
                 monitor_id: (monitor_id >= 0).then_some(monitor_id as u32),
             }),
         )
