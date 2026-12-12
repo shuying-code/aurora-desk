@@ -85,9 +85,9 @@ impl VideoPreset {
 
     pub fn detail(self) -> &'static str {
         match self {
-            Self::Smooth => "1080p · 30fps · 低码率",
-            Self::Standard => "1080p · 60fps · 均衡",
-            Self::Hd => "1440p · 60fps · 高画质",
+            Self::Smooth => "1280p · 24fps · 低码率",
+            Self::Standard => "1600p · 30fps · 均衡",
+            Self::Hd => "1920p · 60fps · 高画质",
             Self::Original => "2160p · 30fps · 最高画质",
         }
     }
@@ -95,9 +95,9 @@ impl VideoPreset {
     /// 返回（画质、最大宽度、目标帧率）。
     pub fn values(self) -> (u8, u32, u8) {
         match self {
-            Self::Smooth => (48, 1920, 30),
-            Self::Standard => (72, 1920, 60),
-            Self::Hd => (80, 2560, 60),
+            Self::Smooth => (45, 1280, 24),
+            Self::Standard => (65, 1600, 30),
+            Self::Hd => (78, 1920, 60),
             Self::Original => (92, 3840, 30),
         }
     }
@@ -152,9 +152,9 @@ impl Default for Settings {
             relay_url: String::new(),
             p2p_server: String::new(),
             display_name: default_device_name(),
-            quality: 72,
-            max_width: 1920,
-            target_fps: 60,
+            quality: 65,
+            max_width: 1600,
+            target_fps: 30,
             auto_reconnect: true,
             allow_input: true,
             allow_clipboard_text: true,
@@ -218,8 +218,8 @@ impl Settings {
 
     pub fn clamp(&mut self) {
         self.quality = self.quality.clamp(20, 92);
-        self.max_width = self.max_width.clamp(1920, 3840);
-        self.target_fps = self.target_fps.clamp(30, 120);
+        self.max_width = self.max_width.clamp(1280, 3840);
+        self.target_fps = self.target_fps.clamp(15, 120);
         self.relay_url = self.relay_url.trim().to_string();
         if self.display_name.trim().is_empty() {
             self.display_name = default_device_name();
@@ -341,8 +341,8 @@ mod tests {
         };
         settings.clamp();
         assert_eq!(settings.quality, 92);
-        assert_eq!(settings.max_width, 1920);
-        assert_eq!(settings.target_fps, 30);
+        assert_eq!(settings.max_width, 1280);
+        assert_eq!(settings.target_fps, 15);
         assert_eq!(settings.file_receive_quota_gb, 1024);
         assert_eq!(settings.web_ui_port, 1024);
         assert!(!settings.display_name.trim().is_empty());

@@ -354,7 +354,7 @@ Windows 下 `aurora-client.exe` 按 GUI 子系统链接，双击启动不会再�
 - relay 只看到房间码、密文长度、时序和连接元数据，不能解密 `payload`。
 - 浏览器客户端复用同一 `Noise_XXpsk3` 协议，在 WASM 内完成握手和传输加解密；密码与 PSK 不发送给 relay。WASM 由 relay 同源提供，因此被攻陷的 relay 可以篡改页面代码——这是 Web 部署边界，不能把“同源页面”当成比 relay 更可信。
 - 管理员页面需要登录，公开 `/api/status` 仍只显示聚合计数；受保护 `/api/admin/overview` 会显示完整会话码与来源 IP，但永不显示密码、PSK、密钥、设备名或画面。动态文本全部通过 `textContent` 写入，避免 XSS。
-- relay 当前限制：单房间 2 人、单条 WebSocket JSON 消息 256 KiB、单个二进制 payload 密文 65,535 字节、每连接 16 MiB/s（突发 24 MiB）按字节限流、单房间 60 秒 10 次加入尝试、按来源 IP 60 秒 60 次加入尝试、单 IP 8 个活跃房间/10 分钟 20 次建房尝试、最多 512 个房间；房间寿命 12 小时、无 controller 时 10 分钟空闲清理。出站队列满时用背压等待，不静默丢弃密文。
+- relay 当前限制：单房间 2 人、单条 WebSocket JSON 消息 256 KiB、单个二进制 payload 密文 65,535 字节、单房间 60 秒 10 次加入尝试、按来源 IP 60 秒 60 次加入尝试、单 IP 8 个活跃房间/10 分钟 20 次建房尝试、最多 512 个房间；房间寿命 12 小时、无 controller 时 10 分钟空闲清理。码流速率不设上限，出站队列满时小消息背压等待、过期视频帧直接丢弃。
 - 反向代理后若要让 relay 按真实客户端 IP 限流，必须显式设置 `AURORA_TRUST_PROXY=1`，并只允许可信代理访问 relay；否则会使用 TCP 对端地址（代理 IP）。relay 看不到 Noise 握手结果，密码失败锁定由 host 侧按房间实施（`AURORA_HOST_LOCKOUT=off` 可关闭）。
 - 公网必须使用 `wss://` 并校验证书；relay 自身不做 TLS 终止，需由 Caddy/Nginx 等反向代理终止 TLS。
 - 日志不得记录密码、PSK、会话密钥、屏幕内容或剪贴板内容。host CLI 默认只打印掩码密码；`--show-password` 才会输出完整值，该输出同样不得贴到公开日志。

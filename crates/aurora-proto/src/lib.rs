@@ -185,9 +185,9 @@ pub struct QualityUpdate {
 impl Default for QualityUpdate {
     fn default() -> Self {
         Self {
-            quality: 72,
-            max_width: 1920,
-            target_fps: 60,
+            quality: 65,
+            max_width: 1600,
+            target_fps: 30,
             monitor_id: None,
         }
     }

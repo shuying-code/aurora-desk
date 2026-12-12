@@ -38,7 +38,7 @@
 - [x] 仅 controller 加入时通知 host。
 - [x] 密文 payload 转发。
 - [x] 房间 12 小时寿命、无 controller 时 10 分钟空闲清理。
-- [x] 每连接按字节令牌桶（16 MiB/s，突发 24 MiB）。
+- [x] 每连接按字节令牌桶（16 MiB/s，突发 24 MiB）；后按需移除——中继不再限制码流速率。
 - [x] 256 KiB WebSocket JSON 消息上限、65,535 字节二进制 payload 密文上限。
 - [x] 24 个测试，包含真实 WebSocket 房间生命周期、双向转发、`/health` P2P 状态、同源 HTML/CSS/JS/WASM/PWA 资源、`/api/status` 无秘密字段、管理员登录/限流/受保护成员快照与 12 路并发状态请求。
 - [x] 按房间统计的加入尝试限流（60 秒 10 次）；relay 看不到 Noise 握手结果，尚不是密码失败专用计数。

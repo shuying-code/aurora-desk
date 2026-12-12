@@ -699,11 +699,18 @@ impl AuroraApp {
             let needs_base = self.remote.canvas_size != Some(canvas_size);
             if full || !needs_base {
                 if full || needs_base {
-                    self.remote.canvas.clear();
-                    self.remote.canvas.extend_from_slice(&frame.rgba);
+                    // Take ownership of the freshly decoded buffer (pixels are
+                    // opaque, so premultiplied and unmultiplied are identical).
+                    // H.264 keeps the original for the web/background publish
+                    // below and copies into the retained canvas instead.
+                    if matches!(frame.codec, aurora_proto::Codec::H264) {
+                        self.remote.canvas.clone_from(&frame.rgba);
+                    } else {
+                        self.remote.canvas = std::mem::take(&mut frame.rgba);
+                    }
                     self.remote.canvas_size = Some(canvas_size);
                     let image =
-                        egui::ColorImage::from_rgba_unmultiplied(canvas_size, &self.remote.canvas);
+                        egui::ColorImage::from_rgba_premultiplied(canvas_size, &self.remote.canvas);
                     if let Some(texture) = self.remote.texture.as_mut() {
                         texture.set(image, egui::TextureOptions::LINEAR);
                     } else {
@@ -3209,7 +3216,7 @@ impl AuroraApp {
                                 if settings_row(ui, "最大宽度", "发送端缩放上限", |ui| {
                                     ui.spacing_mut().slider_width = 138.0;
                                     ui.add(
-                                        egui::Slider::new(&mut self.settings.max_width, 1920..=3840)
+                                        egui::Slider::new(&mut self.settings.max_width, 1280..=3840)
                                             .suffix(" px"),
                                     )
                                     .changed()
@@ -4794,7 +4801,7 @@ impl AuroraApp {
                         ui.label("最大宽度");
                         if ui
                             .add(
-                                egui::Slider::new(&mut self.settings.max_width, 1920..=3840)
+                                egui::Slider::new(&mut self.settings.max_width, 1280..=3840)
                                     .suffix(" px"),
                             )
                             .changed()
@@ -4806,7 +4813,7 @@ impl AuroraApp {
                         ui.label("目标帧率");
                         if ui
                             .add(
-                                egui::Slider::new(&mut self.settings.target_fps, 30..=120)
+                                egui::Slider::new(&mut self.settings.target_fps, 15..=120)
                                     .suffix(" fps"),
                             )
                             .changed()
@@ -5037,11 +5044,14 @@ impl eframe::App for AuroraApp {
 
         let hidden = !self.native_window_visible();
         let refresh_ms = if self.status.is_live() {
+            // Decoded frames already request a repaint on their own; the
+            // periodic timer only refreshes idle HUD values (fps/latency
+            // readouts) when the remote picture is static, so a live session
+            // no longer burns CPU redrawing at the target frame rate.
             if hidden {
-                80
+                500
             } else {
-                let target_fps = u64::from(self.settings.target_fps.clamp(30, 120));
-                (1_000 / target_fps).clamp(8, 33)
+                250
             }
         } else if matches!(
             self.status,

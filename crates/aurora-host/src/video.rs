@@ -252,7 +252,7 @@ impl AdaptiveVideo {
         QualityUpdate {
             quality: preferred.quality.saturating_sub(self.level * 10).max(20),
             max_width: width.max(preferred.max_width.min(480)),
-            target_fps: fps.max(u32::from(preferred.target_fps.min(30))) as u8,
+            target_fps: fps.max(u32::from(preferred.target_fps.min(15))) as u8,
             monitor_id: preferred.monitor_id,
         }
     }

@@ -84,7 +84,7 @@ cargo test -p aurora-web-core --offline
 - `FrameChunk` 重组、乱序拒绝、空分片拒绝、同 `seq` 元数据一致性、4 个 inflight 上限、超时清理。
 - 控制消息 bincode 往返与 62 KiB 上限；60 KiB 文件分片同时满足控制消息与 Noise 单包上限。
 - relay JSON base64、错误 JSON 无重复 `type` 键。
-- relay 创建/加入房间、重复创建、满房、无效码、按字节限流、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、可信代理头，以及真实 WebSocket 生命周期与 payload 转发。
+- relay 创建/加入房间、重复创建、满房、无效码、按房间/按来源 IP 加入尝试限流、单 IP 活跃房间与建房配额、可信代理头，以及真实 WebSocket 生命周期与 payload 转发。
 - 管理员登录/登出、错误口令、按 IP 登录限流、30 分钟滑动 Cookie、`HttpOnly + SameSite=Strict`、可信 HTTPS 代理下的 `Secure`、未登录 401、受保护在线成员快照与完整会话码。
 - P2P 探测帧编解码、host/controller 配对、nonce 换代清理旧 peer、房间过期、房间上限、按 IP 限流、畸形 UDP 包拒绝、基础 STUN Binding/XOR-MAPPED-ADDRESS、双 socket 打洞、等待期间缓存打洞包与大 JSON 回复不触发 Windows `WSAEMSGSIZE`。
 - P2P 数据面：打洞后 QUIC + Noise 双向消息往返、错误 `session_id` 无法完成握手、60 KiB `FrameChunk` 跨多个 UDP datagram 传输、QUIC keep-alive/idle timeout、传输统计中的 UDP datagram/字节计数。

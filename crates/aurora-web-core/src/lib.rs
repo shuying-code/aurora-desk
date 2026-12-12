@@ -259,8 +259,8 @@ pub extern "C" fn aurora_set_quality(
             session,
             &ControlMessage::SetQuality(QualityUpdate {
                 quality: quality.clamp(20, 95) as u8,
-                max_width: max_width.max(1920),
-                target_fps: target_fps.clamp(30, 120) as u8,
+                max_width: max_width.clamp(1280, 3840),
+                target_fps: target_fps.clamp(15, 120) as u8,
                 monitor_id: (monitor_id >= 0).then_some(monitor_id as u32),
             }),
         )

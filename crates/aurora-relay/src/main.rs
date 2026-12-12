@@ -43,10 +43,6 @@ const P2P_PORT_DEFAULT: u16 = aurora_proto::DEFAULT_PORT;
 /// Every relay payload is one complete Noise transport message, so the wire
 /// limit is 65,535 bytes including the 16-byte AEAD tag.
 const MAX_PAYLOAD_BYTES: usize = MAX_WIRE_PAYLOAD + 16;
-// Frame chunks dominate traffic; count bytes, not messages, so a 20 fps
-// 1600x900 stream does not trip the limiter. This is ~16 MiB/s sustained.
-const RATE_BYTES_PER_SECOND: f64 = 16.0 * 1024.0 * 1024.0;
-const RATE_BYTE_BURST: f64 = 24.0 * 1024.0 * 1024.0;
 // Keep relay buffering bounded so a slow client cannot accumulate hundreds of
 // encrypted frame chunks in memory. A short queue (~0.8s of video at 20 fps
 // worst-case, never exceeding 16 x ~65 KiB per peer) absorbs transient TCP
@@ -211,8 +207,6 @@ struct AppState {
     trust_proxy: bool,
     p2p: Option<RendezvousServer>,
     admin: AdminAuth,
-    rate_limit_bps: f64,
-    rate_burst_bytes: f64,
     /// Extra browser origins allowed to open `/ws`. Empty keeps the secure
     /// same-origin default for `/app`; native clients send no Origin header.
     allowed_origins: Vec<String>,
@@ -221,15 +215,7 @@ struct AppState {
 impl AppState {
     #[cfg(test)]
     fn new(max_rooms: usize) -> Self {
-        Self::build(
-            max_rooms,
-            false,
-            None,
-            AdminAuth::disabled(),
-            Vec::new(),
-            RATE_BYTES_PER_SECOND,
-            RATE_BYTE_BURST,
-        )
+        Self::build(max_rooms, false, None, AdminAuth::disabled(), Vec::new())
     }
 
     #[cfg(test)]
@@ -248,22 +234,12 @@ impl AppState {
             p2p,
             admin,
             allowed_origins_from_env(),
-            env_positive_number("AURORA_RELAY_RATE_LIMIT_BPS").unwrap_or(RATE_BYTES_PER_SECOND),
-            env_positive_number("AURORA_RELAY_RATE_BURST_BYTES").unwrap_or(RATE_BYTE_BURST),
         )
     }
 
     #[cfg(test)]
     fn with_admin(max_rooms: usize, admin: AdminAuth) -> Self {
-        Self::build(
-            max_rooms,
-            false,
-            None,
-            admin,
-            Vec::new(),
-            RATE_BYTES_PER_SECOND,
-            RATE_BYTE_BURST,
-        )
+        Self::build(max_rooms, false, None, admin, Vec::new())
     }
 
     fn build(
@@ -272,8 +248,6 @@ impl AppState {
         p2p: Option<RendezvousServer>,
         admin: AdminAuth,
         allowed_origins: Vec<String>,
-        rate_limit_bps: f64,
-        rate_burst_bytes: f64,
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(RelayState::new(max_rooms))),
@@ -281,26 +255,8 @@ impl AppState {
             p2p,
             admin,
             allowed_origins,
-            rate_limit_bps,
-            rate_burst_bytes,
         }
     }
-}
-
-/// Parses a strictly positive finite number from an environment variable;
-/// `None` keeps the built-in default. A present-but-invalid value is reported
-/// by the caller so operators notice configuration mistakes.
-fn env_positive_number(name: &str) -> Option<f64> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value > 0.0)
-}
-
-fn env_set_nonempty(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
 #[tokio::main]
@@ -328,16 +284,6 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(MAX_ROOMS_DEFAULT);
-    if env_set_nonempty("AURORA_RELAY_RATE_LIMIT_BPS")
-        && env_positive_number("AURORA_RELAY_RATE_LIMIT_BPS").is_none()
-    {
-        warn!("AURORA_RELAY_RATE_LIMIT_BPS is set but not a positive number of bytes per second; using the default");
-    }
-    if env_set_nonempty("AURORA_RELAY_RATE_BURST_BYTES")
-        && env_positive_number("AURORA_RELAY_RATE_BURST_BYTES").is_none()
-    {
-        warn!("AURORA_RELAY_RATE_BURST_BYTES is set but not a positive number of bytes; using the default");
-    }
     let admin = load_admin_auth()?;
     if admin.is_enabled() {
         if admin.password_change_required() {
@@ -1489,7 +1435,6 @@ async fn run_peer(
     tx: &mpsc::Sender<PeerOutbound>,
     receiver: &mut futures_util::stream::SplitStream<WebSocket>,
 ) -> anyhow::Result<()> {
-    let mut limiter = RateLimiter::new(state.rate_burst_bytes, state.rate_limit_bps);
     loop {
         let message = match next_peer_message(receiver, Duration::from_secs(120)).await {
             Ok(message) => message,
@@ -1497,15 +1442,6 @@ async fn run_peer(
         };
         match message {
             PeerInput::Payload(data) => {
-                let cost = data.len().max(1) as f64;
-                if !limiter.allow(cost) {
-                    let _ = tx
-                        .send(PeerOutbound::Json(RelayServerMessage::Error {
-                            error: RelayError::RateLimited,
-                        }))
-                        .await;
-                    return Ok(());
-                }
                 if data.len() > MAX_PAYLOAD_BYTES {
                     let _ = tx
                         .send(PeerOutbound::Json(RelayServerMessage::Error {
@@ -1518,18 +1454,6 @@ async fn run_peer(
                 touch_room(state, code);
             }
             PeerInput::Json(message) => {
-                let cost = match &message {
-                    RelayClientMessage::Payload { data } => data.len().max(1) as f64,
-                    _ => 64.0,
-                };
-                if !limiter.allow(cost) {
-                    let _ = tx
-                        .send(PeerOutbound::Json(RelayServerMessage::Error {
-                            error: RelayError::RateLimited,
-                        }))
-                        .await;
-                    return Ok(());
-                }
                 match message {
                     RelayClientMessage::Payload { data } => {
                         if data.len() > MAX_PAYLOAD_BYTES {
@@ -1580,8 +1504,31 @@ async fn forward_to_peer(
     role: Role,
     message: PeerOutbound,
 ) -> anyhow::Result<()> {
-    if let Some(target) = target_peer(state, code, role, peer_id) {
-        tokio::time::timeout(Duration::from_secs(5), target.tx.send(message)).await??;
+    let Some(target) = target_peer(state, code, role, peer_id) else {
+        return Ok(());
+    };
+    // Payloads this large carry screen video: when the target peer's bounded
+    // outbound queue is full the pixels in them are already stale, so they are
+    // dropped with a short breather instead of stalling the sender. That
+    // couples the relay's bounded queue to host-side adaptive quality instead
+    // of a five-second stall that ends in a session disconnect.
+    let video = match &message {
+        PeerOutbound::Payload(data) => data.len() >= 16 * 1024,
+        PeerOutbound::Json(RelayServerMessage::Payload { data }) => data.len() >= 16 * 1024,
+        PeerOutbound::Json(_) => false,
+    };
+    let grace = if video {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(5)
+    };
+    match tokio::time::timeout(grace, target.tx.send(message)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(anyhow::anyhow!("target peer left the room")),
+        Err(_) if video => {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        Err(_) => return Err(anyhow::anyhow!("target peer outbound queue stalled")),
     }
     Ok(())
 }
@@ -1803,38 +1750,6 @@ async fn next_peer_message(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RateLimiter {
-    tokens: f64,
-    burst: f64,
-    rate: f64,
-    last: Instant,
-}
-
-impl RateLimiter {
-    fn new(burst: f64, rate: f64) -> Self {
-        Self {
-            tokens: burst,
-            burst,
-            rate,
-            last: Instant::now(),
-        }
-    }
-
-    fn allow(&mut self, cost: f64) -> bool {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last).as_secs_f64();
-        self.last = now;
-        self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
-        if self.tokens >= cost {
-            self.tokens -= cost;
-            true
-        } else {
-            false
-        }
-    }
-}
-
 fn spawn_janitor(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(30));
@@ -2017,14 +1932,6 @@ mod tests {
             resolve_client_ip(peer, &real_ip, true),
             "198.51.100.8".parse::<IpAddr>().unwrap()
         );
-    }
-
-    #[test]
-    fn rate_limiter_has_burst_then_refills() {
-        let mut limiter = RateLimiter::new(2.0, 1.0);
-        assert!(limiter.allow(1.0));
-        assert!(limiter.allow(1.0));
-        assert!(!limiter.allow(1.0));
     }
 
     #[test]
@@ -2871,15 +2778,7 @@ mod tests {
     #[tokio::test]
     async fn admin_cookie_is_marked_secure_only_for_trusted_https_proxy() {
         let admin = AdminAuth::enabled("operator".into(), "correct horse battery staple".into());
-        let state = AppState::build(
-            4,
-            true,
-            None,
-            admin,
-            Vec::new(),
-            RATE_BYTES_PER_SECOND,
-            RATE_BYTE_BURST,
-        );
+        let state = AppState::build(4, true, None, admin, Vec::new());
         let (addr, server) = spawn_http_server(state).await;
         let client = reqwest::Client::new();
         let response = client

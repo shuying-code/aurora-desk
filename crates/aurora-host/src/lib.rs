@@ -132,9 +132,9 @@ impl Default for HostConfig {
             password: None,
             device_name: default_device_name(),
             monitor_id: None,
-            quality: 72,
-            max_width: 1920,
-            target_fps: 60,
+            quality: 65,
+            max_width: 1600,
+            target_fps: 30,
             allow_input: true,
             allow_clipboard: false,
             record_dir: None,
@@ -614,8 +614,8 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         target: selected,
         quality: QualityUpdate {
             quality: config.quality.clamp(20, 92),
-            max_width: config.max_width.clamp(1920, 3840),
-            target_fps: config.target_fps.clamp(30, 120),
+            max_width: config.max_width.clamp(1280, 3840),
+            target_fps: config.target_fps.clamp(15, 120),
             monitor_id: None,
         },
         injector,
@@ -1623,8 +1623,8 @@ async fn stream_loop(
 
 fn apply_quality(state: &mut SharedState, update: QualityUpdate) {
     state.quality.quality = update.quality.clamp(20, 92);
-    state.quality.max_width = update.max_width.clamp(1920, 3840);
-    state.quality.target_fps = update.target_fps.clamp(30, 120);
+    state.quality.max_width = update.max_width.clamp(1280, 3840);
+    state.quality.target_fps = update.target_fps.clamp(15, 120);
     if let Some(id) = update.monitor_id {
         if let Some(target) = state.targets.iter().find(|target| target.monitor.id == id) {
             state.target = target.clone();
@@ -1709,8 +1709,17 @@ fn capture_stage(
             idle_ticks = 0;
         }
         let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
+        // Idle screens settle into a 10 Hz capture cadence so a static
+        // desktop stops paying the full target frame rate; the 1-in-N diff
+        // keeps detecting motion within a fraction of a second, and any
+        // input/settings wake still lands on the very next tick.
+        let paced = if idle_ticks >= IDLE_DIFF_EVERY_N * 3 {
+            interval.max(Duration::from_millis(100))
+        } else {
+            interval
+        };
         let tick_start = tokio::time::Instant::now();
-        next_slot = Some(tick_start + interval);
+        next_slot = Some(tick_start + paced);
         let started = Instant::now();
         let captured = shared_capture.sample(&mut source, monitor_id);
         let capture_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -1818,6 +1827,12 @@ fn capture_stage(
         } else {
             0
         };
+        // A capture round that overran its slot would otherwise wake
+        // immediately (`tick_start + paced` is already in the past) and
+        // busy-spin; give the next round a minimal spacing instead.
+        if next_slot.is_some_and(|at| at <= tokio::time::Instant::now()) {
+            next_slot = Some(tokio::time::Instant::now() + Duration::from_millis(20));
+        }
     }
 }
 

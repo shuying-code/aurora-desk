@@ -158,7 +158,6 @@ relay 与 host 的关键日志使用 `redact_code` 脱敏会话码。host 的按
 
 已实现的基础限制：
 
-- 每连接按字节令牌桶：16 MiB/s，突发 24 MiB；
 - 单条 WebSocket JSON 消息 256 KiB、单个二进制 payload 密文 65,535 字节；
 - 最多 512 个房间（可配置）；
 - 单房间 1 host + 1 controller；

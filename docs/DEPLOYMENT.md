@@ -99,8 +99,6 @@ relay 全部环境变量（同一份适用于裸二进制与容器）：
 | `AURORA_ADMIN_USERNAME` | `admin` | 管理员账号，1–64 字符 |
 | `AURORA_ADMIN_PASSWORD` | 未设置 | 12–128 字符；未设置时 `/admin` 登录禁用、受保护接口全部拒绝 |
 | `AURORA_TRUST_PROXY` | 未设置 | 仅在 `8765` 只接受可信反向代理访问时置 `1`；启用后按 `X-Real-IP`/`X-Forwarded-For` 限流，`X-Forwarded-Proto: https` 会给管理员 Cookie 加 `Secure` |
-| `AURORA_RELAY_RATE_LIMIT_BPS` | `16777216`（16 MiB/s） | 单连接按字节限流速率 |
-| `AURORA_RELAY_RATE_BURST_BYTES` | `25165824`（24 MiB） | 单连接突发额度 |
 | `AURORA_ALLOWED_ORIGINS` | 空 | 额外允许的跨源 WebSocket Origin，逗号分隔；同源与不带 Origin 的桌面客户端始终允许 |
 | `AURORA_P2P_BIND` | 未设置 | 设为 `0.0.0.0:8766` 时同进程启动 UDP rendezvous；不需要 P2P 就保持未设置 |
 | `AURORA_P2P_MAX_ROOMS` | `1024` | 打洞房间上限 |

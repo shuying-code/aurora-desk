@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、代际去重、路径净化、常量 | 已实现，22 个测试 |
 | `aurora-file` | library | 文件接收/发送状态机：安全文件名、临时文件、长度与 SHA-256 校验、原子改名、共享目录扫描、单遍摘要与磁盘配额 | 已实现，11 个测试；relay 回环双向文件 smoke 通过 |
-| `aurora-relay` | binary | WebSocket 房间、密文转发、按字节/按房间/按来源 IP 限流、背压、房间清理；管理员登录、受保护在线成员快照、浏览器远控入口；可选内嵌 UDP rendezvous | 已实现，24 个测试，含真实 WebSocket、管理员 Cookie/限流/登录态、在线成员与 Secure Cookie、`/health` P2P 字段、同源 HTML/CSS/JS/WASM/PWA 资源与公开状态泄漏检查 |
+| `aurora-relay` | binary | WebSocket 房间、密文转发、按房间/按来源 IP 限流、背压、房间清理；管理员登录、受保护在线成员快照、浏览器远控入口；可选内嵌 UDP rendezvous | 已实现，24 个测试，含真实 WebSocket、管理员 Cookie/限流/登录态、在线成员与 Secure Cookie、`/health` P2P 字段、同源 HTML/CSS/JS/WASM/PWA 资源与公开状态泄漏检查 |
 | `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-server` / `aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
 | `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
 | `aurora-clipboard` | library | 独立阻塞线程上的文本剪贴板桥接 | 已实现，1 个测试；待双机实机验收 |
@@ -197,10 +197,10 @@ host 会钳制参数并通知采集线程。设置是“手动生效”，不是
 
 客户端在远程会话底栏与「设置」页提供一键清晰度预设，同时写入画质、最大宽度与帧率：
 
-- 流畅：质量 48、最大宽度 960、30 fps；
-- 标准：质量 72、最大宽度 1600、20 fps（默认值）；
-- 高清：质量 80、最大宽度 1920、16 fps；
-- 原画：质量 92、最大宽度 3840、12 fps。
+- 流畅：质量 45、最大宽度 1280、24 fps；
+- 标准：质量 65、最大宽度 1600、30 fps（默认值）；
+- 高清：质量 78、最大宽度 1920、60 fps；
+- 原画：质量 92、最大宽度 3840、30 fps。
 
 三项参数与预设不一致时显示“自定义”，仍可通过滑块单独微调。浏览器 UI 的会话顶栏提供同样的预设切换。
 
