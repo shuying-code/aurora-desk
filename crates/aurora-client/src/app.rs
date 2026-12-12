@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -11,7 +11,7 @@ use aurora_proto::{
 use bytes::Bytes;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText,
-    Sense, Stroke, Vec2,
+    NumExt, Sense, Stroke, Vec2,
 };
 use zeroize::Zeroize;
 
@@ -81,6 +81,9 @@ struct RemoteView {
     cursor_shape_req: Option<(u64, Instant)>,
     resync_requested_at: Option<Instant>,
     resync_due: bool,
+    /// 最近一次把合成画面同步给本机浏览器 UI 的时间。局部帧也同步，
+    /// 但按节流上限合并，避免回环编码占用过多 CPU。
+    last_browser_publish: Option<Instant>,
 }
 
 /// A decoded cursor glyph and its (lazily uploaded) GPU texture.
@@ -139,6 +142,7 @@ impl Default for RemoteView {
             cursor_shape_req: None,
             resync_requested_at: None,
             resync_due: false,
+            last_browser_publish: None,
         }
     }
 }
@@ -181,6 +185,28 @@ fn blit_rgba(
     true
 }
 
+/// 从一次事件排空批次里选最终要上屏的帧序列。
+///
+/// 中继与 P2P 两条路径的到达顺序不保证，关键帧重建整块画布、局部帧
+/// 只补一个区域：返回"最新关键帧 → 其后的最新局部帧"两个槽位，序号
+/// 不大于关键帧的局部帧内容已被覆盖，不再上屏。
+fn select_batch_frames(
+    best_full: Option<RemoteFrame>,
+    newest_partial: Option<RemoteFrame>,
+) -> Vec<RemoteFrame> {
+    let mut pending = Vec::with_capacity(2);
+    let base_seq = best_full.as_ref().map(|frame| frame.seq);
+    if let Some(frame) = best_full {
+        pending.push(frame);
+    }
+    if let Some(frame) = newest_partial {
+        if base_seq.is_none_or(|seq| frame.seq > seq) {
+            pending.push(frame);
+        }
+    }
+    pending
+}
+
 pub struct AuroraApp {
     runtime: tokio::runtime::Handle,
     page: Page,
@@ -199,6 +225,14 @@ pub struct AuroraApp {
     route: Option<RouteInfo>,
     remote: RemoteView,
     remote_fullscreen: bool,
+    /// 最近一次记忆的当前显示器逻辑尺寸，用于跨显示器拖动时的窗口适配。
+    monitor_size: Option<Vec2>,
+    /// 首个可见帧后完成一次窗口尺寸适配，避免与用户手动缩放打架。
+    window_fit_done: bool,
+    /// 最近几次链路 RTT 样本：临时降帧率用，样本好转后自动恢复。
+    latency_samples: VecDeque<u32>,
+    /// 因高延迟临时把目标帧率压到 30 后处于生效状态。
+    latency_fps_clamped: bool,
     share_code: String,
     share_password: String,
     share_running: bool,
@@ -283,6 +317,10 @@ impl AuroraApp {
             route: None,
             remote: RemoteView::default(),
             remote_fullscreen: false,
+            monitor_size: None,
+            window_fit_done: false,
+            latency_samples: VecDeque::new(),
+            latency_fps_clamped: false,
             share_code: generate_session_code(),
             share_password: generate_password(),
             share_running: false,
@@ -552,7 +590,12 @@ impl AuroraApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
-        let mut latest_frame: Option<RemoteFrame> = None;
+        // 一个处理批次可能同时包含关键帧和局部帧（两条传输路径到达
+        // 顺序不保证）。关键帧重建整块画布，局部帧只更新一个区域：
+        // 两者分槽保留——先上最新关键帧，再在其上叠加更新的局部帧，
+        // 否则被丢弃的局部帧区域会一直缺块到下一次关键帧。
+        let mut best_full: Option<RemoteFrame> = None;
+        let mut newest_partial: Option<RemoteFrame> = None;
         let mut notices = Vec::new();
         let mut clipboard_notice = None;
         let mut events = Vec::new();
@@ -565,7 +608,8 @@ impl AuroraApp {
             match event {
                 ControllerEvent::Status(status) => {
                     if status.session_id() != self.status.session_id() {
-                        latest_frame = None;
+                        best_full = None;
+                        newest_partial = None;
                         self.background_runtime.clear_frame();
                     }
                     if matches!(
@@ -592,19 +636,18 @@ impl AuroraApp {
                 }
                 ControllerEvent::Frame(frame) => {
                     if self.status.session_id() == Some(frame.session_id) {
-                        // Prefer any full keyframe in this drain batch: it
-                        // redefines the canvas and makes older/later patches
-                        // redundant, while a dropped keyframe would leave the
-                        // retained canvas permanently desynced.
-                        let keep = match &latest_frame {
-                            None => true,
-                            Some(current) if current.is_full() => {
-                                frame.is_full() && frame.seq > current.seq
+                        if frame.is_full() {
+                            if best_full
+                                .as_ref()
+                                .is_none_or(|current| frame.seq > current.seq)
+                            {
+                                best_full = Some(frame);
                             }
-                            Some(current) => frame.is_full() || frame.seq > current.seq,
-                        };
-                        if keep {
-                            latest_frame = Some(frame);
+                        } else if newest_partial
+                            .as_ref()
+                            .is_none_or(|current| frame.seq > current.seq)
+                        {
+                            newest_partial = Some(frame);
                         }
                     }
                 }
@@ -633,10 +676,23 @@ impl AuroraApp {
                 ControllerEvent::PlainVideoEnabled => {}
                 ControllerEvent::Latency(ms) => {
                     self.remote.latency_ms = Some(ms);
-                    if ms > 200 && self.settings.target_fps > 30 {
-                        self.settings.target_fps = 30;
-                        self.schedule_save();
-                        self.sync_quality();
+                    // 高延迟只做临时降档：连续样本显示链路拥堵时把远端
+                    // 帧率压到 30，链路恢复后自动回到用户设置的档位。
+                    // 不再写入持久设置，避免一次网络抖动把画面永久锁低。
+                    self.latency_samples.push_back(ms);
+                    while self.latency_samples.len() > 4 {
+                        self.latency_samples.pop_front();
+                    }
+                    let average: u32 =
+                        self.latency_samples.iter().sum::<u32>() / self.latency_samples.len() as u32;
+                    if average > 200 && self.settings.target_fps > 30 {
+                        if !self.latency_fps_clamped {
+                            self.latency_fps_clamped = true;
+                            self.send_quality_fps(30);
+                        }
+                    } else if average <= 120 && self.latency_fps_clamped {
+                        self.latency_fps_clamped = false;
+                        self.send_quality_fps(self.settings.target_fps);
                     }
                 }
                 ControllerEvent::Notice(level, text) => {
@@ -742,7 +798,9 @@ impl AuroraApp {
         if let Some(text) = clipboard_notice {
             self.push_notice(text, theme::text_mid());
         }
-        if let Some(mut frame) = latest_frame {
+        for (batch_index, mut frame) in
+            select_batch_frames(best_full, newest_partial).into_iter().enumerate()
+        {
             if crate::session::accepts_frame(self.remote.last_seq, frame.seq) {
                 self.remote.last_seq = frame.seq;
                 self.remote.displayed_monitor = Some(frame.monitor_id);
@@ -800,6 +858,32 @@ impl AuroraApp {
                                 patch,
                                 egui::TextureOptions::LINEAR,
                             );
+                            // The loopback browser UI paints whole frames only,
+                            // so sync the freshly composed canvas there too
+                            // (throttled: it is re-encoded per poll on demand).
+                            if self.background_config.web_ui_enabled {
+                                let now = Instant::now();
+                                let due = self
+                                    .remote
+                                    .last_browser_publish
+                                    .map(|at| now.duration_since(at) >= Duration::from_millis(40))
+                                    .unwrap_or(true)
+                                    // 同批里的"关键帧后局部帧"必须立即同步，
+                                    // 否则浏览器画面会停在关键帧那一刻。
+                                    || batch_index > 0;
+                                if due {
+                                    self.remote.last_browser_publish = Some(now);
+                                    self.background_runtime.publish_frame(FramePacket {
+                                        session_id: frame.session_id,
+                                        seq: frame.seq,
+                                        width: frame.frame_width,
+                                        height: frame.frame_height,
+                                        image: FrameImage::Rgba(std::sync::Arc::new(
+                                            self.remote.canvas.clone(),
+                                        )),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -813,7 +897,12 @@ impl AuroraApp {
                 self.remote.bandwidth_kbps =
                     self.remote.jpeg_bytes as f32 * 8.0 * self.remote.fps_estimate / 1000.0;
                 self.remote.last_frame_at = Some(frame.received_at);
+                // The texture changed this pass: repaint immediately so the
+                // newest picture lands on screen without waiting for the
+                // periodic HUD timer.
+                ctx.request_repaint();
                 if full {
+                    self.remote.last_browser_publish = Some(Instant::now());
                     self.background_runtime.publish_frame(FramePacket {
                         session_id: frame.session_id,
                         seq: frame.seq,
@@ -1249,6 +1338,20 @@ impl AuroraApp {
         }));
     }
 
+    /// 只改帧率档位、不动持久设置的画质同步，用于临时降档后恢复。
+    fn send_quality_fps(&mut self, target_fps: u8) {
+        self.command(ControllerCommand::SetQuality(aurora_proto::QualityUpdate {
+            quality: self.settings.quality,
+            max_width: self.settings.max_width,
+            target_fps,
+            monitor_id: self
+                .remote
+                .remote_monitors
+                .first()
+                .map(|monitor| monitor.id),
+        }));
+    }
+
     fn sync_background_runtime(&mut self) {
         let config = BackgroundConfig::from_settings(&self.settings);
         if config != self.background_config {
@@ -1312,6 +1415,41 @@ impl AuroraApp {
             background::set_native_taskbar_visibility(self.window_hwnd, true);
             self.window_hidden = false;
             self.window_hidden_since = None;
+        }
+    }
+
+    /// 让窗口适配当前显示器：首帧与跨屏拖动时把初始尺寸和最小尺寸
+    /// 同时收紧到显示器可用范围内，避免高 DPI 小屏上窗口超出屏幕。
+    #[cfg(not(target_os = "android"))]
+    fn fit_window_to_monitor(&mut self, ctx: &egui::Context) {
+        if self.remote_fullscreen || self.quit_requested {
+            return;
+        }
+        let Some(monitor) = ctx.input(|input| input.viewport().monitor_size) else {
+            return;
+        };
+        if monitor.x < 120.0 || monitor.y < 120.0 {
+            return;
+        }
+        let changed = self.monitor_size != Some(monitor);
+        self.monitor_size = Some(monitor);
+        if self.window_fit_done && !changed {
+            return;
+        }
+        self.window_fit_done = true;
+        // `monitor_size` 不含任务栏等系统占用，预留边距后作为可用工作区。
+        let work = (monitor - Vec2::new(0.0, 48.0)).at_least(Vec2::new(480.0, 320.0));
+        let min = Vec2::new(560.0, 420.0).min(work);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
+        // 只有当当前窗口确实超出该显示器工作区时才收缩；用户保存的
+        // 窗口尺寸只要放得下就保留，不每次启动强制回默认尺寸。
+        let overflows = ctx
+            .input(|input| input.viewport().inner_rect)
+            .map(|rect| rect.width() > work.x || rect.height() > work.y)
+            .unwrap_or(true);
+        if changed && overflows {
+            let target = Vec2::new(1100.0, 700.0).min(work);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
         }
     }
 
@@ -3773,28 +3911,35 @@ impl AuroraApp {
         );
         paint_hud_panel(ui, hud_left);
 
-        let hud_center_width = 120.0_f32;
-        let hud_center = Rect::from_min_size(
-            egui::pos2(canvas.center().x - hud_center_width * 0.5, canvas.top() + 14.0),
-            Vec2::new(hud_center_width, 52.0),
-        );
-        paint_hud_panel(ui, hud_center);
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(hud_center.shrink2(Vec2::new(6.0, 8.0)))
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                let (fullscreen_icon, fullscreen_label) = if immersive {
-                    (icons::Icon::FullscreenExit, "退出全屏")
-                } else {
-                    (icons::Icon::Fullscreen, "全屏")
-                };
-                if widgets::icon_text_button(ui, fullscreen_icon, fullscreen_label, 30.0).clicked()
-                {
-                    self.toggle_remote_fullscreen(ctx);
-                }
-            },
-        );
+        // 窄窗口时顶部中间 HUD 会和左侧状态 HUD 重叠，改为只靠底部
+        // 工具栏里的全屏按钮。
+        let mut blocked_rects = vec![hud_left];
+        if canvas.width() >= 620.0 {
+            let hud_center_width = 120.0_f32;
+            let hud_center = Rect::from_min_size(
+                egui::pos2(canvas.center().x - hud_center_width * 0.5, canvas.top() + 14.0),
+                Vec2::new(hud_center_width, 52.0),
+            );
+            blocked_rects.push(hud_center);
+            paint_hud_panel(ui, hud_center);
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(hud_center.shrink2(Vec2::new(6.0, 8.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let (fullscreen_icon, fullscreen_label) = if immersive {
+                        (icons::Icon::FullscreenExit, "退出全屏")
+                    } else {
+                        (icons::Icon::Fullscreen, "全屏")
+                    };
+                    if widgets::icon_text_button(ui, fullscreen_icon, fullscreen_label, 30.0)
+                        .clicked()
+                    {
+                        self.toggle_remote_fullscreen(ctx);
+                    }
+                },
+            );
+        }
 
         icons::paint(
             ui.painter(),
@@ -3829,6 +3974,7 @@ impl AuroraApp {
             egui::pos2(canvas.center().x, canvas.bottom() - 34.0),
             Vec2::new(dock_width, 44.0),
         );
+        blocked_rects.push(dock);
         paint_hud_panel(ui, dock);
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -3917,7 +4063,7 @@ impl AuroraApp {
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Default);
         }
-        self.handle_input(ctx, image_rect, &[hud_left, hud_center, dock]);
+        self.handle_input(ctx, image_rect, &blocked_rects);
     }
 
     fn file_window(&mut self, ctx: &egui::Context) {
@@ -4700,6 +4846,8 @@ impl eframe::App for AuroraApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_window_state();
+        #[cfg(not(target_os = "android"))]
+        self.fit_window_to_monitor(ctx);
         self.handle_close_request(ctx);
         self.drain_background_commands(ctx);
         self.poll_relay_test();
@@ -4802,9 +4950,10 @@ impl eframe::App for AuroraApp {
                     }),
             )
             .show(ctx, |ui| {
+                // 小窗/小屏时连接与帮助页整体滚动；设置页自身带滚动区，
+                // 不套外层滚动，避免嵌套滚动冲突。
                 let scrollable = !remote_live
                     && self.page != Page::Settings
-                    && self.page != Page::Help
                     && ui.available_height() < 620.0;
                 if scrollable {
                     egui::ScrollArea::vertical()
@@ -5380,5 +5529,54 @@ mod tests {
             Some(expected)
         );
         assert_eq!(parse_share_pair("ABC-DEF-GHJ"), None);
+    }
+
+    fn frame(seq: u64, patch: bool) -> RemoteFrame {
+        RemoteFrame {
+            session_id: 1,
+            seq,
+            timestamp_ms: seq,
+            monitor_id: 0,
+            frame_width: 8,
+            frame_height: 8,
+            x: if patch { 4 } else { 0 },
+            y: if patch { 4 } else { 0 },
+            width: if patch { 4 } else { 8 },
+            height: if patch { 4 } else { 8 },
+            rgba: vec![0; if patch { 4 * 4 * 4 } else { 8 * 8 * 4 }],
+            codec: aurora_proto::Codec::Jpeg,
+            jpeg: Vec::new(),
+            received_at: Instant::now(),
+            jpeg_bytes: 0,
+            via_p2p: false,
+        }
+    }
+
+    #[test]
+    fn batch_selection_keeps_keyframe_and_newer_patch() {
+        // 关键帧后的更新局部帧必须叠加，不能只留关键帧。
+        let picked = select_batch_frames(Some(frame(10, false)), Some(frame(12, true)));
+        assert_eq!(picked.len(), 2);
+        assert_eq!((picked[0].seq, picked[0].is_full()), (10, true));
+        assert_eq!((picked[1].seq, picked[1].is_full()), (12, false));
+    }
+
+    #[test]
+    fn batch_selection_drops_patch_older_than_keyframe() {
+        let picked = select_batch_frames(Some(frame(10, false)), Some(frame(9, true)));
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].seq, 10);
+    }
+
+    #[test]
+    fn batch_selection_without_keyframe_keeps_newest_patch() {
+        let picked = select_batch_frames(None, Some(frame(7, true)));
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].seq, 7);
+    }
+
+    #[test]
+    fn batch_selection_empty_batch_is_empty() {
+        assert!(select_batch_frames(None, None).is_empty());
     }
 }

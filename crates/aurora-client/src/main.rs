@@ -92,7 +92,10 @@ fn run_gui() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Aurora Desk")
             .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([820.0, 560.0])
+            // 最小尺寸保持小屏可用：窄显示器（含高 DPI 缩放的笔记本）不再
+            // 因为硬编码的 820x560 而把窗口撑出屏幕，实际限制由首帧按
+            // 当前显示器尺寸再收紧一次（见 `fit_window_to_monitor`）。
+            .with_min_inner_size([560.0, 420.0])
             .with_clamp_size_to_monitor_size(true)
             .with_transparent(true)
             .with_app_id("aurora-desk"),

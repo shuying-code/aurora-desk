@@ -851,6 +851,10 @@
         } finally {
           bitmap.close();
         }
+      } else {
+        // 204/500：服务端重编码繁忙或帧尚未就绪，稍等后重试，
+        // 避免无帧时对 /api/frame 的紧循环空转。
+        delay = 30;
       }
     } catch (_) {
       delay = 150;
