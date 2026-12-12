@@ -178,6 +178,11 @@ impl Settings {
         self.quality = ORIGINAL_QUALITY;
         self.max_width = ORIGINAL_MAX_WIDTH;
         self.target_fps = self.target_fps.clamp(MIN_TARGET_FPS, MAX_TARGET_FPS);
+        // 共享选项不再提供 UI 开关：所有共享能力默认且强制开启。
+        self.allow_input = true;
+        self.allow_clipboard_text = true;
+        self.allow_clipboard_image = true;
+        self.allow_file_transfer = true;
         self.relay_url = self.relay_url.trim().to_string();
         if self.display_name.trim().is_empty() {
             self.display_name = default_device_name();

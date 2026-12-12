@@ -23,6 +23,8 @@
 
 每个 WebSocket 文本消息承载一条完整的 relay JSON 消息。每个 `payload` 的 base64 解码结果承载一条完整的 Noise transport message，不对 Noise 消息做二次分片。应用层大对象（屏幕帧、文件块、剪贴板图片）在 Noise 明文内部使用自己的分片字段。
 
+两端原生客户端在 Welcome 之后协商启用明文画面（`HostMessage::PlainVideoEnabled`）时，host→controller 的 `payload.data` 解码结果以 1 字节线路标记开头：`0x00` 后跟 Noise 密文（键鼠、剪贴板、文件等控制数据），或 `0x01` 后跟明文 `bincode HostMessage`（整个画面 / 补丁 / 光标元数据）。relay 仍然只把它当作不透明字节转发。浏览器客户端、未协商双方或 host 设置 `AURORA_SECURE_VIDEO=1` 时，仍是无标记的 Noise 密文。
+
 当前 `MAX_WS_MESSAGE = 256 KiB`，`MAX_WIRE_PAYLOAD = 65,519` 字节（Noise 单条 65,535 字节上限减去 16 字节 AEAD 开销），relay 对单个二进制 `payload` 的密文上限为 `MAX_WIRE_PAYLOAD + 16 = 65,535` 字节。`SecureSession::seal` 已按 `MAX_WIRE_PAYLOAD` 执行明文上限检查。
 
 ## 2. Relay 外层 JSON
@@ -107,8 +109,11 @@ relay 已执行房间 12 小时寿命与“无 controller 时 10 分钟空闲”
 ```text
 QUIC stream
   └─ u32 big-endian length
-     └─ Noise transport ciphertext
-        └─ bincode HostMessage (FrameChunk / FrameRect / P2pHeartbeat / ...)
+     ├─ 默认：Noise transport ciphertext
+     │   └─ bincode HostMessage (FrameChunk / FrameRect / P2pHeartbeat / ...)
+     └─ 协商明文画面后 host→controller：
+        ├─ 0x00 + Noise transport ciphertext   （控制数据）
+        └─ 0x01 + 明文 bincode HostMessage     （仅画面与光标）
 ```
 
 P2P Noise 握手使用与 relay 相同的 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 与密码/会话码 PSK，但 prologue 为：

@@ -124,6 +124,16 @@ impl CaptureCache {
     }
 
     pub fn capture_rgba(&mut self, monitor_id: u32) -> Result<RgbaImage> {
+        self.capture_rgba_with_cursor(monitor_id, true)
+    }
+
+    /// Like [`Self::capture_rgba`], but only burns the physical cursor into
+    /// the pixels when the controller cannot composite it itself.
+    pub fn capture_rgba_with_cursor(
+        &mut self,
+        monitor_id: u32,
+        overlay_cursor: bool,
+    ) -> Result<RgbaImage> {
         if self.find(monitor_id).is_none() {
             self.refresh()?;
         }
@@ -152,8 +162,14 @@ impl CaptureCache {
         let cached = self
             .find(monitor_id)
             .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
-        crate::cursor::overlay(&mut rgba, cached.x, cached.y);
+        if overlay_cursor {
+            crate::cursor::overlay(&mut rgba, cached.x, cached.y);
+        }
         Ok(rgba)
+    }
+
+    pub fn origin(&self, monitor_id: u32) -> Option<(i32, i32)> {
+        self.find(monitor_id).map(|cached| (cached.x, cached.y))
     }
 
     fn find(&self, monitor_id: u32) -> Option<&CachedMonitor> {
@@ -178,7 +194,7 @@ impl CaptureCache {
 /// Recent captures are shared between sessions watching the same monitor.
 #[derive(Default)]
 pub(crate) struct SharedCapture {
-    monitors: Mutex<HashMap<u32, Arc<Mutex<MonitorCapture>>>>,
+    monitors: Mutex<HashMap<(u32, bool), Arc<Mutex<MonitorCapture>>>>,
 }
 
 type MonitorCapture = Option<Arc<CapturedPixels>>;
@@ -194,18 +210,25 @@ impl SharedCapture {
     pub(crate) fn sample(
         &self,
         source: &mut CaptureCache,
+        cursor_cache: &mut crate::cursor::CursorGeometryCache,
         monitor_id: u32,
-    ) -> Result<Arc<CapturedPixels>> {
-        let slot = self.monitors.lock().entry(monitor_id).or_default().clone();
+        overlay_cursor: bool,
+    ) -> Result<(Arc<CapturedPixels>, Option<crate::cursor::CursorSample>)> {
+        let cursor = match source.origin(monitor_id) {
+            Some((x, y)) => crate::cursor::sample(x, y, cursor_cache),
+            None => None,
+        };
+        let key = (monitor_id, overlay_cursor);
+        let slot = self.monitors.lock().entry(key).or_default().clone();
         let mut latest = slot.lock();
         if let Some(sample) = latest
             .as_ref()
             .filter(|sample| sample.captured_at.elapsed() < Duration::from_millis(8))
         {
-            return Ok(sample.clone());
+            return Ok((sample.clone(), cursor));
         }
         let timestamp_ms = aurora_proto::now_ms();
-        let pixels = Arc::new(source.capture_rgba(monitor_id)?);
+        let pixels = Arc::new(source.capture_rgba_with_cursor(monitor_id, overlay_cursor)?);
         let sample = Arc::new(CapturedPixels {
             pixels,
             timestamp_ms,
@@ -213,7 +236,7 @@ impl SharedCapture {
             scaled: Mutex::default(),
         });
         *latest = Some(sample.clone());
-        Ok(sample)
+        Ok((sample, cursor))
     }
 }
 

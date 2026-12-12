@@ -119,17 +119,6 @@
       ],
     },
     {
-      title: "文件与剪贴板",
-      glyph: "▤",
-      fields: [
-        { key: "allow_file_transfer", label: "文件传输", hint: "允许与被控端互传文件", type: "toggle" },
-        { key: "file_download_dir", label: "接收目录", hint: "接收文件的保存位置", type: "text", placeholder: "下载目录" },
-        { key: "file_share_dir", label: "共享目录", hint: "可被对方下载的目录，留空关闭", type: "text", placeholder: "可选" },
-        { key: "file_receive_quota_gb", label: "接收配额", hint: "接收目录总量上限", type: "range", min: 1, max: 1024, step: 1, suffix: " GB" },
-        { key: "allow_clipboard_text", label: "剪贴板文本同步", hint: "默认开启，重连后生效", type: "toggle" },
-      ],
-    },
-    {
       title: "后台与浏览器",
       glyph: "◎",
       fields: [
@@ -147,7 +136,6 @@
         { key: "ui_skin", label: "界面风格", hint: "星雾玻璃 / 霜镜科技", type: "select", options: [["star_mist", "星雾玻璃"], ["frost_glass", "霜镜科技"]] },
         { key: "ui_material", label: "窗口材质", hint: "星雾 / 云母 / 纯色", type: "select", options: [["star_mist", "星雾"], ["mica", "云母"], ["solid", "纯色"]] },
         { key: "auto_reconnect", label: "断线重连", hint: "连接中断后自动重试", type: "toggle" },
-        { key: "allow_input", label: "允许远程键鼠", hint: "被控时允许操作本机", type: "toggle" },
         { key: "start_host_on_launch", label: "启动时开启被控", hint: "应用启动后自动共享", type: "toggle" },
       ],
     },

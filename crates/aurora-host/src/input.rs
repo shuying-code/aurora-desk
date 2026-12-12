@@ -82,9 +82,8 @@ impl InputInjector {
                 if self.buttons_down[index] {
                     return Ok(());
                 }
-                self.buttons_down[index] = true;
             }
-            MouseEventKind::Up => self.buttons_down[index] = false,
+            MouseEventKind::Up => {}
         }
         let direction = match action {
             MouseEventKind::Down => Direction::Press,
@@ -93,6 +92,9 @@ impl InputInjector {
         self.enigo
             .button(button, direction)
             .map_err(|err| anyhow::anyhow!("鼠标按键失败: {err:?}"))?;
+        // Track only successful injections so a transient failure cannot
+        // poison the dedupe state and swallow every later event.
+        self.buttons_down[index] = matches!(action, MouseEventKind::Down);
         Ok(())
     }
 
@@ -133,18 +135,18 @@ impl InputInjector {
                 true => return Ok(()),
                 false => {
                     let parsed = parse_key(key)?;
-                    self.keys_down.push(key.clone());
                     self.enigo
                         .key(parsed, Direction::Press)
                         .map_err(|err| anyhow::anyhow!("按键注入失败: {err:?}"))?;
+                    self.keys_down.push(key.clone());
                 }
             },
             KeyEvent::Up { key } => {
                 let parsed = parse_key(key)?;
-                self.keys_down.retain(|held| held != key);
                 self.enigo
                     .key(parsed, Direction::Release)
                     .map_err(|err| anyhow::anyhow!("按键注入失败: {err:?}"))?;
+                self.keys_down.retain(|held| held != key);
             }
         }
         Ok(())

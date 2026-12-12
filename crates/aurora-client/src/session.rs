@@ -4,13 +4,13 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use aurora_clipboard::{ClipboardBridge, ClipboardEvent, ClipboardImage};
 use aurora_file::{
     FileOfferInfo, IncomingTransfer, OutgoingFile, TRANSFER_CHUNKS_PER_TICK, TRANSFER_TICK_INTERVAL,
@@ -219,6 +219,9 @@ impl RemoteFrame {
 pub enum ControllerEvent {
     Status(ControllerStatus),
     Frame(RemoteFrame),
+    Cursor(CursorState),
+    CursorShape(CursorShapeInfo),
+    PlainVideoEnabled,
     Latency(u32),
     Route(RouteInfo),
     Notice(NoticeLevel, String),
@@ -250,6 +253,27 @@ pub enum ControllerEvent {
         name: String,
         error: String,
     },
+}
+
+/// Real host cursor position in monitor-local physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorState {
+    pub monitor_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    pub hash: u64,
+}
+
+/// A cursor glyph rendered by the host, shipped once per shape change.
+#[derive(Debug, Clone)]
+pub struct CursorShapeInfo {
+    pub hash: u64,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub png: Vec<u8>,
 }
 
 /// Which relay address family a session runs on and how the alternative one
@@ -307,6 +331,9 @@ pub enum ControllerCommand {
     Key(KeyEvent),
     SetQuality(QualityUpdate),
     RequestKeyframe,
+    RequestCursorShape {
+        hash: u64,
+    },
     ClipboardText(String),
     FileUpload(PathBuf),
     FileAccept {
@@ -412,6 +439,33 @@ impl Drop for ControllerSession {
 /// must forget the previous session's high-water mark before accepting frames.
 pub(crate) fn accepts_frame(last_seq: u64, seq: u64) -> bool {
     seq > last_seq
+}
+
+/// Opens one host payload. After the host sent `PlainVideoEnabled`, every
+/// payload carries a one-byte wire tag: `WIRE_PLAIN_TAG` marks plaintext
+/// bincode video, `WIRE_SEALED_TAG` marks Noise ciphertext. Before that
+/// marker (or with legacy hosts) payloads are untagged ciphertext and are
+/// opened as such; unknown bytes are never trusted as plaintext.
+fn open_host_payload(
+    session: &mut SecureSession,
+    payload: &[u8],
+    plain_video: bool,
+) -> Result<HostMessage, ProtoError> {
+    if plain_video {
+        if let [aurora_proto::WIRE_PLAIN_TAG, rest @ ..] = payload {
+            return decode_host(rest);
+        }
+        if let [aurora_proto::WIRE_SEALED_TAG, rest @ ..] = payload {
+            let opened = session
+                .open(rest)
+                .map_err(|_| ProtoError::Crypto("会话密文校验失败".into()))?;
+            return decode_host(&opened);
+        }
+    }
+    let opened = session
+        .open(payload)
+        .map_err(|_| ProtoError::Crypto("会话密文校验失败".into()))?;
+    decode_host(&opened)
 }
 
 fn heartbeat_expired(last_inbound: Instant, now: Instant, timeout: Duration) -> bool {
@@ -551,6 +605,9 @@ async fn connect_once(
     if ffmpeg.is_some() {
         client_os.push_str(aurora_proto::H264_HELLO_SUFFIX);
     }
+    // 桌面控制端声明：接受明文画面（低延迟）与独立光标通道（被控端省资源）。
+    client_os.push_str(aurora_proto::PLAIN_VIDEO_HELLO_SUFFIX);
+    client_os.push_str(aurora_proto::CURSOR_META_HELLO_SUFFIX);
     let hello = ControlMessage::Hello {
         version: aurora_proto::PROTOCOL_VERSION,
         client_name: config.client_name.clone(),
@@ -638,8 +695,7 @@ async fn wait_welcome(
         let payload = tokio::time::timeout_at(deadline, wire.recv_payload())
             .await
             .map_err(|_| anyhow!("等待被控端信息超时"))??;
-        let plain = session.open(&payload).context("解密失败")?;
-        let message = decode_host(&plain)?;
+        let message = open_host_payload(session, &payload, false)?;
         match message {
             HostMessage::Welcome {
                 version,
@@ -672,6 +728,8 @@ enum P2pClientEvent {
         generation: u32,
         seq: u64,
     },
+    Cursor(CursorState),
+    CursorShape(CursorShapeInfo),
     Stats(P2pDataStats),
     Failed(String),
 }
@@ -766,6 +824,7 @@ fn spawn_p2p_client(
     password: String,
     session_id: [u8; 32],
     generation: u32,
+    plain_video: Arc<AtomicBool>,
     events: mpsc::Sender<P2pClientEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -775,6 +834,7 @@ fn spawn_p2p_client(
             &password,
             &session_id,
             generation,
+            plain_video,
             P2P_SETUP_TIMEOUT,
         )
         .await
@@ -840,6 +900,50 @@ fn spawn_p2p_client(
                         .send(P2pClientEvent::Failed(format!("被控端结束 P2P: {reason}")))
                         .await;
                     return;
+                }
+                Ok(HostMessage::CursorPos {
+                    monitor_id,
+                    x,
+                    y,
+                    visible,
+                    hash,
+                }) => {
+                    if events
+                        .send(P2pClientEvent::Cursor(CursorState {
+                            monitor_id,
+                            x,
+                            y,
+                            visible,
+                            hash,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(HostMessage::CursorShape {
+                    hash,
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                    png,
+                }) => {
+                    if events
+                        .send(P2pClientEvent::CursorShape(CursorShapeInfo {
+                            hash,
+                            width,
+                            height,
+                            hotspot_x,
+                            hotspot_y,
+                            png,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -986,6 +1090,13 @@ async fn connected_loop(
     let mut file_tick = tokio::time::interval(TRANSFER_TICK_INTERVAL);
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut buffered_command = None;
+    // Plaintext-video marker toggles wire-tag parsing on host payloads.
+    let plain_video = Arc::new(AtomicBool::new(false));
+    // Any detected patch loss sets this; the sweep tick then asks the host
+    // for a full keyframe (rate-limited) instead of letting the retained
+    // canvas drift into ghost regions.
+    let mut resync_due = false;
+    let mut last_resync_request: Option<Instant> = None;
 
     loop {
         if wire.connection_failed() {
@@ -1062,6 +1173,13 @@ async fn connected_loop(
                     ControllerCommand::RequestKeyframe => {
                         send_control(&mut session, wire, &ControlMessage::RequestKeyframe).await
                             .map_err(|err| Failure::Network(err.to_string()))?;
+                    }
+                    ControllerCommand::RequestCursorShape { hash } => {
+                        send_control(&mut session, wire, &ControlMessage::RequestCursorShape {
+                            hash,
+                        })
+                        .await
+                        .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::ClipboardText(text) => {
                         if text.len() <= aurora_proto::MAX_TEXT_CLIPBOARD {
@@ -1281,20 +1399,64 @@ async fn connected_loop(
             payload = wire.recv_payload() => {
                 let payload = payload.map_err(|err| Failure::Network(err.to_string()))?;
                 last_inbound = Instant::now();
-                let plain = session.open(&payload)
-                    .map_err(|_| Failure::Network("会话密文校验失败".into()))?;
-                let message = decode_host(&plain)
+                let message = open_host_payload(&mut session, &payload, plain_video.load(Ordering::Relaxed))
                     .map_err(|err| Failure::Network(format!("被控端消息无效: {err}")))?;
                 match message {
+                    HostMessage::PlainVideoEnabled => {
+                        plain_video.store(true, Ordering::Relaxed);
+                        let _ = events.try_send(ControllerEvent::PlainVideoEnabled);
+                    }
                     message @ (HostMessage::FrameChunk { .. } | HostMessage::FrameRect { .. }) => {
                         if let Some(frame) = accept_frame(&mut gate, &mut assembler, message)? {
                             p2p.relay_frames = p2p.relay_frames.saturating_add(1);
-                            let _ = decode_tx.replace(FrameDecodeJob {
+                            if decode_tx.replace(FrameDecodeJob {
                                 frame,
                                 via_p2p: false,
                                 received_at: Instant::now(),
-                            });
+                            })
+                            .unwrap_or(false)
+                            {
+                                // An assembled frame never reached the
+                                // decoder; the retained canvas no longer
+                                // matches the host diff baseline.
+                                resync_due = true;
+                            }
                         }
+                        if gate.take_missed() {
+                            resync_due = true;
+                        }
+                    }
+                    HostMessage::CursorPos {
+                        monitor_id,
+                        x,
+                        y,
+                        visible,
+                        hash,
+                    } => {
+                        let _ = events.try_send(ControllerEvent::Cursor(CursorState {
+                            monitor_id,
+                            x,
+                            y,
+                            visible,
+                            hash,
+                        }));
+                    }
+                    HostMessage::CursorShape {
+                        hash,
+                        width,
+                        height,
+                        hotspot_x,
+                        hotspot_y,
+                        png,
+                    } => {
+                        let _ = events.try_send(ControllerEvent::CursorShape(CursorShapeInfo {
+                            hash,
+                            width,
+                            height,
+                            hotspot_x,
+                            hotspot_y,
+                            png,
+                        }));
                     }
                     HostMessage::P2pAccept {
                         generation,
@@ -1313,6 +1475,7 @@ async fn connected_loop(
                                             config.password.clone(),
                                             session_id,
                                             generation,
+                                            plain_video.clone(),
                                             event_tx,
                                         );
                                         p2p.events = Some(event_rx);
@@ -1708,11 +1871,15 @@ async fn connected_loop(
                             {
                                 let seq = frame.seq;
                                 p2p.p2p_frames = p2p.p2p_frames.saturating_add(1);
-                                let _ = decode_tx.replace(FrameDecodeJob {
+                                if decode_tx.replace(FrameDecodeJob {
                                     frame,
                                     via_p2p: true,
                                     received_at: Instant::now(),
-                                });
+                                })
+                                .unwrap_or(false)
+                                {
+                                    resync_due = true;
+                                }
                                 // Acknowledge one complete frame instead of
                                 // every 60 KiB chunk. This cuts relay control
                                 // traffic and Noise sealing work by 3-4x while
@@ -1725,7 +1892,16 @@ async fn connected_loop(
                                 )
                                 .await;
                             }
+                            if gate.take_missed() {
+                                resync_due = true;
+                            }
                         }
+                    }
+                    Some(P2pClientEvent::Cursor(cursor)) => {
+                        let _ = events.try_send(ControllerEvent::Cursor(cursor));
+                    }
+                    Some(P2pClientEvent::CursorShape(shape)) => {
+                        let _ = events.try_send(ControllerEvent::CursorShape(shape));
                     }
                     Some(P2pClientEvent::Heartbeat { generation, seq }) => {
                         if p2p.active && generation >= p2p.generation {
@@ -1813,7 +1989,23 @@ async fn connected_loop(
                     .map_err(|err| Failure::Network(err.to_string()))?;
             }
             _ = sweep.tick() => {
-                assembler.sweep(now_ms(), FRAME_REASSEMBLY_TIMEOUT_MS);
+                let swept = assembler.sweep(now_ms(), FRAME_REASSEMBLY_TIMEOUT_MS);
+                if swept > 0 {
+                    // Incomplete frames timed out; those pixels never reach
+                    // the retained canvas.
+                    resync_due = true;
+                }
+                if resync_due
+                    && last_resync_request
+                        .map(|at| at.elapsed() >= Duration::from_secs(1))
+                        .unwrap_or(true)
+                {
+                    resync_due = false;
+                    last_resync_request = Some(Instant::now());
+                    send_control(&mut session, wire, &ControlMessage::RequestKeyframe)
+                        .await
+                        .map_err(|err| Failure::Network(err.to_string()))?;
+                }
                 if let Some((file, requested_at)) = pending_upload.as_ref() {
                     if requested_at.elapsed() > FILE_UPLOAD_ACCEPT_TIMEOUT {
                         let transfer_id = file.offer().transfer_id;

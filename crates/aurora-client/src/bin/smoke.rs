@@ -324,6 +324,9 @@ async fn run() -> Result<(), String> {
                     route.reason,
                 );
             }
+            ControllerEvent::Cursor(_) => {}
+            ControllerEvent::CursorShape(_) => {}
+            ControllerEvent::PlainVideoEnabled => {}
         }
     }
 

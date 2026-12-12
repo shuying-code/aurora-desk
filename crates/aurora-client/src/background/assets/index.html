@@ -29,7 +29,7 @@
       </a>
 
       <div class="top-center">
-        <span class="status-pill idle" id="connection-pill">
+        <span class="status-pill idle" id="connection-pill" hidden>
           <i></i><span id="connection-text">中继检测中…</span>
         </span>
         <span class="status-pill subtle" id="background-pill">
@@ -72,7 +72,7 @@
             <h1>连接另一台 Aurora 设备</h1>
             <p class="lede">输入对方「允许被控」页上的会话码与密码。Noise 握手、密码派生和画面解密都在本机完成，中继只会看到密文。</p>
 
-            <div class="session-state">
+            <div class="session-state" hidden>
               <span class="state-dot" id="controller-dot"></span>
               <div class="state-copy">
                 <strong id="controller-status">尚未连接</strong>
@@ -157,7 +157,7 @@
               <span>键鼠接管</span>
               <small id="hud-input">点击画面后可直接操作远端</small>
             </div>
-            <div class="hud hud-right">
+            <div class="hud hud-right" hidden>
               <span id="hud-transport">加密中继</span>
               <small id="hud-stats">-- ms · -- Mbps</small>
             </div>
@@ -175,7 +175,7 @@
           <div>
             <p class="eyebrow">HOST SESSION · 本机共享</p>
             <h1>允许对方控制这台电脑</h1>
-            <p class="lede">分享屏幕、键鼠与可选文件通道。停止共享或彻底退出后，所有远程控制立即失效。</p>
+            <p class="lede">分享屏幕、键鼠与文件通道。彻底退出后，所有远程控制立即失效。</p>
           </div>
           <span class="status-pill idle" id="share-pill"><i></i><span id="share-pill-text">尚未启动</span></span>
         </div>

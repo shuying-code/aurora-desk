@@ -10,7 +10,7 @@
 use std::{
     net::SocketAddr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -88,6 +88,7 @@ pub struct P2pSession {
     connection: Connection,
     wire: DataWire,
     noise: SecureSession,
+    plain_video: Arc<AtomicBool>,
     counters: Arc<Counters>,
     _endpoint: Endpoint,
 }
@@ -132,20 +133,39 @@ impl P2pSession {
 
     pub async fn send_message(&mut self, message: &HostMessage) -> Result<()> {
         let plain = encode_host(message)?;
-        let sealed = self.noise.seal(&plain)?;
-        let len = sealed.len();
-        self.wire.send(sealed).await?;
+        let plain_video = self.plain_video.load(Ordering::Relaxed);
+        let payload = if plain_video && message.is_video() {
+            tagged(aurora_proto::WIRE_PLAIN_TAG, &plain)
+        } else if plain_video {
+            tagged(aurora_proto::WIRE_SEALED_TAG, &self.noise.seal(&plain)?)
+        } else {
+            self.noise.seal(&plain)?
+        };
+        let len = payload.len();
+        self.wire.send(payload).await?;
         self.counters.sent(len);
         Ok(())
     }
 
     pub async fn recv_message(&mut self) -> Result<HostMessage> {
-        let sealed = self.wire.recv().await?;
-        let len = sealed.len();
-        let plain = self
-            .noise
-            .open(&sealed)
-            .map_err(|_| anyhow::anyhow!("P2P 密文校验失败"))?;
+        let payload = self.wire.recv().await?;
+        let len = payload.len();
+        let plain = if self.plain_video.load(Ordering::Relaxed) {
+            let Some((tag, body)) = payload.split_first() else {
+                bail!("P2P 消息为空");
+            };
+            if *tag == aurora_proto::WIRE_PLAIN_TAG {
+                body.to_vec()
+            } else {
+                self.noise
+                    .open(body)
+                    .map_err(|_| anyhow::anyhow!("P2P 密文校验失败"))?
+            }
+        } else {
+            self.noise
+                .open(&payload)
+                .map_err(|_| anyhow::anyhow!("P2P 密文校验失败"))?
+        };
         let message = decode_host(&plain)?;
         self.counters.received(len);
         Ok(message)
@@ -155,6 +175,13 @@ impl P2pSession {
         self.connection
             .close(quinn::VarInt::from_u32(0), reason.as_bytes());
     }
+}
+
+fn tagged(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 1);
+    out.push(tag);
+    out.extend_from_slice(body);
+    out
 }
 
 struct DataWire {
@@ -207,6 +234,7 @@ pub async fn accept_host(
     password: &str,
     session_id: &[u8; 32],
     generation: u32,
+    plain_video: bool,
     overall_timeout: Duration,
 ) -> Result<P2pSession> {
     let deadline = Instant::now() + overall_timeout;
@@ -266,6 +294,7 @@ pub async fn accept_host(
         connection,
         wire,
         noise,
+        plain_video: Arc::new(AtomicBool::new(plain_video)),
         counters: Arc::new(Counters::default()),
         _endpoint: endpoint,
     })
@@ -280,6 +309,7 @@ pub async fn connect_controller(
     password: &str,
     session_id: &[u8; 32],
     generation: u32,
+    plain_video: Arc<AtomicBool>,
     overall_timeout: Duration,
 ) -> Result<P2pSession> {
     let deadline = Instant::now() + overall_timeout;
@@ -318,6 +348,7 @@ pub async fn connect_controller(
         connection,
         wire,
         noise,
+        plain_video,
         counters: Arc::new(Counters::default()),
         _endpoint: endpoint,
     })
@@ -524,6 +555,7 @@ mod tests {
                     &password,
                     &session_id,
                     generation,
+                    false,
                     Duration::from_secs(8),
                 )
                 .await
@@ -539,6 +571,7 @@ mod tests {
                     &password,
                     &session_id,
                     generation,
+                    Arc::new(AtomicBool::new(false)),
                     Duration::from_secs(8),
                 )
                 .await
@@ -565,6 +598,7 @@ mod tests {
                     &password,
                     &session_id,
                     generation,
+                    false,
                     Duration::from_secs(8),
                 )
                 .await
@@ -580,6 +614,7 @@ mod tests {
                     &password,
                     &session_id,
                     generation,
+                    Arc::new(AtomicBool::new(false)),
                     Duration::from_secs(8),
                 )
                 .await
@@ -645,6 +680,7 @@ mod tests {
                     &password,
                     &host_session,
                     1,
+                    false,
                     Duration::from_secs(4),
                 )
                 .await
@@ -660,6 +696,7 @@ mod tests {
                     &password,
                     &controller_session,
                     1,
+                    Arc::new(AtomicBool::new(false)),
                     Duration::from_secs(4),
                 )
                 .await

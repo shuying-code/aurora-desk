@@ -53,6 +53,20 @@ pub const MAX_ROOM_CLIENTS: usize = 4;
 /// Optional capability appended to Hello.client_os. Protocol v4 peers that
 /// predate hardware video ignore it and continue streaming JPEG.
 pub const H264_HELLO_SUFFIX: &str = ";video=h264";
+/// Optional capability appended to `Hello.client_os`: the controller accepts
+/// plaintext (unencrypted) video payloads to cut per-frame Noise overhead.
+/// Only desktop clients append this; the relay never learns either way.
+pub const PLAIN_VIDEO_HELLO_SUFFIX: &str = ";video=plain";
+/// Optional capability appended to `Hello.client_os`: the controller
+/// composites the real host cursor itself, so the host skips per-frame GDI
+/// cursor drawing and ships cursor shape/position metadata instead.
+pub const CURSOR_META_HELLO_SUFFIX: &str = ";cursor=meta";
+/// Wire tags prepended to host->controller payloads after the host sends
+/// [`HostMessage::PlainVideoEnabled`]. `0x00` = Noise-ciphertext, `0x01` =
+/// plaintext bincode. Peers without the capability keep the legacy untagged
+/// ciphertext format.
+pub const WIRE_SEALED_TAG: u8 = 0x00;
+pub const WIRE_PLAIN_TAG: u8 = 0x01;
 pub const DEFAULT_PORT: u16 = 8765;
 pub const ROOM_LIFETIME_SECS: u64 = 12 * 60 * 60;
 pub const SESSION_IDLE_SECS: u64 = 10 * 60;
@@ -205,6 +219,11 @@ pub enum ControlMessage {
         app_version: String,
     },
     RequestKeyframe,
+    /// Controller lost a cursor glyph (or received a position whose shape it
+    /// has not seen yet) and asks the host to resend it.
+    RequestCursorShape {
+        hash: u64,
+    },
     SetQuality(QualityUpdate),
     PointerMove {
         monitor_id: u32,
@@ -307,6 +326,10 @@ pub enum HostMessage {
         generation: u32,
         seq: u64,
     },
+    /// Sent right after `Welcome` when the controller negotiated plaintext
+    /// video. From this message on, every host->controller payload carries a
+    /// one-byte wire tag.
+    PlainVideoEnabled,
     FrameChunk {
         seq: u64,
         /// Monotonic per-session data-plane generation. `0` is relay,
@@ -342,6 +365,26 @@ pub enum HostMessage {
         total_len: u32,
         offset: u32,
         data: Vec<u8>,
+    },
+    /// Real system cursor glyph rendered by the host once per shape change.
+    /// RGBA PNG with straight (non-premultiplied) alpha.
+    CursorShape {
+        hash: u64,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        png: Vec<u8>,
+    },
+    /// Current host cursor position. `x`/`y` are the hotspot position in
+    /// monitor-local physical pixels; the controller scales them into the
+    /// delivery-resolution canvas the same way frame pixels are placed.
+    CursorPos {
+        monitor_id: u32,
+        x: i32,
+        y: i32,
+        visible: bool,
+        hash: u64,
     },
     ClipboardText {
         text: String,
@@ -391,6 +434,17 @@ pub enum HostMessage {
     Bye {
         reason: String,
     },
+}
+
+impl HostMessage {
+    /// Video-class messages may ride the tagged plaintext channel when the
+    /// controller negotiated it. Everything else stays Noise-sealed.
+    pub fn is_video(&self) -> bool {
+        matches!(
+            self,
+            Self::FrameChunk { .. } | Self::FrameRect { .. } | Self::CursorPos { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1107,9 +1161,13 @@ impl FrameAssembler {
         }))
     }
 
-    pub fn sweep(&mut self, now_ms: u64, max_age_ms: u64) {
+    /// Removes frames held longer than `max_age_ms` and returns how many
+    /// incomplete ones were discarded, so the caller can request a keyframe.
+    pub fn sweep(&mut self, now_ms: u64, max_age_ms: u64) -> usize {
+        let before = self.frames.len();
         self.frames
             .retain(|(_, frame)| now_ms.saturating_sub(frame.started_ms) <= max_age_ms);
+        before.saturating_sub(self.frames.len())
     }
 
     pub fn clear(&mut self) {
@@ -1266,6 +1324,7 @@ pub struct FrameGate {
     last_completed_seq: u64,
     active_seq: Option<u64>,
     active_next_offset: u32,
+    missed: bool,
 }
 
 impl FrameGate {
@@ -1288,6 +1347,9 @@ impl FrameGate {
             return false;
         }
         if generation > self.generation {
+            // A path switch can drop in-flight chunks; the host follows it
+            // with a full keyframe, but asking is cheap insurance.
+            self.missed = true;
             self.generation = generation;
             self.active_seq = None;
             self.active_next_offset = 0;
@@ -1298,6 +1360,9 @@ impl FrameGate {
         match self.active_seq {
             Some(active) if seq < active => return false,
             Some(active) if seq > active => {
+                // The pending frame was never completed before the next one
+                // started; its remaining chunks are gone.
+                self.missed = true;
                 self.active_seq = Some(seq);
                 self.active_next_offset = 0;
             }
@@ -1308,6 +1373,7 @@ impl FrameGate {
             }
         }
         if offset != self.active_next_offset {
+            self.missed = true;
             return false;
         }
         self.active_next_offset = self.active_next_offset.saturating_add(data_len as u32);
@@ -1317,6 +1383,14 @@ impl FrameGate {
             self.active_next_offset = 0;
         }
         true
+    }
+
+    /// Whether chunks were lost since the last call. The caller should ask
+    /// the host for a full keyframe resync when this returns `true`.
+    pub fn take_missed(&mut self) -> bool {
+        let missed = self.missed;
+        self.missed = false;
+        missed
     }
 
     pub fn reset(&mut self) {
@@ -2095,6 +2169,51 @@ mod tests {
         assert!(gate.accepts(0, 5, 0, 8, 4), "newer frame supersedes");
         assert!(!gate.accepts(0, 4, 4, 8, 4), "abandoned frame chunk");
         assert!(!gate.accepts(0, 6, 0, 0, 0));
+    }
+
+    #[test]
+    fn frame_gate_reports_lost_chunks_as_missed() {
+        let mut gate = FrameGate::new();
+        assert!(!gate.take_missed());
+        // A frame that starts over a half-received one means chunks vanished.
+        assert!(gate.accepts(0, 10, 0, 100, 50));
+        assert!(gate.accepts(0, 11, 0, 4, 4));
+        assert!(gate.take_missed());
+        assert!(!gate.take_missed(), "flag clears after being taken");
+        // A generation bump is also a potential loss point.
+        assert!(gate.accepts(3, 12, 0, 4, 4));
+        assert!(gate.take_missed());
+    }
+
+    #[test]
+    fn cursor_messages_round_trip_and_classify_as_video() {
+        let shape = HostMessage::CursorShape {
+            hash: 0x1234,
+            width: 32,
+            height: 32,
+            hotspot_x: 3,
+            hotspot_y: 5,
+            png: vec![1, 2, 3],
+        };
+        let shape_again = decode_host(&encode_host(&shape).unwrap()).unwrap();
+        assert_eq!(shape, shape_again);
+        assert!(
+            !shape.is_video(),
+            "cursor glyph travels on the control path"
+        );
+        let pos = HostMessage::CursorPos {
+            monitor_id: 7,
+            x: 320,
+            y: 240,
+            visible: true,
+            hash: 0x1234,
+        };
+        let pos_again = decode_host(&encode_host(&pos).unwrap()).unwrap();
+        assert_eq!(pos, pos_again);
+        assert!(pos.is_video(), "cursor position rides the video channel");
+        let marker = HostMessage::PlainVideoEnabled;
+        assert_eq!(decode_host(&encode_host(&marker).unwrap()).unwrap(), marker);
+        assert!(!marker.is_video());
     }
 
     #[tokio::test]

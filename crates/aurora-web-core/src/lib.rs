@@ -396,6 +396,13 @@ pub unsafe extern "C" fn aurora_open_host(payload_ptr: *const u8, payload_len: u
                 "width": width,
                 "height": height,
             }))),
+            HostMessage::PlainVideoEnabled
+            | HostMessage::CursorShape { .. }
+            | HostMessage::CursorPos { .. } => {
+                // Browser sessions never negotiate plaintext video or cursor
+                // metadata; these reach no browser client in practice.
+                Ok(succeed(json!({"ok": true, "kind": "ignored"})))
+            }
             HostMessage::P2pAccept { .. }
             | HostMessage::P2pReject { .. }
             | HostMessage::P2pStatus { .. }

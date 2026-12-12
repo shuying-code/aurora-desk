@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -22,7 +22,7 @@ use crate::background::{
 use crate::input::{key_event_from_key, modifier_events, shortcut_modifier_active};
 use crate::session::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
-    FileDirection, RouteInfo, TransportStats,
+    CursorState, FileDirection, RemoteFrame, RouteInfo, TransportStats,
 };
 use crate::settings::{Settings, UiMaterial, UiSkin};
 use crate::theme;
@@ -76,6 +76,21 @@ struct RemoteView {
     command_monitor: u32,
     displayed_monitor: Option<u32>,
     remote_monitors: Vec<aurora_proto::MonitorInfo>,
+    cursor: Option<CursorState>,
+    cursor_shapes: HashMap<u64, CursorSprite>,
+    cursor_shape_req: Option<(u64, Instant)>,
+    resync_requested_at: Option<Instant>,
+    resync_due: bool,
+}
+
+/// A decoded cursor glyph and its (lazily uploaded) GPU texture.
+struct CursorSprite {
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba: Vec<u8>,
+    texture: Option<egui::TextureHandle>,
 }
 
 #[derive(Clone)]
@@ -119,6 +134,11 @@ impl Default for RemoteView {
             command_monitor: 0,
             displayed_monitor: None,
             remote_monitors: Vec::new(),
+            cursor: None,
+            cursor_shapes: HashMap::new(),
+            cursor_shape_req: None,
+            resync_requested_at: None,
+            resync_due: false,
         }
     }
 }
@@ -134,7 +154,7 @@ fn blit_rgba(
     patch_width: u32,
     patch_height: u32,
     patch: &[u8],
-) {
+) -> bool {
     let [canvas_width, canvas_height] = canvas_size;
     let (x, y) = (x as usize, y as usize);
     let (patch_width, patch_height) = (patch_width as usize, patch_height as usize);
@@ -151,13 +171,14 @@ fn blit_rgba(
             canvas_width,
             canvas_height,
         );
-        return;
+        return false;
     }
     for row in 0..patch_height {
         let source = row * row_bytes;
         let target = (y + row) * canvas_width * 4 + x * 4;
         canvas[target..target + row_bytes].copy_from_slice(&patch[source..source + row_bytes]);
     }
+    true
 }
 
 pub struct AuroraApp {
@@ -384,10 +405,8 @@ impl AuroraApp {
                 .allow_file_transfer
                 .then(|| std::path::PathBuf::from(self.settings.file_share_dir.clone()))
                 .filter(|path| !path.as_os_str().is_empty()),
-            file_receive_quota_bytes: self
-                .settings
-                .allow_file_transfer
-                .then_some(self.settings.file_receive_quota_gb as u64 * 1024 * 1024 * 1024),
+            // 接收文件不限总量。
+            file_receive_quota_bytes: None,
             p2p_server: self.derive_p2p(),
         };
         match HostSession::start_on(&self.runtime, config) {
@@ -533,7 +552,7 @@ impl AuroraApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
-        let mut latest_frame = None;
+        let mut latest_frame: Option<RemoteFrame> = None;
         let mut notices = Vec::new();
         let mut clipboard_notice = None;
         let mut events = Vec::new();
@@ -572,15 +591,46 @@ impl AuroraApp {
                     self.status = status;
                 }
                 ControllerEvent::Frame(frame) => {
-                    if self.status.session_id() == Some(frame.session_id)
-                        && latest_frame
-                            .as_ref()
-                            .map(|current: &crate::session::RemoteFrame| frame.seq > current.seq)
-                            .unwrap_or(true)
-                    {
-                        latest_frame = Some(frame);
+                    if self.status.session_id() == Some(frame.session_id) {
+                        // Prefer any full keyframe in this drain batch: it
+                        // redefines the canvas and makes older/later patches
+                        // redundant, while a dropped keyframe would leave the
+                        // retained canvas permanently desynced.
+                        let keep = match &latest_frame {
+                            None => true,
+                            Some(current) if current.is_full() => {
+                                frame.is_full() && frame.seq > current.seq
+                            }
+                            Some(current) => frame.is_full() || frame.seq > current.seq,
+                        };
+                        if keep {
+                            latest_frame = Some(frame);
+                        }
                     }
                 }
+                ControllerEvent::Cursor(cursor) => {
+                    self.remote.cursor = Some(cursor);
+                }
+                ControllerEvent::CursorShape(shape) => {
+                    self.remote.cursor_shape_req = None;
+                    if !self.remote.cursor_shapes.contains_key(&shape.hash) {
+                        if let Ok(dynamic) = image::load_from_memory(&shape.png) {
+                            let rgba = dynamic.to_rgba8();
+                            self.remote.cursor_shapes.insert(
+                                shape.hash,
+                                CursorSprite {
+                                    width: shape.width,
+                                    height: shape.height,
+                                    hotspot_x: shape.hotspot_x,
+                                    hotspot_y: shape.hotspot_y,
+                                    rgba: rgba.into_raw(),
+                                    texture: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                ControllerEvent::PlainVideoEnabled => {}
                 ControllerEvent::Latency(ms) => {
                     self.remote.latency_ms = Some(ms);
                     if ms > 200 && self.settings.target_fps > 30 {
@@ -693,86 +743,184 @@ impl AuroraApp {
             self.push_notice(text, theme::text_mid());
         }
         if let Some(mut frame) = latest_frame {
-            if !crate::session::accepts_frame(self.remote.last_seq, frame.seq) {
-                return;
-            }
-            self.remote.last_seq = frame.seq;
-            self.remote.displayed_monitor = Some(frame.monitor_id);
-            let canvas_size = [frame.frame_width as usize, frame.frame_height as usize];
-            self.remote.size = canvas_size;
-            self.remote.jpeg_bytes = frame.jpeg_bytes;
-            let full = frame.is_full();
-            let needs_base = self.remote.canvas_size != Some(canvas_size);
-            if full || !needs_base {
-                if full || needs_base {
-                    // Take ownership of the freshly decoded buffer (pixels are
-                    // opaque, so premultiplied and unmultiplied are identical).
-                    // H.264 keeps the original for the web/background publish
-                    // below and copies into the retained canvas instead.
-                    if matches!(frame.codec, aurora_proto::Codec::H264) {
-                        self.remote.canvas.clone_from(&frame.rgba);
-                    } else {
-                        self.remote.canvas = std::mem::take(&mut frame.rgba);
+            if crate::session::accepts_frame(self.remote.last_seq, frame.seq) {
+                self.remote.last_seq = frame.seq;
+                self.remote.displayed_monitor = Some(frame.monitor_id);
+                let canvas_size = [frame.frame_width as usize, frame.frame_height as usize];
+                self.remote.size = canvas_size;
+                self.remote.jpeg_bytes = frame.jpeg_bytes;
+                let full = frame.is_full();
+                let needs_base = self.remote.canvas_size != Some(canvas_size);
+                if full || !needs_base {
+                    if full || needs_base {
+                        // Take ownership of the freshly decoded buffer (pixels are
+                        // opaque, so premultiplied and unmultiplied are identical).
+                        // H.264 keeps the original for the web/background publish
+                        // below and copies into the retained canvas instead.
+                        if matches!(frame.codec, aurora_proto::Codec::H264) {
+                            self.remote.canvas.clone_from(&frame.rgba);
+                        } else {
+                            self.remote.canvas = std::mem::take(&mut frame.rgba);
+                        }
+                        self.remote.canvas_size = Some(canvas_size);
+                        let image = egui::ColorImage::from_rgba_premultiplied(
+                            canvas_size,
+                            &self.remote.canvas,
+                        );
+                        if let Some(texture) = self.remote.texture.as_mut() {
+                            texture.set(image, egui::TextureOptions::LINEAR);
+                        } else {
+                            self.remote.texture = Some(ctx.load_texture(
+                                "remote-frame",
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                    } else if let Some(texture) = self.remote.texture.as_mut() {
+                        let applied = blit_rgba(
+                            &mut self.remote.canvas,
+                            canvas_size,
+                            frame.x,
+                            frame.y,
+                            frame.width,
+                            frame.height,
+                            &frame.rgba,
+                        );
+                        if !applied {
+                            // The patch does not fit the retained canvas:
+                            // baseline desync, ask the host to resync.
+                            self.remote.resync_due = true;
+                        } else {
+                            let patch = egui::ColorImage::from_rgba_unmultiplied(
+                                [frame.width as usize, frame.height as usize],
+                                &frame.rgba,
+                            );
+                            texture.set_partial(
+                                [frame.x as usize, frame.y as usize],
+                                patch,
+                                egui::TextureOptions::LINEAR,
+                            );
+                        }
                     }
-                    self.remote.canvas_size = Some(canvas_size);
-                    let image =
-                        egui::ColorImage::from_rgba_premultiplied(canvas_size, &self.remote.canvas);
-                    if let Some(texture) = self.remote.texture.as_mut() {
-                        texture.set(image, egui::TextureOptions::LINEAR);
-                    } else {
-                        self.remote.texture = Some(ctx.load_texture(
-                            "remote-frame",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
+                }
+                if let Some(previous) = self.remote.last_frame_at {
+                    let delta = frame.received_at.duration_since(previous).as_secs_f32();
+                    if delta > 0.001 {
+                        let instant = 1.0 / delta;
+                        self.remote.fps_estimate = self.remote.fps_estimate * 0.8 + instant * 0.2;
                     }
-                } else if let Some(texture) = self.remote.texture.as_mut() {
-                    blit_rgba(
-                        &mut self.remote.canvas,
-                        canvas_size,
-                        frame.x,
-                        frame.y,
-                        frame.width,
-                        frame.height,
-                        &frame.rgba,
-                    );
-                    let patch = egui::ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
-                    );
-                    texture.set_partial(
-                        [frame.x as usize, frame.y as usize],
-                        patch,
-                        egui::TextureOptions::LINEAR,
-                    );
+                }
+                self.remote.bandwidth_kbps =
+                    self.remote.jpeg_bytes as f32 * 8.0 * self.remote.fps_estimate / 1000.0;
+                self.remote.last_frame_at = Some(frame.received_at);
+                if full {
+                    self.background_runtime.publish_frame(FramePacket {
+                        session_id: frame.session_id,
+                        seq: frame.seq,
+                        width: frame.frame_width,
+                        height: frame.frame_height,
+                        image: match frame.codec {
+                            aurora_proto::Codec::Jpeg => {
+                                FrameImage::Jpeg(Bytes::from(std::mem::take(&mut frame.jpeg)))
+                            }
+                            aurora_proto::Codec::H264 => FrameImage::Rgba(std::sync::Arc::new(
+                                std::mem::take(&mut frame.rgba),
+                            )),
+                        },
+                    });
                 }
             }
-            if let Some(previous) = self.remote.last_frame_at {
-                let delta = frame.received_at.duration_since(previous).as_secs_f32();
-                if delta > 0.001 {
-                    let instant = 1.0 / delta;
-                    self.remote.fps_estimate = self.remote.fps_estimate * 0.8 + instant * 0.2;
+        }
+        // Loss self-healing: patch the retained canvas with a fresh keyframe
+        // request (rate-limited), and fetch unknown cursor glyphs.
+        let now = Instant::now();
+        if self.remote.resync_due
+            && self
+                .remote
+                .resync_requested_at
+                .map(|at| now.duration_since(at) >= Duration::from_secs(1))
+                .unwrap_or(true)
+        {
+            if self.command(ControllerCommand::RequestKeyframe) {
+                self.remote.resync_requested_at = Some(now);
+                self.remote.resync_due = false;
+            }
+        }
+        if let Some(cursor) = self.remote.cursor {
+            if cursor.visible && !self.remote.cursor_shapes.contains_key(&cursor.hash) {
+                let due = self
+                    .remote
+                    .cursor_shape_req
+                    .map(|(hash, at)| {
+                        hash != cursor.hash || now.duration_since(at) >= Duration::from_secs(1)
+                    })
+                    .unwrap_or(true);
+                if due && self.command(ControllerCommand::RequestCursorShape { hash: cursor.hash })
+                {
+                    self.remote.cursor_shape_req = Some((cursor.hash, now));
                 }
             }
-            self.remote.bandwidth_kbps =
-                self.remote.jpeg_bytes as f32 * 8.0 * self.remote.fps_estimate / 1000.0;
-            self.remote.last_frame_at = Some(frame.received_at);
-            if full {
-                self.background_runtime.publish_frame(FramePacket {
-                    session_id: frame.session_id,
-                    seq: frame.seq,
-                    width: frame.frame_width,
-                    height: frame.frame_height,
-                    image: match frame.codec {
-                        aurora_proto::Codec::Jpeg => {
-                            FrameImage::Jpeg(Bytes::from(std::mem::take(&mut frame.jpeg)))
-                        }
-                        aurora_proto::Codec::H264 => {
-                            FrameImage::Rgba(std::sync::Arc::new(std::mem::take(&mut frame.rgba)))
-                        }
-                    },
-                });
+        }
+    }
+
+    /// Draws the real host cursor (glyph sent by the host) over the remote
+    /// image. Positions are monitor-local physical pixels; they are scaled
+    /// into the delivery-resolution canvas and then into the laid-out rect.
+    fn paint_remote_cursor(&mut self, ui: &egui::Ui, image_rect: Rect) {
+        let Some(cursor) = self.remote.cursor else {
+            return;
+        };
+        if !cursor.visible || self.remote.displayed_monitor != Some(cursor.monitor_id) {
+            return;
+        }
+        let [frame_w, frame_h] = self.remote.size;
+        if frame_w == 0 || frame_h == 0 || image_rect.width() <= 0.0 {
+            return;
+        }
+        let Some(sprite) = self.remote.cursor_shapes.get_mut(&cursor.hash) else {
+            return;
+        };
+        if sprite.texture.is_none() {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [sprite.width as usize, sprite.height as usize],
+                &sprite.rgba,
+            );
+            sprite.texture = Some(ui.ctx().load_texture(
+                format!("remote-cursor-{}", cursor.hash),
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        let (physical_w, physical_h) = match self
+            .remote
+            .remote_monitors
+            .iter()
+            .find(|monitor| monitor.id == cursor.monitor_id)
+        {
+            Some(monitor) if monitor.width > 0 && monitor.height > 0 => {
+                (monitor.width as f32, monitor.height as f32)
             }
+            _ => (frame_w as f32, frame_h as f32),
+        };
+        let scale = image_rect.width() / frame_w as f32;
+        let canvas_x = cursor.x as f32 * frame_w as f32 / physical_w;
+        let canvas_y = cursor.y as f32 * frame_h as f32 / physical_h;
+        let top_left = image_rect.min
+            + Vec2::new(
+                (canvas_x - f32::from(sprite.hotspot_x)) * scale,
+                (canvas_y - f32::from(sprite.hotspot_y)) * scale,
+            );
+        let size = Vec2::new(
+            f32::from(sprite.width) * scale,
+            f32::from(sprite.height) * scale,
+        );
+        if let Some(texture) = &sprite.texture {
+            ui.painter().image(
+                texture.id(),
+                Rect::from_min_size(top_left, size),
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
     }
 
@@ -1064,11 +1212,16 @@ impl AuroraApp {
         self.command(ControllerCommand::Key(event));
     }
 
-    fn command(&mut self, command: ControllerCommand) {
-        if let Some(session) = self.session.as_ref() {
-            if !session.try_command(command) {
-                log::debug!("controller command queue is full");
-            }
+    fn command(&mut self, command: ControllerCommand) -> bool {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.try_command(command))
+        {
+            true
+        } else {
+            log::debug!("controller command queue is full");
+            false
         }
     }
 
@@ -1380,7 +1533,9 @@ impl AuroraApp {
             }
             UiCommand::Disconnect => self.disconnect(),
             UiCommand::SelectMonitor { id } => self.select_monitor(id),
-            UiCommand::RequestKeyframe => self.command(ControllerCommand::RequestKeyframe),
+            UiCommand::RequestKeyframe => {
+                self.command(ControllerCommand::RequestKeyframe);
+            }
             UiCommand::PointerMove { x, y } => {
                 if let Some(monitor) = self.displayed_monitor() {
                     self.command(ControllerCommand::PointerMove {
@@ -1686,22 +1841,6 @@ impl AuroraApp {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (dot, label) = match &self.relay_status {
-                    RelayStatus::Connected => (theme::success(), "中继已连接"),
-                    RelayStatus::Checking => (theme::warning(), "正在检测中继…"),
-                    RelayStatus::Disconnected(reason) => (theme::danger(), reason.as_str()),
-                    RelayStatus::NotConfigured => (theme::text_low(), "未配置中继"),
-                };
-                widgets::pill(
-                    ui,
-                    label,
-                    if dot == theme::text_low() {
-                        theme::text_mid()
-                    } else {
-                        dot
-                    },
-                    true,
-                );
                 if !compact {
                     security_badge(ui);
                 }
@@ -2209,10 +2348,6 @@ impl AuroraApp {
         });
         ui.add_space(18.0);
 
-        let total = ui.available_width();
-        let gap = 18.0;
-        let left_w = ((total - gap) * 0.575).max(360.0);
-        let right_w = (total - gap - left_w).max(300.0);
         let busy = matches!(
             self.status,
             ControllerStatus::Connecting
@@ -2221,12 +2356,11 @@ impl AuroraApp {
                 | ControllerStatus::Reconnecting { .. }
         );
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(
-                Vec2::new(left_w, 0.0),
+                Vec2::new(ui.available_width(), 0.0),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    ui.set_width(left_w);
+                    ui.set_width(ui.available_width());
                     glass::panel(ui, false, |ui| {
                         ui.set_min_height(338.0);
                         ui.horizontal(|ui| {
@@ -2327,6 +2461,14 @@ impl AuroraApp {
                             ui.add_space(7.0);
                             ui.label(RichText::new(error).size(11.0).color(theme::danger()));
                         }
+                        if busy {
+                            ui.add_space(7.0);
+                            if widgets::danger_button(ui, "退出连接", ui.available_width(), 36.0)
+                                .clicked()
+                            {
+                                self.disconnect();
+                            }
+                        }
                         ui.add_space(11.0);
                         ui.horizontal(|ui| {
                             icons::icon(ui, icons::Icon::Lock, 12.0, theme::success());
@@ -2351,93 +2493,6 @@ impl AuroraApp {
                                 );
                             }
                         });
-                    });
-                },
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_w, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(right_w);
-                    glass::panel(ui, true, |ui| {
-                        ui.set_min_height(338.0);
-                        let (state_color, detail) = self.status_panel();
-                        let scanning = matches!(
-                            self.status,
-                            ControllerStatus::Stopped(_)
-                                | ControllerStatus::Connecting
-                                | ControllerStatus::WaitingPeer
-                                | ControllerStatus::Authenticating
-                                | ControllerStatus::Reconnecting { .. }
-                        );
-                        let (headline, pill_text) = status_headline(&self.status);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("连接状态")
-                                    .size(11.5)
-                                    .color(theme::text_mid()),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                widgets::pill(ui, pill_text, state_color, true);
-                            });
-                        });
-                        ui.add_space(8.0);
-                        ui.vertical_centered(|ui| {
-                            widgets::radar(ui, 122.0, state_color, scanning);
-                        });
-                        ui.add_space(4.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(headline)
-                                    .size(15.0)
-                                    .strong()
-                                    .color(theme::text_hi()),
-                            );
-                            ui.label(RichText::new(detail).size(10.5).color(theme::text_low()));
-                        });
-                        ui.add_space(14.0);
-                        widgets::divider(ui);
-                        ui.add_space(10.0);
-                        widgets::metric_row(
-                            ui,
-                            "传输路径",
-                            &compact_endpoint(&self.settings.relay_url),
-                            Some(theme::accent_violet()),
-                        );
-                        ui.add_space(4.0);
-                        widgets::metric_row(
-                            ui,
-                            "画面规格",
-                            "原画 · 原始分辨率",
-                            None,
-                        );
-                        ui.add_space(4.0);
-                        widgets::metric_row(ui, "设备名称", &self.settings.display_name, None);
-                        ui.add_space(12.0);
-                        egui::Frame::new()
-                            .fill(theme::glass_fill(false))
-                            .corner_radius(9)
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    icons::icon(ui, icons::Icon::Keyboard, 12.0, theme::text_low());
-                                    ui.label(
-                                        RichText::new(
-                                            "连接后键鼠直接接管远端 · Ctrl+Alt+Shift+Q 快速断开",
-                                        )
-                                        .size(9.5)
-                                        .color(theme::text_low()),
-                                    );
-                                });
-                            });
-                        if busy {
-                            ui.add_space(12.0);
-                            if widgets::danger_button(ui, "退出连接", ui.available_width(), 36.0)
-                                .clicked()
-                            {
-                                self.disconnect();
-                            }
-                        }
                     });
                 },
             );
@@ -2515,17 +2570,12 @@ impl AuroraApp {
             });
             ui.add_space(18.0);
 
-            let total = ui.available_width();
-            let gap = 18.0;
-            let left_w = ((total - gap) * 0.56).max(360.0);
-            let right_w = (total - gap - left_w).max(300.0);
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
                 ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, 0.0),
+                    Vec2::new(ui.available_width(), 0.0),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ui.set_width(left_w);
+                        ui.set_width(ui.available_width());
                         glass::panel(ui, false, |ui| {
                             ui.set_min_height(392.0);
                             ui.horizontal(|ui| {
@@ -2700,140 +2750,35 @@ impl AuroraApp {
                         });
                     },
                 );
-                ui.allocate_ui_with_layout(
-                    Vec2::new(right_w, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(right_w);
-                        glass::panel(ui, true, |ui| {
-                            ui.set_min_height(392.0);
-                            ui.horizontal(|ui| {
-                                icons::icon(
-                                    ui,
-                                    icons::Icon::Sliders,
-                                    14.0,
-                                    theme::accent(),
-                                );
-                                ui.label(RichText::new("共享选项").size(15.0).strong());
-                            });
-                            ui.add_space(14.0);
-                            if widgets::option_row(
-                                ui,
-                                "允许远程键鼠",
-                                "对方可操作鼠标与键盘",
-                                &mut self.settings.allow_input,
-                            ) {
-                                self.schedule_save();
-                            }
-                            ui.add_space(8.0);
-                            if widgets::option_row(
-                                ui,
-                                "剪贴板文本同步",
-                                "仅 UTF-8 文本，单次上限 12 KiB（默认开启）",
-                                &mut self.settings.allow_clipboard_text,
-                            ) {
-                                self.schedule_save();
-                            }
-                            ui.add_space(8.0);
-                            if widgets::option_row(
-                                ui,
-                                "剪贴板图片同步",
-                                "PNG 编码、最高 4096×4096，压缩后上限 4 MiB（默认开启）",
-                                &mut self.settings.allow_clipboard_image,
-                            ) {
-                                self.schedule_save();
-                            }
-                            ui.add_space(8.0);
-                            if widgets::option_row(
-                                ui,
-                                "允许文件互传",
-                                "仅在本次会话内生效（默认开启）",
-                                &mut self.settings.allow_file_transfer,
-                            ) {
-                                self.schedule_save();
-                            }
-                            ui.add_space(8.0);
-                    ui.add_space(8.0);
-                            widgets::divider(ui);
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new("平台提示")
-                                    .size(9.5)
-                                    .color(theme::text_disabled()),
-                            );
-                            for line in platform_notes() {
-                                ui.label(
-                                    RichText::new(format!("· {line}"))
-                                        .size(9.5)
-                                        .color(theme::text_low()),
-                                );
-                            }
-                            ui.add_space(8.0);
-                            let state_color = match self.host_status {
-                                Some(HostStatus::Connected { .. }) => theme::success(),
-                                Some(HostStatus::Error(_)) => theme::danger(),
-                                _ => theme::warning(),
-                            };
-                            ui.label(
-                                RichText::new(&self.share_message)
-                                    .size(10.0)
-                                    .color(state_color),
-                            );
-                            ui.add_space(10.0);
-                            egui::Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(
-                                    theme::warning().r(),
-                                    theme::warning().g(),
-                                    theme::warning().b(),
-                                    14,
-                                ))
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    Color32::from_rgba_unmultiplied(
-                                        theme::warning().r(),
-                                        theme::warning().g(),
-                                        theme::warning().b(),
-                                        34,
-                                    ),
-                                ))
-                                .corner_radius(10)
-                                .inner_margin(Margin::symmetric(11, 9))
-                                .show(ui, |ui| {
-                                    ui.horizontal_top(|ui| {
-                                        icons::icon(
-                                            ui,
-                                            icons::Icon::Info,
-                                            13.0,
-                                            theme::warning(),
-                                        );
-                                        ui.label(
-                                            RichText::new(
-                                            "Aurora Desk 启动后始终处于被控状态，主控端可随时连接。任务栏与系统通知可能被对方看到，请先整理桌面。",
-                                            )
-                                            .size(9.5)
-                                            .color(theme::warning()),
-                                        );
-                                    });
-                                });
-                        });
-                    },
-                );
             });
             ui.add_space(14.0);
             egui::Frame::new()
-                .fill(theme::glass_fill(false))
-                .stroke(Stroke::new(1.0_f32, theme::glass_stroke_soft()))
-                .corner_radius(12)
-                .inner_margin(Margin::symmetric(14, 9))
+                .fill(Color32::from_rgba_unmultiplied(
+                    theme::warning().r(),
+                    theme::warning().g(),
+                    theme::warning().b(),
+                    14,
+                ))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(
+                        theme::warning().r(),
+                        theme::warning().g(),
+                        theme::warning().b(),
+                        34,
+                    ),
+                ))
+                .corner_radius(10)
+                .inner_margin(Margin::symmetric(11, 9))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        icons::icon(ui, icons::Icon::Shield, 14.0, theme::accent());
+                    ui.horizontal_top(|ui| {
+                        icons::icon(ui, icons::Icon::Info, 13.0, theme::warning());
                         ui.label(
                             RichText::new(
-                                "共享默认全开启：键鼠、剪贴板与文件互传默认开启，可在上方逐项关闭；所有改动在下次启动共享时生效。",
+                                "Aurora Desk 启动后始终处于被控状态，主控端可随时连接。任务栏与系统通知可能被对方看到，请先整理桌面。",
                             )
-                            .size(10.0)
-                            .color(theme::text_low()),
+                            .size(9.5)
+                            .color(theme::warning()),
                         );
                     });
                 });
@@ -3293,83 +3238,6 @@ impl AuroraApp {
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(right_w);
-                            settings_group(ui, "文件与剪贴板", icons::Icon::Folder, |ui| {
-                                if settings_row(
-                                    ui,
-                                    "文件传输",
-                                    "允许与被控端互传文件",
-                                    |ui| {
-                                        widgets::toggle(ui, &mut self.settings.allow_file_transfer)
-                                            .changed()
-                                    },
-                                ) {
-                                    self.schedule_save();
-                                }
-                                if settings_text_row(
-                                    ui,
-                                    "接收目录",
-                                    "接收文件的保存位置",
-                                    &mut self.settings.file_download_dir,
-                                    "下载目录",
-                                    232.0,
-                                ) {
-                                    self.schedule_save();
-                                }
-                                if settings_text_row(
-                                    ui,
-                                    "共享目录",
-                                    "可被对方下载的目录，留空则关闭",
-                                    &mut self.settings.file_share_dir,
-                                    "可选",
-                                    232.0,
-                                ) {
-                                    self.schedule_save();
-                                }
-                                if settings_row(
-                                    ui,
-                                    "接收配额",
-                                    "接收目录总量上限",
-                                    |ui| {
-                                        ui.spacing_mut().slider_width = 138.0;
-                                        ui.add(
-                                            egui::Slider::new(
-                                                &mut self.settings.file_receive_quota_gb,
-                                                1..=1024,
-                                            )
-                                            .suffix(" GB"),
-                                        )
-                                        .changed()
-                                    },
-                                ) {
-                                    self.schedule_save();
-                                }
-                                if settings_row(
-                                    ui,
-                                    "剪贴板文本同步",
-                                    "默认开启，重连后生效",
-                                    |ui| {
-                                        widgets::toggle(ui, &mut self.settings.allow_clipboard_text)
-                                            .changed()
-                                    },
-                                ) {
-                                    self.schedule_save();
-                                }
-                                if settings_row(
-                                    ui,
-                                    "剪贴板图片同步",
-                                    "PNG 图片双向同步，默认开启，重连后生效",
-                                    |ui| {
-                                        widgets::toggle(
-                                            ui,
-                                            &mut self.settings.allow_clipboard_image,
-                                        )
-                                        .changed()
-                                    },
-                                ) {
-                                    self.schedule_save();
-                                }
-                            });
-                            ui.add_space(10.0);
                             settings_group(ui, "界面与系统", icons::Icon::Spark, |ui| {
                                 if settings_row(
                                     ui,
@@ -3764,11 +3632,6 @@ impl AuroraApp {
             ControllerStatus::Connected { host, os, .. } => (host.clone(), os.clone()),
             _ => ("远端设备".to_string(), String::new()),
         };
-        let p2p_active = self
-            .transport
-            .as_ref()
-            .map(|transport| transport.p2p_active)
-            .unwrap_or(false);
         if !immersive {
             egui::Frame::new()
                 .fill(theme::top_bar_fill())
@@ -3792,41 +3655,16 @@ impl AuroraApp {
                                 .size(10.5)
                                 .color(theme::text_low()),
                         );
-                        widgets::pill(
-                            ui,
-                            if p2p_active {
-                                "P2P · 端到端加密"
-                            } else {
-                                "中继 · 端到端加密"
-                            },
-                            if p2p_active {
-                                theme::success()
-                            } else {
-                                theme::accent_violet()
-                            },
-                            true,
-                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if widgets::danger_button(ui, "退出连接", 92.0, 30.0).clicked() {
                                 self.disconnect();
                             }
                             ui.label(
                                 RichText::new(format!(
-                                    "{}×{} · {:.0} fps · {}",
+                                    "{}×{} · {:.0} fps",
                                     self.remote.size[0],
                                     self.remote.size[1],
                                     self.remote.fps_estimate,
-                                    self.remote
-                                        .latency_ms
-                                        .map(|ms| {
-                                            let mut text = format!("{ms} ms");
-                                            if let Some(route) = self.route_label() {
-                                                text.push_str(" · ");
-                                                text.push_str(&route);
-                                            }
-                                            text
-                                        })
-                                        .unwrap_or_else(|| "-- ms".into())
                                 ))
                                 .font(FontId::monospace(10.0))
                                 .color(theme::text_mid()),
@@ -3927,17 +3765,13 @@ impl AuroraApp {
             );
             canvas
         };
+        self.paint_remote_cursor(ui, image_rect);
 
         let hud_left = Rect::from_min_size(
             canvas.left_top() + Vec2::new(14.0, 14.0),
             Vec2::new(238.0, 52.0),
         );
-        let hud_right = Rect::from_min_size(
-            egui::pos2(canvas.right() - 14.0 - 268.0, canvas.top() + 14.0),
-            Vec2::new(268.0, 52.0),
-        );
         paint_hud_panel(ui, hud_left);
-        paint_hud_panel(ui, hud_right);
 
         let hud_center_width = 120.0_f32;
         let hud_center = Rect::from_min_size(
@@ -3990,54 +3824,6 @@ impl AuroraApp {
             FontId::proportional(9.0),
             theme::text_low(),
         );
-        icons::paint(
-            ui.painter(),
-            Rect::from_min_size(
-                hud_right.left_top() + Vec2::new(12.0, 16.0),
-                Vec2::splat(15.0),
-            ),
-            icons::Icon::Network,
-            if p2p_active {
-                theme::success()
-            } else {
-                theme::accent_violet()
-            },
-            1.4,
-        );
-        ui.painter().text(
-            hud_right.left_top() + Vec2::new(34.0, 11.0),
-            Align2::LEFT_TOP,
-            if p2p_active {
-                "P2P 直连"
-            } else {
-                "加密中继"
-            },
-            FontId::proportional(11.0),
-            if p2p_active {
-                theme::success()
-            } else {
-                theme::accent_violet()
-            },
-        );
-        ui.painter().text(
-            hud_right.left_top() + Vec2::new(34.0, 28.0),
-            Align2::LEFT_TOP,
-            format!(
-                "{} ms · {:.1} Mbps · JPEG {} KiB{}",
-                self.remote
-                    .latency_ms
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "--".into()),
-                self.remote.bandwidth_kbps / 1000.0,
-                self.remote.jpeg_bytes / 1024,
-                self.route_label()
-                    .map(|route| format!(" · {route}"))
-                    .unwrap_or_default(),
-            ),
-            FontId::monospace(9.0),
-            theme::text_low(),
-        );
-
         let dock_width = (canvas.width() - 60.0).min(880.0);
         let dock = Rect::from_center_size(
             egui::pos2(canvas.center().x, canvas.bottom() - 34.0),
@@ -4131,7 +3917,7 @@ impl AuroraApp {
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Default);
         }
-        self.handle_input(ctx, image_rect, &[hud_left, hud_right, hud_center, dock]);
+        self.handle_input(ctx, image_rect, &[hud_left, hud_center, dock]);
     }
 
     fn file_window(&mut self, ctx: &egui::Context) {
@@ -4354,7 +4140,7 @@ impl AuroraApp {
                 widgets::divider(ui);
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("当前传输使用与画面相同的端到端加密通道。")
+                    RichText::new("文件与剪贴板数据始终通过端到端加密通道传输。")
                         .size(9.0)
                         .color(theme::text_disabled()),
                 );
@@ -4462,6 +4248,7 @@ impl AuroraApp {
             );
             canvas
         };
+        self.paint_remote_cursor(ui, image_rect);
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Default);
         }
@@ -5247,18 +5034,6 @@ fn platform_notes() -> Vec<&'static str> {
     }
 }
 
-fn status_headline(status: &ControllerStatus) -> (&'static str, &'static str) {
-    match status {
-        ControllerStatus::Stopped(_) => ("尚未连接", "未连接"),
-        ControllerStatus::Connecting => ("正在连接中继", "连接中"),
-        ControllerStatus::WaitingPeer => ("等待对端加入", "等待"),
-        ControllerStatus::Authenticating => ("正在验证密钥", "握手中"),
-        ControllerStatus::Connected { .. } => ("安全连接已建立", "已连接"),
-        ControllerStatus::Reconnecting { .. } => ("正在重新连接", "重连中"),
-        ControllerStatus::AuthFailed(_) => ("认证失败", "失败"),
-    }
-}
-
 fn security_badge(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(148.0, 32.0), Sense::hover());
     ui.painter()
@@ -5435,20 +5210,6 @@ fn md_code_block(ui: &mut egui::Ui, content: &str) {
             );
         });
     ui.add_space(4.0);
-}
-
-fn compact_endpoint(value: &str) -> String {
-    let short = value
-        .trim()
-        .trim_start_matches("ws://")
-        .trim_start_matches("wss://")
-        .trim_end_matches('/');
-    if short.chars().count() > 26 {
-        let head: String = short.chars().take(24).collect();
-        format!("{head}…")
-    } else {
-        short.to_string()
-    }
 }
 
 #[cfg(not(target_os = "android"))]

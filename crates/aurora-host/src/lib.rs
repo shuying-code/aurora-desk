@@ -455,6 +455,44 @@ async fn run_slot(room: Arc<RoomHost>, token: [u8; 32], slot: usize, mut first: 
     }
 }
 
+/// Capabilities announced through `Hello.client_os` suffixes. Suffixes are
+/// parsed back-to-front so every combination works regardless of order.
+#[derive(Default)]
+struct ClientCaps {
+    h264: bool,
+    plain_video: bool,
+    cursor_meta: bool,
+}
+
+fn client_caps(client_os: &str) -> ClientCaps {
+    let cursor_meta = client_os.ends_with(aurora_proto::CURSOR_META_HELLO_SUFFIX);
+    let without_cursor = cursor_meta
+        .then(|| client_os.strip_suffix(aurora_proto::CURSOR_META_HELLO_SUFFIX))
+        .flatten()
+        .unwrap_or(client_os);
+    let plain_video = without_cursor.ends_with(aurora_proto::PLAIN_VIDEO_HELLO_SUFFIX);
+    let without_plain = plain_video
+        .then(|| without_cursor.strip_suffix(aurora_proto::PLAIN_VIDEO_HELLO_SUFFIX))
+        .flatten()
+        .unwrap_or(without_cursor);
+    let h264 = without_plain.ends_with(aurora_proto::H264_HELLO_SUFFIX);
+    ClientCaps {
+        h264,
+        plain_video,
+        cursor_meta,
+    }
+}
+
+fn secure_video_forced() -> bool {
+    matches!(
+        std::env::var("AURORA_SECURE_VIDEO")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("on")
+    )
+}
+
 async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Result<()> {
     let code = room.code.as_str();
     let password = room.password.as_str();
@@ -561,6 +599,15 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         },
     )
     .await?;
+    let caps = client_caps(&client_os);
+    // `AURORA_SECURE_VIDEO=1` restores full ciphertext video for deployments
+    // that must keep screen content confidential from the relay and network.
+    let plain_video = caps.plain_video && !secure_video_forced();
+    if plain_video {
+        // From this message on, every host->controller payload carries the
+        // one-byte wire tag and video messages travel as plaintext bincode.
+        send_host(&mut session, &mut wire, &HostMessage::PlainVideoEnabled).await?;
+    }
     if primary {
         set_status(
             &room.status,
@@ -581,7 +628,7 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
     }
     info!(code = %redact_code(code), peer = %client_name, primary, "controller authenticated");
 
-    let client_h264 = client_os.ends_with(aurora_proto::H264_HELLO_SUFFIX);
+    let client_h264 = caps.h264;
     let codec = if room.gpu.available() && client_h264 {
         Codec::H264
     } else {
@@ -631,7 +678,7 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
     } else {
         None
     };
-    let mut link = HostLink::new(wire, session);
+    let mut link = HostLink::new(wire, session, plain_video);
     let mut recorder = primary
         .then(|| config.record_dir.as_deref())
         .flatten()
@@ -658,6 +705,8 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         room.gpu.clone(),
         codec,
         client_h264,
+        plain_video,
+        caps.cursor_meta,
         recorder.take(),
     )
     .await
@@ -674,6 +723,18 @@ struct SharedState {
 enum CaptureEvent {
     Frame(CapturedFrame),
     Error(String),
+    /// Cursor position/visibility changed; monitor-local physical pixels.
+    Cursor(CursorPosUpdate),
+    /// The cursor glyph changed and was rendered to PNG.
+    CursorShape(crate::cursor::CursorShapeData),
+}
+
+struct CursorPosUpdate {
+    monitor_id: u32,
+    x: i32,
+    y: i32,
+    visible: bool,
+    hash: u64,
 }
 
 struct CapturedFrame {
@@ -740,6 +801,7 @@ fn spawn_p2p_host(
     password: String,
     session_id: [u8; 32],
     generation: u32,
+    plain_video: bool,
     mut frames: latest::Receiver<Vec<HostMessage>>,
     events: mpsc::Sender<P2pHostEvent>,
 ) -> tokio::task::JoinHandle<()> {
@@ -750,6 +812,7 @@ fn spawn_p2p_host(
             &password,
             &session_id,
             generation,
+            plain_video,
             P2P_SETUP_TIMEOUT,
         )
         .await
@@ -880,6 +943,8 @@ async fn stream_loop(
     gpu: Arc<video::GpuEncoders>,
     initial_codec: Codec,
     client_h264: bool,
+    plain_video: bool,
+    cursor_meta: bool,
     mut recorder: Option<Recorder>,
 ) -> Result<()> {
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
@@ -888,9 +953,19 @@ async fn stream_loop(
     let (force_tx, force_rx) = watch::channel(());
     let (codec_tx, codec_rx) = watch::channel(initial_codec);
     let jpeg_requested = Arc::new(AtomicBool::new(false));
+    // When a recorder is active the session keeps burning the cursor into
+    // pixels so the saved MJPEG looks the same as legacy sessions, and skips
+    // the separate cursor metadata channel to avoid a double cursor.
+    let cursor_meta_active = cursor_meta && recorder.is_none();
+    let overlay_cursor = !cursor_meta_active;
+    let shapes = Arc::new(parking_lot::Mutex::new(HashMap::<
+        u64,
+        crate::cursor::CursorShapeData,
+    >::new()));
     let capture_initial = state.target.monitor.id;
     let (pending_tx, pending_rx) = latest::channel::<PendingEncode>();
     let encode_tx = capture_tx.clone();
+    let capture_shapes = shapes.clone();
     let capture_task = tokio::task::spawn_blocking(move || {
         capture_stage(
             capture_initial,
@@ -901,6 +976,9 @@ async fn stream_loop(
             force_rx,
             capture_tx,
             pending_tx,
+            overlay_cursor,
+            cursor_meta_active,
+            capture_shapes,
         );
     });
     let encoder_codec = codec_tx.clone();
@@ -922,9 +1000,20 @@ async fn stream_loop(
     let mut last_input_nudge: Option<Instant> = None;
     let mut last_capture_error: Option<Instant> = None;
     let mut last_slow_warn: Option<Instant> = None;
+    // How many unsent keyframe batches currently wait in the relay outbound
+    // slot (at most one at a time); partial batches must not displace them.
+    let mut fulls_pending = 0_usize;
+    let mut slot_holds_full = false;
+    // Throttles full-resync pokes so a congested link cannot livelock the
+    // capture/encode pipeline into producing keyframes at full capture rate.
+    let mut last_force_full: Option<Instant> = None;
     let mut last_control = Instant::now();
     let mut liveness = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Move the writer's drain signal out of the link so the select loop can
+    // poll it without holding a second borrow of `link`.
+    let mut link_drained = mpsc::unbounded_channel().1;
+    std::mem::swap(&mut link.drained, &mut link_drained);
     let mut p2p = HostP2p::default();
     let mut p2p_events: Option<mpsc::Receiver<P2pHostEvent>> = None;
     let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
@@ -992,6 +1081,13 @@ async fn stream_loop(
                         let encode_ms = frame.encode_ms;
                         let frame_rect = frame.rect;
                         let frame_bytes = frame.data.len() as u64;
+                        let partial = frame_rect.is_some();
+                        // An unsent keyframe occupies the outbound slot right
+                        // now; queueing this patch would displace it and the
+                        // keyframe already covers its pixels.
+                        if partial && !p2p.active && fulls_pending > 0 {
+                            continue;
+                        }
                         if let Some(recorder) = recorder.as_mut() {
                             recorder.push(
                                 frame.codec,
@@ -1017,8 +1113,24 @@ async fn stream_loop(
                                 );
                             }
                         }
-                        if replaced && frame_rect.is_some() {
-                            force_tx.send_replace(());
+                        if replaced {
+                            // Any unsent batch was just lost, including the
+                            // case where a keyframe displaced a keyframe; ask
+                            // the capture stage for a fresh full resync.
+                            maybe_force_full(&force_tx, &mut last_force_full);
+                        }
+                        if !p2p.active {
+                            if replaced && slot_holds_full {
+                                // The replaced keyframe will never produce a
+                                // drain token; stop waiting for it.
+                                fulls_pending = fulls_pending.saturating_sub(1);
+                            }
+                            if partial {
+                                slot_holds_full = false;
+                            } else {
+                                slot_holds_full = true;
+                                fulls_pending = fulls_pending.saturating_add(1);
+                            }
                         }
                         let send_pressure = video.observe(replaced, now);
                         let produce_pressure = video.observe_produce(produce_slow, now);
@@ -1074,11 +1186,42 @@ async fn stream_loop(
                             .await;
                         }
                     }
+                    Some(CaptureEvent::Cursor(cursor)) => {
+                        if cursor_meta_active {
+                            let replacement = link.queue_cursor(vec![HostMessage::CursorPos {
+                                monitor_id: cursor.monitor_id,
+                                x: cursor.x,
+                                y: cursor.y,
+                                visible: cursor.visible,
+                                hash: cursor.hash,
+                            }])?;
+                            debug!(replaced = replacement, "cursor position queued");
+                        }
+                    }
+                    Some(CaptureEvent::CursorShape(shape)) => {
+                        if cursor_meta_active {
+                            let _ = link
+                                .send_host(HostMessage::CursorShape {
+                                    hash: shape.hash,
+                                    width: shape.width,
+                                    height: shape.height,
+                                    hotspot_x: shape.hotspot_x,
+                                    hotspot_y: shape.hotspot_y,
+                                    png: shape.png,
+                                })
+                                .await;
+                        }
+                    }
                     None => {
                         capture_task.abort();
                         encode_task.abort();
                         return Err(anyhow!("屏幕采集线程已退出"));
                     }
+                }
+            }
+            drained = link_drained.recv() => {
+                if drained.is_some() {
+                    fulls_pending = fulls_pending.saturating_sub(1);
                 }
             }
             message = link.recv_control() => {
@@ -1112,6 +1255,7 @@ async fn stream_loop(
                                 password.to_string(),
                                 session_id,
                                 generation,
+                                plain_video,
                                 frame_rx,
                                 event_tx,
                             );
@@ -1163,6 +1307,25 @@ async fn stream_loop(
                     }
                     ControlMessage::RequestKeyframe => {
                         let _ = force_tx.send_replace(());
+                    }
+                    ControlMessage::RequestCursorShape { hash } => {
+                        let cached = shapes.lock().get(&hash).cloned();
+                        if let Some(shape) = cached {
+                            let _ = link
+                                .send_host(HostMessage::CursorShape {
+                                    hash: shape.hash,
+                                    width: shape.width,
+                                    height: shape.height,
+                                    hotspot_x: shape.hotspot_x,
+                                    hotspot_y: shape.hotspot_y,
+                                    png: shape.png,
+                                })
+                                .await;
+                        } else {
+                            // Shape not rendered yet: force a capture round so
+                            // the capture stage samples (and renders) it.
+                            let _ = force_tx.send_replace(());
+                        }
                     }
                     ControlMessage::SetQuality(update) => {
                         apply_quality(state, update);
@@ -1700,6 +1863,9 @@ fn capture_stage(
     mut force_full: watch::Receiver<()>,
     events: mpsc::Sender<CaptureEvent>,
     pending: latest::Sender<PendingEncode>,
+    overlay_cursor: bool,
+    cursor_meta: bool,
+    shapes: Arc<parking_lot::Mutex<HashMap<u64, crate::cursor::CursorShapeData>>>,
 ) {
     let mut source = match CaptureCache::new() {
         Ok(source) => source,
@@ -1709,11 +1875,15 @@ fn capture_stage(
         }
     };
     let runtime = tokio::runtime::Handle::current();
+    let mut cursor_cache = crate::cursor::CursorGeometryCache::default();
+    let mut last_shape_hash: Option<u64> = None;
+    let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
     let mut prev_raw = None;
     let mut prev_delivery_size: Option<(u32, u32)> = None;
     let mut monitor_id = initial_monitor_id;
     let mut partials_since_full: u32 = 0;
     let mut idle_ticks: u32 = 0;
+    let mut encode_drop: bool = false;
     let mut next_slot = Some(tokio::time::Instant::now());
     loop {
         let wake = runtime.block_on(async {
@@ -1744,6 +1914,8 @@ fn capture_stage(
             prev_delivery_size = None;
             partials_since_full = 0;
             idle_ticks = 0;
+            last_shape_hash = None;
+            last_cursor = None;
         }
         let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
         // Idle screens settle into a 10 Hz capture cadence so a static
@@ -1758,17 +1930,42 @@ fn capture_stage(
         let tick_start = tokio::time::Instant::now();
         next_slot = Some(tick_start + paced);
         let started = Instant::now();
-        let captured = shared_capture.sample(&mut source, monitor_id);
+        let captured =
+            shared_capture.sample(&mut source, &mut cursor_cache, monitor_id, overlay_cursor);
         let capture_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let sample = match captured {
-            Ok(pixels) => pixels,
+        let (sample, cursor) = match captured {
+            Ok(pair) => pair,
             Err(err) => {
                 let _ = events.try_send(CaptureEvent::Error(err.to_string()));
                 continue;
             }
         };
+        if cursor_meta {
+            if let Some(cursor) = cursor {
+                let hash = cursor.hash();
+                if last_shape_hash != Some(hash) {
+                    if let Some(shape) = crate::cursor::render(&cursor) {
+                        shapes.lock().insert(shape.hash, shape.clone());
+                        let _ = events.try_send(CaptureEvent::CursorShape(shape));
+                    }
+                    last_shape_hash = Some(hash);
+                }
+                let position = (cursor.x, cursor.y, cursor.visible, hash);
+                if last_cursor != Some(position) {
+                    let _ = events.try_send(CaptureEvent::Cursor(CursorPosUpdate {
+                        monitor_id,
+                        x: cursor.x,
+                        y: cursor.y,
+                        visible: cursor.visible,
+                        hash,
+                    }));
+                    last_cursor = Some(position);
+                }
+            }
+        }
         // 只有编码切换与监控器切换需要整帧重同步；帧率档位调整不再触发。
         let keyframe_requested = partials_since_full >= KEYFRAME_MAX_PARTIALS
+            || encode_drop
             || matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec);
         let full_width = sample.pixels.width();
         let full_height = sample.pixels.height();
@@ -1845,19 +2042,30 @@ fn capture_stage(
                 }
             }
         };
-        if pending
-            .replace(PendingEncode {
-                monitor_id,
-                timestamp_ms: sample.timestamp_ms,
-                pixels: delivery.clone(),
-                codec,
-                quality: quality.clone(),
-                capture_ms,
-                rect,
-            })
-            .is_err()
-        {
-            return;
+        // Any fresh full frame satisfies a pending resync debt, whether or
+        // not a newer partial displaces it in the single-slot queue: if it
+        // is displaced, the replacement cycle re-arms the debt below.
+        if rect.is_none() {
+            encode_drop = false;
+        }
+        match pending.replace(PendingEncode {
+            monitor_id,
+            timestamp_ms: sample.timestamp_ms,
+            pixels: delivery.clone(),
+            codec,
+            quality: quality.clone(),
+            capture_ms,
+            rect,
+        }) {
+            Ok(replaced) => {
+                if replaced {
+                    // The encoder never saw the job this slot just displaced;
+                    // controller canvas and host diff baseline diverge until
+                    // the next full keyframe.
+                    encode_drop = true;
+                }
+            }
+            Err(_) => return,
         }
         prev_delivery_size = Some((delivery_width, delivery_height));
         partials_since_full = if rect.is_some() {
@@ -1998,6 +2206,15 @@ async fn send_frame(
         .rect_frames_sent
         .saturating_add(u64::from(is_rect && !replaced));
     Ok(replaced)
+}
+
+/// Pokes the capture stage for a full keyframe resync, throttled so a
+/// congested link cannot turn every capture into a full-frame encode.
+fn maybe_force_full(force_full: &watch::Sender<()>, last: &mut Option<Instant>) {
+    if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(500)) {
+        force_full.send_replace(());
+        *last = Some(Instant::now());
+    }
 }
 
 fn p2p_ack_expired(last_ack: Option<Instant>, now: Instant) -> bool {
@@ -2249,29 +2466,47 @@ enum HostOutbound {
 
 /// Post-handshake relay link with independent network writer.
 ///
-/// Control messages and frame batches share one Noise transport state but use
-/// separate queues. The writer seals messages in order, then releases the
-/// session lock before awaiting the socket. Input handling therefore never
-/// waits for a full frame flush.
+/// Control messages, cursor updates and frame batches share one Noise
+/// transport state but use separate queues. The writer seals messages in
+/// order, then releases the session lock before awaiting the socket. Input
+/// handling therefore never waits for a full frame flush. When plaintext
+/// video was negotiated, video-class messages bypass Noise entirely and every
+/// host->controller payload carries a one-byte wire tag.
 struct HostLink {
     session: Arc<Mutex<SecureSession>>,
     control_tx: mpsc::Sender<HostOutbound>,
     frame_tx: latest::Sender<Vec<HostMessage>>,
+    cursor_tx: latest::Sender<Vec<HostMessage>>,
+    /// Signals that a queued keyframe batch left the outbound slot, so the
+    /// session loop can allow partial batches again.
+    pub(crate) drained: mpsc::UnboundedReceiver<()>,
     incoming: WsStream,
     writer: tokio::task::JoinHandle<()>,
 }
 
 impl HostLink {
-    fn new(wire: HostWire, session: SecureSession) -> Self {
+    fn new(wire: HostWire, session: SecureSession, plain_video: bool) -> Self {
         let (sink, incoming) = wire.ws.split();
         let session = Arc::new(Mutex::new(session));
         let (control_tx, control_rx) = mpsc::channel(HOST_CONTROL_QUEUE);
         let (frame_tx, frame_rx) = latest::channel();
-        let writer = spawn_host_writer(sink, session.clone(), control_rx, frame_rx);
+        let (cursor_tx, cursor_rx) = latest::channel();
+        let (drained_tx, drained) = mpsc::unbounded_channel();
+        let writer = spawn_host_writer(
+            sink,
+            session.clone(),
+            control_rx,
+            cursor_rx,
+            frame_rx,
+            drained_tx,
+            plain_video,
+        );
         Self {
             session,
             control_tx,
             frame_tx,
+            cursor_tx,
+            drained,
             incoming,
             writer,
         }
@@ -2295,6 +2530,14 @@ impl HostLink {
         self.frame_tx
             .replace(messages)
             .map_err(|_| anyhow!("中继帧写队列已关闭"))
+    }
+
+    /// Cursor positions are lossy-by-design: an older position superseded by
+    /// a newer one before the writer drains it is not worth resending.
+    fn queue_cursor(&self, messages: Vec<HostMessage>) -> Result<bool> {
+        self.cursor_tx
+            .replace(messages)
+            .map_err(|_| anyhow!("中继光标队列已关闭"))
     }
 
     async fn recv_payload(&mut self) -> Result<Vec<u8>> {
@@ -2349,31 +2592,73 @@ fn spawn_host_writer(
     mut sink: WsSink,
     session: Arc<Mutex<SecureSession>>,
     mut control_rx: mpsc::Receiver<HostOutbound>,
+    mut cursor_rx: latest::Receiver<Vec<HostMessage>>,
     mut frame_rx: latest::Receiver<Vec<HostMessage>>,
+    drained_tx: mpsc::UnboundedSender<()>,
+    plain_video: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 outbound = control_rx.recv() => {
                     let Some(outbound) = outbound else {
                         return;
                     };
-                    if write_host_outbound(&mut sink, &session, outbound).await.is_err() {
+                    if write_host_outbound(&mut sink, &session, outbound, plain_video)
+                        .await
+                        .is_err()
+                    {
                         return;
+                    }
+                }
+                batch = cursor_rx.recv() => {
+                    let Some(batch) = batch else {
+                        return;
+                    };
+                    for message in batch {
+                        if write_host_outbound(
+                            &mut sink,
+                            &session,
+                            HostOutbound::Message(message),
+                            plain_video,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 batch = frame_rx.recv() => {
                     let Some(batch) = batch else {
                         return;
                     };
+                    // The batch is no longer replaceable once taken out of
+                    // the slot; full batches notify the session loop so
+                    // partial patches can flow again.
+                    if batch_contains_full_keyframe(&batch) {
+                        let _ = drained_tx.send(());
+                    }
                     for message in batch {
                         // Choose order before sealing. Noise requires delivery in nonce order.
                         if let Ok(control) = control_rx.try_recv() {
-                            if write_host_outbound(&mut sink, &session, control).await.is_err() {
+                            if write_host_outbound(&mut sink, &session, control, plain_video)
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }
-                        if write_host_outbound(&mut sink, &session, HostOutbound::Message(message)).await.is_err() {
+                        if write_host_outbound(
+                            &mut sink,
+                            &session,
+                            HostOutbound::Message(message),
+                            plain_video,
+                        )
+                        .await
+                        .is_err()
+                        {
                             return;
                         }
                     }
@@ -2383,21 +2668,44 @@ fn spawn_host_writer(
     })
 }
 
+fn batch_contains_full_keyframe(batch: &[HostMessage]) -> bool {
+    batch
+        .iter()
+        .any(|message| matches!(message, HostMessage::FrameChunk { .. }))
+}
+
 async fn write_host_outbound(
     sink: &mut WsSink,
     session: &Mutex<SecureSession>,
     outbound: HostOutbound,
+    plain_video: bool,
 ) -> Result<()> {
     let message = match outbound {
         HostOutbound::Message(message) => {
             let plain = encode_host(&message)?;
-            let sealed = session.lock().seal(&plain)?;
-            Message::Binary(Bytes::from(sealed))
+            let wire = if plain_video {
+                if message.is_video() {
+                    tagged_payload(aurora_proto::WIRE_PLAIN_TAG, &plain)
+                } else {
+                    tagged_payload(aurora_proto::WIRE_SEALED_TAG, &session.lock().seal(&plain)?)
+                }
+            } else {
+                // Legacy peers receive untagged ciphertext as before.
+                session.lock().seal(&plain)?
+            };
+            Message::Binary(Bytes::from(wire))
         }
         HostOutbound::Raw(message) => message,
     };
     sink.send(message).await?;
     Ok(())
+}
+
+fn tagged_payload(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 1);
+    out.push(tag);
+    out.extend_from_slice(body);
+    out
 }
 
 #[async_trait::async_trait]
