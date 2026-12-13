@@ -2,7 +2,7 @@
 
 本文固定 Aurora Desk `0.1.0` 的线上协议。字段、长度和顺序以 `crates/aurora-proto/src/lib.rs` 为准；本文区分已经实现的行为与仍未补齐的边界检查。
 
-协议版本：`5`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。版本 `2` → `3` 新增双向 `FileDigest` 并允许 `FileOffer.sha256` 使用全零待定哨兵；版本 `4` → `5` 把双向 `ClipboardImage` 重定义为分片 PNG 载荷，并让 responder 以 `AuthFailed` 区分“错误密码”与其他握手错误。
+协议版本：`6`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。版本 `2` → `3` 新增双向 `FileDigest` 并允许 `FileOffer.sha256` 使用全零待定哨兵；版本 `4` → `5` 把双向 `ClipboardImage` 重定义为分片 PNG 载荷，并让 responder 以 `AuthFailed` 区分“错误密码”与其他握手错误；版本 `5` → `6` 新增 `HostMessage::SecureDesktop`，用于报告 Windows Winlogon 安全桌面。
 
 ## 1. 连接与分层
 
@@ -169,14 +169,14 @@ ControlMessage::P2pAck { generation: u32, seq: u64 }
 
 1. 浏览器通过 `WebSocket /ws` 发送 `join {code}`。
 2. 收到 `joined` 后，WASM 内调用与 Rust 相同的 `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 作为 initiator，`msg1/msg2/msg3` 均 base64 后放进 `payload`。
-3. 握手完成后发送 `Hello`，处理 `Welcome`、`FrameChunk`、`FrameRect`、`Pong`、`Notice`、`Bye`；发送 `PointerMove`、`MouseButton`、`Wheel`、`Key`、`Ping`、`Bye`。
+3. 握手完成后发送 `Hello`，处理 `Welcome`、`FrameChunk`、`FrameRect`、`Pong`、`Notice`、`SecureDesktop`、`Bye`；发送 `PointerMove`、`MouseButton`、`Wheel`、`Key`、`Ping`、`Bye`。
 4. `FrameChunk`/`FrameRect` 的 bincode 解码、`FrameGate` 去重、`FrameAssembler` 重组均在 WASM 内完成；JS 只负责 WebSocket、base64、JPEG Blob/Canvas 绘制（全帧重绘、矩形补丁按 `x/y` 落到既有画布上）和输入事件采集。
 
 安全约束：
 
 - 密码只在浏览器内用于 Argon2id 派生 PSK，不发送给 relay；PSK 与 Noise 密钥不出 WASM 内存边界。
 - 不得实现“relay 代理解密”或明文降级路径。
-- `Welcome` 必须校验 `version == 3` 且 `session_code` 归一化后与用户输入一致；否则拒绝会话。
+- `Welcome` 必须校验 `version == 6` 且 `session_code` 归一化后与用户输入一致；否则拒绝会话。
 - 浏览器当前不支持 P2P，仅走 relay 密文转发；不实现剪贴板、文件传输、显示器选择。
 
 ## 3. 会话码与密码
@@ -246,7 +246,7 @@ sequenceDiagram
 - PSK 使用 `Builder::psk(3, &psk)` 装入第 3 个 PSK 位置。
 - 握手消息不额外套 bincode，每条握手消息直接作为一个 relay `payload`。
 - 握手完成后，每条 Noise transport message 对应一个 `payload`，明文是一条 bincode `ControlMessage` 或 `HostMessage`。
-- 协议版本必须为 `5`；`Hello.version` 与 `Welcome.version` 不匹配时应拒绝会话。
+- 协议版本必须为 `6`；`Hello.version` 与 `Welcome.version` 不匹配时应拒绝会话。
 - 浏览器客户端使用同一协议名、同一 PSK 派生参数，由 `aurora-web-core` 内嵌的 snow/Argon2id 实现完成握手；固定向量测试要求 Rust 与 WASM 的 `msg1/msg2/msg3` 长度、握手哈希和密文互解一致。不许手写一套近似协议或放宽握手校验。
 
 错误密码必须导致 Noise 握手失败。协议测试 `wrong_password_fails_the_handshake` 通过；Windows 本机真实 relay 路径也已验证错误密码无法建立会话、host 不会发送帧。不得把“UI 显示密码错误”当成唯一验证。
@@ -295,6 +295,7 @@ host 把控制端下发的质量与分辨率视为原画偏好上限，目标帧
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `Pong` | `sequence` | 对应 `Ping` |
 | `Notice` | `level`、`text` | 面向用户的提示，不得包含秘密 |
+| `SecureDesktop` | `active`、`reason` | 被控端进入/离开 Windows Winlogon 安全桌面；进入时 host 暂停采集与键鼠注入 |
 | `Bye` | `reason` | 正常结束 |
 
 注意：帧消息名是 `FrameChunk` 与 `FrameRect`，不存在名为 `Frame` 的线上消息。
@@ -439,7 +440,7 @@ relay 当前限制：
 ## 9. 浏览器客户端兼容性
 
 - 浏览器 controller 必须实现的控制消息：`Hello`、`SetQuality`、`RequestKeyframe`、`PointerMove`、`MouseButton`、`Wheel`、`Key`、`Ping`、`Bye`、`P2pRequest`（一期不发）。
-- 浏览器 controller 必须处理的 host 消息：`Welcome`、`FrameChunk`、`FrameRect`、`Pong`、`Notice`、`Bye`；`P2pAccept/P2pReject/P2pStatus/P2pHeartbeat` 当前忽略。
+- 浏览器 controller 必须处理的 host 消息：`Welcome`、`FrameChunk`、`FrameRect`、`Pong`、`Notice`、`SecureDesktop`、`Bye`；`P2pAccept/P2pReject/P2pStatus/P2pHeartbeat` 当前忽略。
 - 已实测：Edge/Chromium 与 Firefox 161.0.1 均能打开 `/app`，WASM 自检哈希一致，并收到真实 `1600×900` JPEG 帧（Firefox `169377` 字节、`frames=7`；Edge `169403` 字节、`frames>0`）。
 - Safari 未实机验收，当前不作兼容性承诺；`app.html` 不得写“Safari 可用”。
 - 同一 host 可容纳 1 个控制端与最多 3 个只读观看端，桌面与浏览器客户端可混合连接。
@@ -448,7 +449,7 @@ relay 当前限制：
 
 ## 10. 兼容性与变更规则
 
-- 协议版本为 `5`；任何不兼容的字段、顺序或握手变化都必须提升版本。
+- 协议版本为 `6`；任何不兼容的字段、顺序或握手变化都必须提升版本。
 - 新增可选字段必须评估 bincode 的兼容性；不能假设旧客户端会忽略未知字段。
 - 长度上限只能收紧或按版本切换，不能在未升版本时放宽到旧端无法处理的大小。
 - 文档与 `aurora-proto` 常量不一致时，以实现为准，并立即修正文档。
