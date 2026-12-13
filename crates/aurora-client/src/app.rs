@@ -81,6 +81,10 @@ struct RemoteView {
     cursor_shape_req: Option<(u64, Instant)>,
     resync_requested_at: Option<Instant>,
     resync_due: bool,
+    /// The host is on the Windows Winlogon secure desktop. Normal capture and
+    /// input injection cannot cross that session boundary.
+    secure_desktop: bool,
+    secure_reason: String,
     /// A partial patch cannot restore pixels lost by a dropped/decode-failed
     /// frame. Keep the retained canvas unchanged until the next full keyframe.
     awaiting_keyframe: bool,
@@ -145,6 +149,8 @@ impl Default for RemoteView {
             cursor_shape_req: None,
             resync_requested_at: None,
             resync_due: false,
+            secure_desktop: false,
+            secure_reason: String::new(),
             awaiting_keyframe: true,
             last_browser_publish: None,
         }
@@ -804,6 +810,34 @@ impl AuroraApp {
                     };
                     notices.push((text, color));
                 }
+                ControllerEvent::SecureDesktop { active, reason } => {
+                    if active != self.remote.secure_desktop {
+                        notices.push((
+                            if active {
+                                "被控端已进入 Windows 安全桌面（锁屏/UAC），当前版本无法远程采集或输入。"
+                                    .into()
+                            } else {
+                                "被控端已离开安全桌面，正在恢复远程画面。".into()
+                            },
+                            if active {
+                                theme::warning()
+                            } else {
+                                theme::success()
+                            },
+                        ));
+                    }
+                    self.remote.secure_desktop = active;
+                    self.remote.secure_reason = reason;
+                    if active {
+                        self.held_keys.clear();
+                        self.pressed_mouse = [false; 3];
+                        self.last_pointer_sent = None;
+                    } else {
+                        self.remote.awaiting_keyframe = true;
+                        self.remote.resync_due = true;
+                    }
+                    ctx.request_repaint();
+                }
                 ControllerEvent::ClipboardText(text) => {
                     clipboard_notice =
                         Some(format!("对端剪贴板更新（{} 字符）", text.chars().count()));
@@ -1075,6 +1109,9 @@ impl AuroraApp {
     /// image. Positions are monitor-local physical pixels; they are scaled
     /// into the delivery-resolution canvas and then into the laid-out rect.
     fn paint_remote_cursor(&mut self, ui: &egui::Ui, image_rect: Rect) {
+        if self.remote.secure_desktop {
+            return;
+        }
         let Some(cursor) = self.remote.cursor else {
             return;
         };
@@ -1200,6 +1237,9 @@ impl AuroraApp {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, image_rect: Rect, blocked: &[Rect]) {
+        if self.remote.secure_desktop {
+            return;
+        }
         if !self.status.is_live() {
             return;
         }
@@ -4491,6 +4531,41 @@ impl AuroraApp {
             );
             canvas
         };
+        if self.remote.secure_desktop {
+            let overlay = canvas.intersect(image_rect);
+            ui.painter()
+                .rect_filled(overlay, canvas_radius, Color32::from_black_alpha(190));
+            let panel = Rect::from_center_size(
+                overlay.center(),
+                Vec2::new(overlay.width().min(560.0), 104.0),
+            );
+            ui.painter().rect_filled(
+                panel,
+                12.0,
+                Color32::from_rgba_unmultiplied(12, 16, 24, 238),
+            );
+            ui.painter().text(
+                panel.center() - Vec2::new(0.0, 24.0),
+                Align2::CENTER_CENTER,
+                "被控端已锁屏（Windows 安全桌面）",
+                FontId::proportional(15.0),
+                theme::text_hi(),
+            );
+            ui.painter().text(
+                panel.center() - Vec2::new(0.0, 2.0),
+                Align2::CENTER_CENTER,
+                "当前版本无法采集锁屏画面，也无法向安全桌面注入键鼠。",
+                FontId::proportional(10.5),
+                theme::text_mid(),
+            );
+            ui.painter().text(
+                panel.center() + Vec2::new(0.0, 20.0),
+                Align2::CENTER_CENTER,
+                "请在被控端用物理键鼠输入密码解锁；解锁后会自动恢复远程画面。",
+                FontId::proportional(10.0),
+                theme::text_low(),
+            );
+        }
         self.paint_remote_cursor(ui, image_rect);
 
         let hud_left = Rect::from_min_size(

@@ -228,6 +228,10 @@ pub enum ControllerEvent {
     Latency(u32),
     Route(RouteInfo),
     Notice(NoticeLevel, String),
+    SecureDesktop {
+        active: bool,
+        reason: String,
+    },
     ClipboardText(String),
     Transport(TransportStats),
     FileOffer {
@@ -1552,6 +1556,10 @@ async fn connected_loop(
                     }
                     HostMessage::Notice { level, text } => {
                         let _ = events.try_send(ControllerEvent::Notice(level, text));
+                    }
+                    HostMessage::SecureDesktop { active, reason } => {
+                        let _ = events
+                            .try_send(ControllerEvent::SecureDesktop { active, reason });
                     }
                     HostMessage::ClipboardText { text } => {
                         if config.allow_clipboard && aurora_clipboard::is_syncable(&text) {

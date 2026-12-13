@@ -35,6 +35,58 @@ pub(crate) fn become_dpi_aware() {
 #[cfg(not(windows))]
 pub(crate) fn become_dpi_aware() {}
 
+/// Reports whether the current interactive session is on the Windows secure
+/// desktop used by Win+L. The normal host process cannot capture this desktop
+/// or inject input into it; callers use this flag to explain the limitation
+/// instead of streaming a black frame.
+#[cfg(windows)]
+pub(crate) fn session_is_locked() -> Option<bool> {
+    use std::mem::size_of;
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTSFreeMemory, WTSQuerySessionInformationW, WTSINFOEXW, WTS_CURRENT_SESSION,
+        WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSSessionInfoEx,
+        WTS_SESSIONSTATE_UNKNOWN,
+    };
+
+    unsafe {
+        let mut buffer: *mut u16 = std::ptr::null_mut();
+        let mut bytes = 0u32;
+        if WTSQuerySessionInformationW(
+            std::ptr::null_mut(),
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        ) == 0
+        {
+            return None;
+        }
+        if buffer.is_null() || bytes < size_of::<WTSINFOEXW>() as u32 {
+            if !buffer.is_null() {
+                WTSFreeMemory(buffer.cast());
+            }
+            return None;
+        }
+        let info = &*(buffer.cast::<WTSINFOEXW>());
+        let flags = if info.Level == 1 {
+            info.Data.WTSInfoExLevel1.SessionFlags as u32
+        } else {
+            WTS_SESSIONSTATE_UNKNOWN
+        };
+        WTSFreeMemory(buffer.cast());
+        match flags {
+            WTS_SESSIONSTATE_LOCK => Some(true),
+            WTS_SESSIONSTATE_UNLOCK => Some(false),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn session_is_locked() -> Option<bool> {
+    None
+}
+
 /// Windows 下判断当前进程是否以提升的管理员令牌运行。管理员权限的输入
 /// 注入可以作用于任务管理器等受 UIPI 保护的窗口；普通权限进程需要借助
 /// [`crate::elevated`] 里在启动阶段预热的提权子进程。

@@ -1000,6 +1000,18 @@ async fn stream_loop(
     cursor_meta: bool,
     mut recorder: Option<Recorder>,
 ) -> Result<()> {
+    let mut secure_active = platform::session_is_locked().unwrap_or(false);
+    if secure_active {
+        if let Some(injector) = state.injector.as_mut() {
+            injector.set_enabled(false);
+        }
+        link.send_host(HostMessage::SecureDesktop {
+            active: true,
+            reason: "被控端已进入 Windows 安全桌面（Win+L 锁屏或 UAC），普通权限进程无法采集画面或注入键鼠。请在被控端使用物理键鼠解锁。".into(),
+        })
+        .await?;
+    }
+    let (secure_tx, secure_rx) = watch::channel(secure_active);
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
     let (settings_tx, settings_rx) = watch::channel(state.quality.clone());
     let (nudge_tx, nudge_rx) = watch::channel(());
@@ -1029,6 +1041,7 @@ async fn stream_loop(
             settings_rx,
             nudge_rx,
             force_rx,
+            secure_rx,
             capture_tx,
             pending_tx,
             capture_delivery_gate,
@@ -1061,6 +1074,8 @@ async fn stream_loop(
     let mut last_control = Instant::now();
     let mut liveness = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut lock_tick = tokio::time::interval(Duration::from_millis(500));
+    lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut p2p = HostP2p::default();
     let mut p2p_events: Option<mpsc::Receiver<P2pHostEvent>> = None;
     let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
@@ -1111,6 +1126,32 @@ async fn stream_loop(
 
     loop {
         tokio::select! {
+            _ = lock_tick.tick() => {
+                let Some(locked) = platform::session_is_locked() else {
+                    continue;
+                };
+                if locked == secure_active {
+                    continue;
+                }
+                secure_active = locked;
+                secure_tx.send_replace(locked);
+                if let Some(injector) = state.injector.as_mut() {
+                    injector.set_enabled(!locked);
+                }
+                link.send_host(HostMessage::SecureDesktop {
+                    active: locked,
+                    reason: if locked {
+                        "被控端已进入 Windows 安全桌面（Win+L 锁屏或 UAC），普通权限进程无法采集画面或注入键鼠。请在被控端使用物理键鼠解锁。".into()
+                    } else {
+                        String::new()
+                    },
+                })
+                .await?;
+                if !locked {
+                    video.note_resync();
+                    maybe_force_full(&force_tx, &mut last_force_full);
+                }
+            }
             capture = capture_rx.recv() => {
                 match capture {
                     Some(CaptureEvent::Frame(frame)) => {
@@ -1877,6 +1918,7 @@ enum CaptureWake {
     Settings,
     Codec,
     Cursor,
+    SecureDesktop,
 }
 
 /// Capture stage: grabs monitor pixels on the target frame cadence and hands
@@ -1898,6 +1940,7 @@ fn capture_stage(
     mut settings: watch::Receiver<QualityUpdate>,
     mut nudge: watch::Receiver<()>,
     mut force_full: watch::Receiver<()>,
+    mut secure: watch::Receiver<bool>,
     events: mpsc::Sender<CaptureEvent>,
     pending: mpsc::Sender<PendingEncode>,
     delivery_gate: Arc<Semaphore>,
@@ -1932,6 +1975,7 @@ fn capture_stage(
                 changed = settings.changed() => changed.ok().map(|()| CaptureWake::Settings),
                 changed = force_full.changed() => changed.ok().map(|()| CaptureWake::Keyframe),
                 changed = nudge.changed() => changed.ok().map(|()| CaptureWake::Input),
+                changed = secure.changed() => changed.ok().map(|()| CaptureWake::SecureDesktop),
                 _ = events.closed() => return None,
                 _ = async {
                     match next_cursor {
@@ -1950,6 +1994,13 @@ fn capture_stage(
         let Some(wake) = wake else {
             return;
         };
+        if *secure.borrow_and_update() {
+            // The Winlogon secure desktop is not capturable from the normal
+            // user session. Keep the last ordinary frame on the controller
+            // under an explicit lock-screen notice instead of sending black.
+            next_slot = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+            continue;
+        }
         let codec = *codec.borrow_and_update();
         let quality = settings.borrow_and_update().clone();
         let requested = quality.monitor_id.unwrap_or(initial_monitor_id);
@@ -2063,7 +2114,7 @@ fn capture_stage(
         // tile differs the frame is skipped before any downscale. When only a
         // small region changed, only that region is downscaled and encoded, so
         // cursor and typing updates no longer pay for a full-canvas resize.
-        let full_dirty = if full_frame || skip_diff {
+        let full_dirty = if skip_diff {
             None
         } else {
             match previous.as_ref() {
@@ -2073,6 +2124,19 @@ fn capture_stage(
                 _ => None,
             }
         };
+        // H.264 cannot carry JPEG-style partial rectangles, but it does not
+        // need a new full IDR for an unchanged desktop. WGC may hand over a
+        // fresh Arc even when every pixel is identical, so the pointer check
+        // above is not enough; use the same tile diff as the JPEG path as an
+        // idle gate. A real change still sends one full frame.
+        if codec == Codec::H264
+            && previous.is_some()
+            && !keyframe_requested
+            && !canvas_changed
+            && full_dirty.is_none()
+        {
+            continue;
+        }
         if full_dirty.is_some() || !matches!(wake, CaptureWake::Timer) {
             idle_ticks = 0;
         } else if !full_frame {
