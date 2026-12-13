@@ -82,8 +82,10 @@ struct RemoteView {
     resync_requested_at: Option<Instant>,
     resync_due: bool,
     /// The host is on the Windows Winlogon secure desktop. Normal capture and
-    /// input injection cannot cross that session boundary.
+    /// input injection cannot cross that session boundary unless the trusted
+    /// service helper is active.
     secure_desktop: bool,
+    secure_interactive: bool,
     secure_reason: String,
     /// A partial patch cannot restore pixels lost by a dropped/decode-failed
     /// frame. Keep the retained canvas unchanged until the next full keyframe.
@@ -150,6 +152,7 @@ impl Default for RemoteView {
             resync_requested_at: None,
             resync_due: false,
             secure_desktop: false,
+            secure_interactive: false,
             secure_reason: String::new(),
             awaiting_keyframe: true,
             last_browser_publish: None,
@@ -810,16 +813,24 @@ impl AuroraApp {
                     };
                     notices.push((text, color));
                 }
-                ControllerEvent::SecureDesktop { active, reason } => {
-                    if active != self.remote.secure_desktop {
+                ControllerEvent::SecureDesktop {
+                    active,
+                    interactive,
+                    reason,
+                } => {
+                    if active != self.remote.secure_desktop
+                        || interactive != self.remote.secure_interactive
+                    {
                         notices.push((
-                            if active {
-                                "被控端已进入 Windows 安全桌面（锁屏/UAC），当前版本无法远程采集或输入。"
+                            if active && interactive {
+                                "被控端已进入 Windows 安全桌面，远程键鼠已接入，可直接输入锁屏密码。"
                                     .into()
+                            } else if active {
+                                format!("被控端已进入 Windows 安全桌面，但安全输入助手不可用：{reason}")
                             } else {
                                 "被控端已离开安全桌面，正在恢复远程画面。".into()
                             },
-                            if active {
+                            if active && !interactive {
                                 theme::warning()
                             } else {
                                 theme::success()
@@ -827,6 +838,7 @@ impl AuroraApp {
                         ));
                     }
                     self.remote.secure_desktop = active;
+                    self.remote.secure_interactive = active && interactive;
                     self.remote.secure_reason = reason;
                     if active {
                         self.held_keys.clear();
@@ -1237,7 +1249,7 @@ impl AuroraApp {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, image_rect: Rect, blocked: &[Rect]) {
-        if self.remote.secure_desktop {
+        if self.remote.secure_desktop && !self.remote.secure_interactive {
             return;
         }
         if !self.status.is_live() {
@@ -2203,7 +2215,7 @@ impl AuroraApp {
                     ui.add_space(6.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.code_input)
-                            .hint_text("ABC-DEF-GHJ")
+                            .hint_text("123456789")
                             .font(FontId::monospace(23.0))
                             .desired_width(f32::INFINITY),
                     );
@@ -2701,7 +2713,7 @@ impl AuroraApp {
                         let code_response = widgets::text_input(
                             ui,
                             &mut self.code_input,
-                            "ABC-DEF-GHJ",
+                            "123456789",
                             input_width,
                             FontId::monospace(21.0),
                             false,
@@ -3220,7 +3232,7 @@ impl AuroraApp {
             let code_response = widgets::text_input(
                 ui,
                 &mut self.code_input,
-                "ABC-DEF-GHJ",
+                "123456789",
                 input_width,
                 FontId::monospace(21.0),
                 false,
@@ -4533,38 +4545,61 @@ impl AuroraApp {
         };
         if self.remote.secure_desktop {
             let overlay = canvas.intersect(image_rect);
-            ui.painter()
-                .rect_filled(overlay, canvas_radius, Color32::from_black_alpha(190));
-            let panel = Rect::from_center_size(
-                overlay.center(),
-                Vec2::new(overlay.width().min(560.0), 104.0),
-            );
-            ui.painter().rect_filled(
-                panel,
-                12.0,
-                Color32::from_rgba_unmultiplied(12, 16, 24, 238),
-            );
-            ui.painter().text(
-                panel.center() - Vec2::new(0.0, 24.0),
-                Align2::CENTER_CENTER,
-                "被控端已锁屏（Windows 安全桌面）",
-                FontId::proportional(15.0),
-                theme::text_hi(),
-            );
-            ui.painter().text(
-                panel.center() - Vec2::new(0.0, 2.0),
-                Align2::CENTER_CENTER,
-                "当前版本无法采集锁屏画面，也无法向安全桌面注入键鼠。",
-                FontId::proportional(10.5),
-                theme::text_mid(),
-            );
-            ui.painter().text(
-                panel.center() + Vec2::new(0.0, 20.0),
-                Align2::CENTER_CENTER,
-                "请在被控端用物理键鼠输入密码解锁；解锁后会自动恢复远程画面。",
-                FontId::proportional(10.0),
-                theme::text_low(),
-            );
+            if self.remote.secure_interactive {
+                let banner = Rect::from_min_size(
+                    egui::pos2(overlay.center().x - 190.0, overlay.top() + 10.0),
+                    Vec2::new(380.0, 34.0),
+                );
+                ui.painter().rect_filled(
+                    banner,
+                    9.0,
+                    Color32::from_rgba_unmultiplied(12, 16, 24, 224),
+                );
+                ui.painter().text(
+                    banner.center(),
+                    Align2::CENTER_CENTER,
+                    "Windows 安全桌面 · 可远程输入锁屏密码",
+                    FontId::proportional(11.5),
+                    theme::warning(),
+                );
+            } else {
+                ui.painter()
+                    .rect_filled(overlay, canvas_radius, Color32::from_black_alpha(190));
+                let panel = Rect::from_center_size(
+                    overlay.center(),
+                    Vec2::new(overlay.width().min(560.0), 104.0),
+                );
+                ui.painter().rect_filled(
+                    panel,
+                    12.0,
+                    Color32::from_rgba_unmultiplied(12, 16, 24, 238),
+                );
+                ui.painter().text(
+                    panel.center() - Vec2::new(0.0, 24.0),
+                    Align2::CENTER_CENTER,
+                    "被控端已锁屏（Windows 安全桌面）",
+                    FontId::proportional(15.0),
+                    theme::text_hi(),
+                );
+                ui.painter().text(
+                    panel.center() - Vec2::new(0.0, 2.0),
+                    Align2::CENTER_CENTER,
+                    if self.remote.secure_reason.is_empty() {
+                        "安全输入助手尚未就绪，暂时无法向 Winlogon 注入键鼠。"
+                    } else {
+                        self.remote.secure_reason.as_str()
+                    },
+                    FontId::proportional(10.5),
+                    theme::text_mid(),
+                );
+                ui.painter().text(
+                    panel.center() + Vec2::new(0.0, 20.0),
+                    Align2::CENTER_CENTER,
+                    "请稍候；若持续失败，请在被控端使用物理键鼠解锁并重启 Aurora Desk。",
+                    FontId::proportional(10.0),
+                    theme::text_low(),
+                );
+            }
         }
         self.paint_remote_cursor(ui, image_rect);
 
@@ -5296,11 +5331,12 @@ impl AuroraApp {
                     if ui
                         .add(egui::Checkbox::new(
                             &mut self.settings.elevate_input,
-                            "控制管理员窗口（UAC 授权）",
+                            "控制锁屏与管理员窗口（启动 UAC）",
                         ))
                         .on_hover_text(
-                            "程序启动时请求一次 UAC 授权，通过后可控制任务管理器等管理员窗口；\
-                             运行期间不再弹窗，拒绝授权则保持普通权限",
+                            "程序启动时请求一次 UAC 授权：安装 LocalSystem 安全桌面服务，\
+                             并预启动管理员输入助手。授权后可在 Win+L 锁屏输入密码，也能控制\
+                             任务管理器等管理员窗口；UAC 安全桌面不开放自动点击。拒绝则保持普通权限",
                         )
                         .changed()
                     {
@@ -5844,9 +5880,9 @@ fn human_size(bytes: u64) -> String {
 fn platform_notes() -> Vec<&'static str> {
     if cfg!(target_os = "windows") {
         vec![
-            "Windows 采集与注入通常无需额外授权",
-            "管理员输入助手在程序启动时请求一次 UAC",
-            "UAC 安全桌面与锁屏界面不可远程注入",
+            "Windows 采集通常无需额外授权",
+            "程序启动时通过 UAC 安装 LocalSystem 锁屏服务",
+            "Win+L 锁屏可远程输入密码；UAC 安全桌面不开放键鼠",
         ]
     } else if cfg!(target_os = "macos") {
         vec![
@@ -6191,22 +6227,22 @@ mod tests {
 
     #[test]
     fn share_pair_copy_can_be_pasted_into_the_code_field() {
-        let expected = ("ABC-DEF-GHJ".to_string(), "Abcdef1234567890".to_string());
+        let expected = ("123456789".to_string(), "Abcdef1234567890".to_string());
         assert_eq!(
-            parse_share_pair(&combined_share_text("ABC-DEF-GHJ", "Abcdef1234567890")),
+            parse_share_pair(&combined_share_text("123456789", "Abcdef1234567890")),
             Some(expected.clone())
         );
         assert_eq!(
-            parse_share_pair("ABC-DEF-GHJ\nAbcdef1234567890"),
+            parse_share_pair("123456789\nAbcdef1234567890"),
             Some(expected.clone())
         );
         assert_eq!(
             parse_share_pair(
-                "Aurora Desk\n会话码：ABC-DEF-GHJ\n密码：Abcdef1234567890\n中继：127.0.0.1:8765"
+                "Aurora Desk\n会话码：123456789\n密码：Abcdef1234567890\n中继：127.0.0.1:8765"
             ),
             Some(expected)
         );
-        assert_eq!(parse_share_pair("ABC-DEF-GHJ"), None);
+        assert_eq!(parse_share_pair("123456789"), None);
     }
 
     fn frame(seq: u64, patch: bool) -> RemoteFrame {

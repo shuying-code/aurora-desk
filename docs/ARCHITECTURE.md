@@ -58,7 +58,7 @@ flowchart LR
 
 - `HostSession::start_on` 在调用方 runtime 上启动 host 任务，GUI 可直接复用。
 - 网络任务负责 relay JSON、Noise、控制消息和帧分片发送。
-- 采集与编码两级流水线（独立阻塞线程）：Windows 采集线程保持一个 WGC 视频录制会话并复用最新帧，其他平台或 WGC 不可用时回退单次抓屏；采集线程做静屏快检、投递分辨率缩放与 64×64 瓦片脏矩形检测，编码线程只裁切/编码变化矩形或整帧。两级之间用单槽队列，并由端到端帧许可限制采集：上一帧所有分片真正写入 relay/P2P 后才采下一帧，因此慢链路会降低采集帧率，而不会丢掉局部补丁或推进错误的差分基线。
+- 采集与编码两级流水线（独立阻塞线程）：Windows 采集线程保持一个 WGC 视频录制会话，并用独立泵线程持续消费 xcap 的无缓冲帧通道、只保留最新帧；其他平台或 WGC 不可用时回退单次抓屏。采集线程做静屏快检、投递分辨率缩放与 64×64 瓦片脏矩形检测，编码线程只裁切/编码变化矩形或整帧。两级之间用单槽队列；JPEG 帧共享客户端差分基线，因此全部保持端到端帧许可；当前每帧 IDR 的 H.264 整帧可被 latest 队列替换，避免慢链路把“采样→编码→网络写”串成 stop-and-wait。JPEG 帧被丢弃时不推进差分基线，下一次成功帧仍覆盖期间的全部变化。
 - 键鼠注入成功后通过 `watch` nudge 立即唤醒采集（25 ms 节流），交互延迟不再受帧间隔上限约束；`RequestKeyframe` 与 P2P 路径切换则强制整帧重同步。
 - 质量/显示器设置通过 `watch` channel 下发到采集线程。
 - 输入注入串行处理；测试验证使用真实 Windows 输入状态，而不是仅记录事件。
@@ -233,6 +233,19 @@ logical_h = monitor.height / scale_factor
   助手（`--input-helper-*` 回环握手后经 127.0.0.1 转发事件），用于控制
   任务管理器等管理员窗口。运行期间不会再次请求 UAC；
   `--no-elevate-input`/设置项可关闭。
+- 同一次启动 UAC 还会安装 `aurora-secure-service.exe`（Program Files，
+  LocalSystem 自动启动）。服务通过固定命名管道 broker 校验当前控制台会话、
+  协议版本和随机 token，再用系统令牌在 `winsta0\Winlogon` 启动短生命周期
+  助手；助手用 GDI `BitBlt` 采集锁屏、用 `SendInput` 注入键鼠。输入桥只在
+  真实锁屏（`session_is_locked()==Some(true)`）且主控制端开启远程键鼠时建立。
+- 锁屏助手帧不会进入普通桌面的明文视频优化：host 为每个安全帧分片强制使用
+  Noise transport 密文（协商明文画面时标记为 `0x00`），且不写入 P2P 视频
+  队列，避免 relay 或旁路观察到密码输入画面。
+- UAC 安全桌面不启动输入桥：检测到非锁屏的 Winlogon 桌面时只上报
+  `SecureDesktop { active: true, interactive: false }`，避免自动点击 UAC。
+- 残余风险：broker 管道 ACL 允许 Interactive Users，安装 token 对当前用户
+  可读，因此同一用户权限的恶意进程仍可能请求锁屏助手；当前未实现
+  Authenticode 签名/调用方哈希校验，文档不得宣称已完全隔离同用户攻击。
 
 真实回环验证：
 

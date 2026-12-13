@@ -160,6 +160,7 @@ impl AdminBridge {
         let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
         let port = listener.local_addr().ok()?.port();
         let token = format!("{:032x}", rand::random::<u128>());
+        let user_sid = crate::secure::current_user_sid().ok();
         let (sender, receiver) = mpsc::channel::<String>();
         let ready = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
@@ -170,7 +171,7 @@ impl AdminBridge {
                 let _guard = AliveGuard(alive_clone);
                 // ShellExecuteW("runas") 会阻塞到用户答复 UAC 弹窗，必须放在
                 // 后台线程，避免拖住程序启动。
-                if let Err(error) = Self::launch_helper(port, &token) {
+                if let Err(error) = Self::launch_helper(port, &token, user_sid.as_deref()) {
                     log::info!("管理员输入助手未启动: {error}");
                     return;
                 }
@@ -183,7 +184,7 @@ impl AdminBridge {
     /// Launches the current executable again under the UAC `runas` verb.
     /// The elevated instance activates its internal input-helper mode based
     /// on the `--input-helper-*` arguments and connects back to `port`.
-    fn launch_helper(port: u16, token: &str) -> Result<(), String> {
+    fn launch_helper(port: u16, token: &str, user_sid: Option<&str>) -> Result<(), String> {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -194,7 +195,12 @@ impl AdminBridge {
             .chain(std::iter::once(0))
             .collect();
         let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-        let parameters = format!("--input-helper-port {port} --input-helper-token {token}\0");
+        let sid_argument = user_sid
+            .filter(|sid| crate::secure::valid_sid(sid))
+            .map(|sid| format!(" --input-helper-user-sid {sid}"))
+            .unwrap_or_default();
+        let parameters =
+            format!("--input-helper-port {port} --input-helper-token {token}{sid_argument}\0");
         let parameters: Vec<u16> = parameters.encode_utf16().collect();
 
         let result = unsafe {
@@ -289,7 +295,12 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Option<TcpS
 ///
 /// `allow_admin` on the injector is forced to `false` so the helper can
 /// never spawn a helper of its own.
-pub fn run_input_helper(port: u16, token: &str) -> Result<()> {
+pub fn run_input_helper(port: u16, token: &str, user_sid: Option<&str>) -> Result<()> {
+    // The same one-time UAC consent also installs/updates the LocalSystem
+    // secure-desktop service, so the first launch never needs two prompts.
+    if let Err(error) = crate::secure::install_if_missing_for(user_sid) {
+        log::warn!("安全桌面服务安装失败（管理员输入助手继续运行）: {error:#}");
+    }
     let stream =
         TcpStream::connect(("127.0.0.1", port)).context("无法连接主进程的管理员输入通道")?;
     let mut stream = BufReader::new(stream);

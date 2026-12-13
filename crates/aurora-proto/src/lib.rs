@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 /// v5 redefines `ClipboardImage` in both directions as chunked PNG bytes and
 /// reports wrong-password Noise handshakes as `AuthFailed` to the responder.
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 /// Upper bound for one bincode-encoded control message. File chunks use
 /// 60 KiB payloads, so the envelope needs a little more room than ordinary
 /// pointer/key messages while still fitting inside [`MAX_WIRE_PAYLOAD`].
@@ -307,11 +307,11 @@ pub enum HostMessage {
         session_code: String,
     },
     /// The controlled desktop is on a Windows secure desktop (Win+L lock
-    /// screen or a UAC consent prompt). Normal user-session capture and input
-    /// injection cannot reach it. The controller must show this explicitly
-    /// instead of presenting a black frame as if the host were still usable.
+    /// screen or a UAC consent prompt). `interactive` is true when the trusted
+    /// LocalSystem helper is streaming it and controller input is routed there.
     SecureDesktop {
         active: bool,
+        interactive: bool,
         reason: String,
     },
     /// The host accepted a P2P request. `host_token` binds the P2P handshake
@@ -1727,6 +1727,17 @@ mod tests {
         let host = HostMessage::FileDigest {
             transfer_id: 8,
             sha256: [0x24; 32],
+        };
+        let bytes = encode_host(&host).unwrap();
+        assert_eq!(decode_host(&bytes).unwrap(), host);
+    }
+
+    #[test]
+    fn secure_desktop_round_trips_interactive_flag() {
+        let host = HostMessage::SecureDesktop {
+            active: true,
+            interactive: true,
+            reason: "lock screen helper ready".into(),
         };
         let bytes = encode_host(&host).unwrap();
         assert_eq!(decode_host(&bytes).unwrap(), host);

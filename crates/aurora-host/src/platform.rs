@@ -43,9 +43,9 @@ pub(crate) fn become_dpi_aware() {}
 pub(crate) fn session_is_locked() -> Option<bool> {
     use std::mem::size_of;
     use windows_sys::Win32::System::RemoteDesktop::{
-        WTSFreeMemory, WTSQuerySessionInformationW, WTSINFOEXW, WTS_CURRENT_SESSION,
-        WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSSessionInfoEx,
-        WTS_SESSIONSTATE_UNKNOWN,
+        WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+        WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNKNOWN,
+        WTS_SESSIONSTATE_UNLOCK,
     };
 
     unsafe {
@@ -85,6 +85,77 @@ pub(crate) fn session_is_locked() -> Option<bool> {
 #[cfg(not(windows))]
 pub(crate) fn session_is_locked() -> Option<bool> {
     None
+}
+
+/// Reports whether either the WTS lock flag or the current input desktop says
+/// the session is on `Winlogon`. The desktop probe also catches UAC consent
+/// prompts, which do not always set the WTS lock flag.
+#[cfg(windows)]
+pub(crate) fn secure_desktop_active() -> Option<bool> {
+    let locked = session_is_locked();
+    let winlogon = input_desktop_is_winlogon();
+    match (locked, winlogon) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        // A visible Default desktop is enough to prove the secure desktop is
+        // gone even when the WTS state query failed.
+        (None, Some(false)) => Some(false),
+        // An inaccessible input desktop while WTS says "unlocked" is most
+        // likely UAC/Winlogon. ACCESS_DENIED is mapped to `Some(true)` above;
+        // any other failure is unknown, so keep the previous state instead of
+        // failing open.
+        (Some(false), None) | (None, None) => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn secure_desktop_active() -> Option<bool> {
+    None
+}
+
+#[cfg(windows)]
+fn input_desktop_is_winlogon() -> Option<bool> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_READOBJECTS, UOI_NAME,
+    };
+
+    unsafe {
+        // DESKTOP_SWITCHDESKTOP is denied for standard users on the Winlogon
+        // desktop. Read-only access is enough to identify it and keeps UAC
+        // detection working without elevation.
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desktop.is_null() {
+            if GetLastError() == ERROR_ACCESS_DENIED {
+                return Some(true);
+            }
+            return None;
+        }
+        let mut needed = 0u32;
+        GetUserObjectInformationW(desktop, UOI_NAME, std::ptr::null_mut(), 0, &mut needed);
+        if needed < 2 {
+            CloseDesktop(desktop);
+            return None;
+        }
+        let mut buffer = vec![0u16; (needed as usize).div_ceil(2)];
+        let ok = GetUserObjectInformationW(
+            desktop,
+            UOI_NAME,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseDesktop(desktop);
+        if ok == 0 {
+            return None;
+        }
+        let length = buffer
+            .iter()
+            .position(|value| *value == 0)
+            .unwrap_or(buffer.len());
+        Some(String::from_utf16_lossy(&buffer[..length]).eq_ignore_ascii_case("Winlogon"))
+    }
 }
 
 /// Windows 下判断当前进程是否以提升的管理员令牌运行。管理员权限的输入
@@ -202,9 +273,7 @@ mod macos_access {
             anyhow::bail!("请在「系统设置 → 隐私与安全性 → 屏幕录制」授权，然后重启 Aurora Desk");
         }
         if allow_input && !unsafe { AXIsProcessTrusted() } {
-            anyhow::bail!(
-                "请在「系统设置 → 隐私与安全性 → 辅助功能」授权，然后重启 Aurora Desk"
-            );
+            anyhow::bail!("请在「系统设置 → 隐私与安全性 → 辅助功能」授权，然后重启 Aurora Desk");
         }
         Ok(())
     }

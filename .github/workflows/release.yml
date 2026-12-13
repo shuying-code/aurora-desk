@@ -113,13 +113,14 @@ jobs:
         run: |
           cargo build --release -p aurora-relay --bin aurora-relay
           cargo build --release -p aurora-client --bin aurora-client
+          cargo build --release -p aurora-host --bin aurora-secure-service
       - name: Package (client / server split)
         shell: pwsh
         run: |
           # 服务端：relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）
           $packages = @(
             @{ Name = "aurora-server-windows-x64"; Bins = @("aurora-relay.exe") },
-            @{ Name = "aurora-client-windows-x64"; Bins = @("aurora-client.exe") }
+            @{ Name = "aurora-client-windows-x64"; Bins = @("aurora-client.exe", "aurora-secure-service.exe") }
           )
           foreach ($pkg in $packages) {
             $dir = "dist/$($pkg.Name)"
@@ -160,12 +161,13 @@ jobs:
         run: |
           cargo build --release --target aarch64-pc-windows-msvc -p aurora-relay --bin aurora-relay
           cargo build --release --target aarch64-pc-windows-msvc -p aurora-client --bin aurora-client
+          cargo build --release --target aarch64-pc-windows-msvc -p aurora-host --bin aurora-secure-service
       - name: Package (arm64, client / server split)
         shell: pwsh
         run: |
           $packages = @(
             @{ Name = "aurora-server-windows-arm64"; Bins = @("aurora-relay.exe") },
-            @{ Name = "aurora-client-windows-arm64"; Bins = @("aurora-client.exe") }
+            @{ Name = "aurora-client-windows-arm64"; Bins = @("aurora-client.exe", "aurora-secure-service.exe") }
           )
           foreach ($pkg in $packages) {
             $dir = "dist/$($pkg.Name)"

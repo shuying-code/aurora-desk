@@ -24,6 +24,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+#[path = "secure.rs"]
+pub mod secure;
+#[cfg(not(windows))]
+#[path = "secure_stub.rs"]
+pub mod secure;
+
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_clipboard::{ClipboardBridge, ClipboardEvent, ClipboardImage};
 use aurora_file::{
@@ -51,6 +58,7 @@ use lockout::Lockout;
 use parking_lot::Mutex;
 use rand::Rng;
 use record::Recorder;
+use secure::{ScreenRect, SecureBridge, SecureEvent};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
@@ -68,6 +76,15 @@ const RELAY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
 const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
 const HOST_CONTROL_QUEUE: usize = 32;
+/// Frames that may be encoded while earlier frames are still being written.
+/// A bounded FIFO (not the old single "latest" slot) keeps JPEG partial-frame
+/// ordering intact so the client's diff baseline never skips an update.
+const VIDEO_QUEUE_DEPTH: usize = 3;
+/// The Winlogon helper resends an unchanged frame every two seconds. If the
+/// host sees no secure frame for this long, the capture thread is dead or the
+/// helper is wedged; tear down the input bridge instead of leaving a black,
+/// apparently interactive lock screen.
+const SECURE_FRAME_STALE: Duration = Duration::from_secs(6);
 /// Lower bound between input-driven immediate captures. Busier streams are
 /// rate-limited to this cadence so a hundred-Hz mouse cannot pin a full core.
 const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(8);
@@ -89,8 +106,10 @@ const ENCODE_SLOW_BUDGET: u64 = 700;
 /// change from recovering into a level that immediately falls back again.
 const ENCODE_FAST_BUDGET: u64 = 300;
 /// A complete frame batch that takes this share of the frame budget to write
-/// is evidence of a slow transport, not a quiet desktop.
-const DELIVERY_SLOW_BUDGET: u64 = 700;
+/// is evidence of a slow transport, not a quiet desktop. The writer runs
+/// asynchronously now, so one batch may legitimately occupy about a frame
+/// interval; frame replacement remains the primary congestion signal.
+const DELIVERY_SLOW_BUDGET: u64 = 1800;
 /// Once a tick produced no change, the idle screen is re-diffed only every
 /// Nth timer tick. The previous reference is not advanced on skipped ticks,
 /// so motion during a skipped tick is still caught by the next executed
@@ -693,15 +712,23 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         )
         .await?;
     }
+    let secure_target = room
+        .targets
+        .iter()
+        .find(|target| target.primary)
+        .cloned()
+        .unwrap_or_else(|| selected.clone());
     let mut shared = SharedState {
         targets: room.targets.clone(),
         target: selected,
+        secure_target,
         quality: QualityUpdate {
             quality: 92,
             max_width: 3840,
             target_fps: config.target_fps.clamp(30, 120),
             monitor_id: None,
         },
+        secure_input: primary && config.allow_input && config.elevate_input,
         injector,
         allow_clipboard: primary && config.allow_clipboard,
     };
@@ -747,8 +774,15 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
 struct SharedState {
     targets: Vec<CaptureTarget>,
     target: CaptureTarget,
+    /// Winlogon renders its login surface on the primary monitor. Keep this
+    /// target fixed so selecting a secondary monitor cannot hide the PIN or
+    /// password field behind an otherwise valid background capture.
+    secure_target: CaptureTarget,
     quality: QualityUpdate,
     injector: Option<InputInjector>,
+    /// Only the primary controller of a session that explicitly enabled
+    /// remote input may drive the Winlogon helper.
+    secure_input: bool,
     allow_clipboard: bool,
 }
 
@@ -787,9 +821,11 @@ struct CapturedFrame {
     /// full-frame payload.
     rect: Option<FrameRectInfo>,
     /// Held until every chunk of this frame has been written to the selected
-    /// transport. Capture cannot produce the next frame before this releases,
-    /// so a slow link throttles the source instead of dropping patches.
+    /// transport. A small permit pool lets capture/encode overlap one or two
+    /// in-flight writes without reordering JPEG patches.
     delivery_permit: Option<OwnedSemaphorePermit>,
+    /// Winlogon frames must never use the negotiated plaintext video path.
+    sensitive: bool,
 }
 
 /// A captured frame handed from the capture stage to the encode stage.
@@ -819,7 +855,7 @@ enum P2pHostEvent {
 }
 
 struct P2pSender {
-    tx: latest::Sender<FrameBatch>,
+    tx: mpsc::Sender<FrameBatch>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -850,7 +886,7 @@ fn spawn_p2p_host(
     session_id: [u8; 32],
     generation: u32,
     plain_video: bool,
-    mut frames: latest::Receiver<FrameBatch>,
+    mut frames: mpsc::Receiver<FrameBatch>,
     events: mpsc::Sender<P2pHostEvent>,
     delivery_stats: Arc<Mutex<DeliveryStats>>,
 ) -> tokio::task::JoinHandle<()> {
@@ -983,6 +1019,24 @@ async fn fallback_host_p2p(
     Ok(())
 }
 
+struct SecureConnection {
+    bridge: SecureBridge,
+    events: mpsc::Receiver<SecureEvent>,
+}
+
+fn spawn_secure_connection(rect: ScreenRect, fps: u8) -> mpsc::Receiver<Result<SecureConnection>> {
+    let (result_tx, result_rx) = mpsc::channel(1);
+    let _ = tokio::task::spawn_blocking(move || {
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let result = SecureBridge::connect(rect, fps, event_tx).map(|bridge| SecureConnection {
+            bridge,
+            events: event_rx,
+        });
+        let _ = result_tx.blocking_send(result);
+    });
+    result_rx
+}
+
 async fn stream_loop(
     link: &mut HostLink,
     state: &mut SharedState,
@@ -1000,14 +1054,29 @@ async fn stream_loop(
     cursor_meta: bool,
     mut recorder: Option<Recorder>,
 ) -> Result<()> {
-    let mut secure_active = platform::session_is_locked().unwrap_or(false);
+    // A failed desktop probe must not re-enable ordinary injection while the
+    // session may still be on Winlogon. On Windows, treat an unknown state as
+    // locked until a later poll proves otherwise.
+    #[cfg(windows)]
+    let mut secure_active = platform::secure_desktop_active().unwrap_or(true);
+    #[cfg(not(windows))]
+    let mut secure_active = platform::secure_desktop_active().unwrap_or(false);
+    let mut secure_locked = platform::session_is_locked() == Some(true);
     if secure_active {
         if let Some(injector) = state.injector.as_mut() {
             injector.set_enabled(false);
         }
+        let reason = if !state.secure_input {
+            "被控端未开启远程键鼠，锁屏界面只能在本机操作。"
+        } else if !secure_locked {
+            "检测到 Windows UAC 安全桌面；为保护系统权限边界，不开放远程键鼠。"
+        } else {
+            "被控端已进入 Windows 锁屏安全桌面，正在启动受保护的 Winlogon 画面与输入通道。"
+        };
         link.send_host(HostMessage::SecureDesktop {
             active: true,
-            reason: "被控端已进入 Windows 安全桌面（Win+L 锁屏或 UAC），普通权限进程无法采集画面或注入键鼠。请在被控端使用物理键鼠解锁。".into(),
+            interactive: false,
+            reason: reason.into(),
         })
         .await?;
     }
@@ -1029,7 +1098,7 @@ async fn stream_loop(
     >::new()));
     let capture_initial = state.target.monitor.id;
     let (pending_tx, pending_rx) = mpsc::channel::<PendingEncode>(1);
-    let delivery_gate = Arc::new(Semaphore::new(1));
+    let delivery_gate = Arc::new(Semaphore::new(VIDEO_QUEUE_DEPTH));
     let encode_tx = capture_tx.clone();
     let capture_shapes = shapes.clone();
     let capture_delivery_gate = delivery_gate.clone();
@@ -1087,6 +1156,12 @@ async fn stream_loop(
     let mut active_download: Option<OutgoingFile> = None;
     let mut file_tick = tokio::time::interval(TRANSFER_TICK_INTERVAL);
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut secure_interactive = false;
+    let mut secure_bridge: Option<SecureBridge> = None;
+    let mut secure_events: Option<mpsc::Receiver<SecureEvent>> = None;
+    let mut secure_connect: Option<mpsc::Receiver<Result<SecureConnection>>> = None;
+    let mut secure_retry_at = Some(Instant::now());
+    let mut last_secure_frame: Option<Instant> = None;
 
     if let Some(share_dir) = file_share_dir.clone() {
         let prepared = tokio::task::spawn_blocking(move || {
@@ -1124,36 +1199,254 @@ async fn stream_loop(
         }
     }
 
+    if secure_active && state.secure_input && secure_locked {
+        let monitor = state.secure_target.monitor;
+        secure_connect = Some(spawn_secure_connection(
+            ScreenRect {
+                left: monitor.x,
+                top: monitor.y,
+                width: monitor.width,
+                height: monitor.height,
+            },
+            20,
+        ));
+    }
+
     loop {
         tokio::select! {
             _ = lock_tick.tick() => {
-                let Some(locked) = platform::session_is_locked() else {
+                let Some(active) = platform::secure_desktop_active() else {
                     continue;
                 };
-                if locked == secure_active {
+                let locked = platform::session_is_locked() == Some(true);
+                let now = Instant::now();
+                if secure_interactive
+                    && last_secure_frame.is_some_and(|at| now.duration_since(at) > SECURE_FRAME_STALE)
+                {
+                    warn!("Windows 安全桌面画面超时，关闭键鼠通道并重连");
+                    secure_interactive = false;
+                    secure_bridge = None;
+                    secure_events = None;
+                    secure_connect = None;
+                    last_secure_frame = None;
+                    secure_retry_at = Some(now + Duration::from_secs(2));
+                    let _ = link
+                        .send_host(HostMessage::SecureDesktop {
+                            active: true,
+                            interactive: false,
+                            reason: "安全桌面画面超时，正在重新连接；暂时不能远程输入。".into(),
+                        })
+                        .await;
                     continue;
                 }
-                secure_active = locked;
-                secure_tx.send_replace(locked);
-                if let Some(injector) = state.injector.as_mut() {
-                    injector.set_enabled(!locked);
+                if active == secure_active && locked == secure_locked {
+                    if active
+                        && locked
+                        && state.secure_input
+                        && !secure_interactive
+                        && secure_bridge.is_none()
+                        && secure_connect.is_none()
+                        && secure_retry_at.is_none_or(|at| now >= at)
+                    {
+                        let monitor = state.secure_target.monitor;
+                        secure_retry_at = None;
+                        secure_connect = Some(spawn_secure_connection(
+                            ScreenRect {
+                                left: monitor.x,
+                                top: monitor.y,
+                                width: monitor.width,
+                                height: monitor.height,
+                            },
+                            20,
+                        ));
+                    }
+                    continue;
                 }
-                link.send_host(HostMessage::SecureDesktop {
-                    active: locked,
-                    reason: if locked {
-                        "被控端已进入 Windows 安全桌面（Win+L 锁屏或 UAC），普通权限进程无法采集画面或注入键鼠。请在被控端使用物理键鼠解锁。".into()
+                secure_active = active;
+                secure_locked = locked;
+                secure_tx.send_replace(active);
+                if let Some(injector) = state.injector.as_mut() {
+                    injector.set_enabled(!active);
+                }
+                secure_interactive = false;
+                secure_bridge = None;
+                secure_events = None;
+                secure_connect = None;
+                last_secure_frame = None;
+                if active {
+                    let monitor = state.secure_target.monitor;
+                    secure_retry_at = Some(now);
+                    let allowed = state.secure_input && locked;
+                    let reason = if !state.secure_input {
+                        "被控端未开启远程键鼠，锁屏界面只能在本机操作。"
+                    } else if !locked {
+                        "检测到 Windows UAC 安全桌面；为保护系统权限边界，不开放远程键鼠。"
                     } else {
-                        String::new()
-                    },
-                })
-                .await?;
-                if !locked {
+                        "被控端已进入 Windows 锁屏安全桌面，正在启动受保护的 Winlogon 画面与输入通道。"
+                    };
+                    link.send_host(HostMessage::SecureDesktop {
+                        active: true,
+                        interactive: false,
+                        reason: reason.into(),
+                    })
+                    .await?;
+                    if allowed {
+                        secure_connect = Some(spawn_secure_connection(
+                            ScreenRect {
+                                left: monitor.x,
+                                top: monitor.y,
+                                width: monitor.width,
+                                height: monitor.height,
+                            },
+                            20,
+                        ));
+                    } else {
+                        secure_retry_at = None;
+                    }
+                } else {
+                    secure_retry_at = None;
+                    link.send_host(HostMessage::SecureDesktop {
+                        active: false,
+                        interactive: false,
+                        reason: String::new(),
+                    })
+                    .await?;
                     video.note_resync();
                     maybe_force_full(&force_tx, &mut last_force_full);
                 }
             }
+            connection = async {
+                match secure_connect.as_mut() {
+                    Some(receiver) => {
+                        tokio::time::timeout(Duration::from_secs(25), receiver.recv())
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                secure_connect = None;
+                if !secure_active {
+                    continue;
+                }
+                let Some(result) = connection else {
+                    secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                    continue;
+                };
+                match result {
+                    Ok(connection) => {
+                        if !secure_active
+                            || !state.secure_input
+                            || platform::session_is_locked() != Some(true)
+                        {
+                            // The lock may have been released or a UAC prompt
+                            // may have taken over while the helper connected.
+                            // Drop it rather than exposing a stale Winlogon
+                            // input channel.
+                            secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                            continue;
+                        }
+                        info!("Windows 安全桌面采集与输入通道已就绪");
+                        secure_bridge = Some(connection.bridge);
+                        secure_events = Some(connection.events);
+                        secure_interactive = true;
+                        last_secure_frame = Some(Instant::now());
+                        secure_retry_at = None;
+                        link.send_host(HostMessage::SecureDesktop {
+                            active: true,
+                            interactive: true,
+                            reason: "Windows 安全桌面已就绪，可以远程输入锁屏密码。".into(),
+                        })
+                        .await?;
+                    }
+                    Err(error) => {
+                        warn!(%error, "Windows 安全桌面通道建立失败");
+                        secure_interactive = false;
+                        last_secure_frame = None;
+                        secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                        let reason = format!("安全桌面输入助手不可用：{error}");
+                        let _ = link
+                            .send_host(HostMessage::SecureDesktop {
+                                active: true,
+                                interactive: false,
+                                reason,
+                            })
+                            .await;
+                    }
+                }
+            }
+            event = async {
+                match secure_events.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(event) = event else {
+                    secure_events = None;
+                    secure_interactive = false;
+                    secure_bridge = None;
+                    last_secure_frame = None;
+                    secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                    if secure_active {
+                        let _ = link
+                            .send_host(HostMessage::SecureDesktop {
+                                active: true,
+                                interactive: false,
+                                reason: "安全桌面画面通道已断开，正在自动重连。".into(),
+                            })
+                            .await;
+                    }
+                    continue;
+                };
+                if !secure_active || !secure_interactive || !secure_locked || !state.secure_input {
+                    continue;
+                }
+                match event {
+                    SecureEvent::Frame {
+                        timestamp_ms,
+                        width,
+                        height,
+                        jpeg,
+                    } => {
+                        last_secure_frame = Some(Instant::now());
+                        seq = seq.wrapping_add(1);
+                        let frame = CapturedFrame {
+                            monitor_id: state.secure_target.monitor.id,
+                            timestamp_ms,
+                            width,
+                            height,
+                            data: Arc::new(jpeg),
+                            codec: Codec::Jpeg,
+                            capture_ms: 0,
+                            encode_ms: 0,
+                            produce_probe: false,
+                            rect: None,
+                            delivery_permit: None,
+                            sensitive: true,
+                        };
+                        let _ = send_frame(link, &force_tx, &mut p2p, seq, frame).await?;
+                    }
+                    SecureEvent::Error(error) => {
+                        warn!(%error, "Windows 安全桌面画面通道失败");
+                        secure_events = None;
+                        secure_interactive = false;
+                        secure_bridge = None;
+                        last_secure_frame = None;
+                        secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                        let _ = link
+                            .send_host(HostMessage::SecureDesktop {
+                                active: true,
+                                interactive: false,
+                                reason: format!("安全桌面画面通道失败：{error}"),
+                            })
+                            .await;
+                    }
+                }
+            }
             capture = capture_rx.recv() => {
                 match capture {
+                    Some(_) if secure_active => continue,
                     Some(CaptureEvent::Frame(frame)) => {
                         if frame.monitor_id != state.target.monitor.id {
                             continue;
@@ -1198,10 +1491,11 @@ async fn stream_loop(
                                 );
                             }
                         }
-                        if replaced {
-                            // Any unsent batch was just lost, including the
-                            // case where a keyframe displaced a keyframe; ask
-                            // the capture stage for a fresh full resync.
+                        if replaced && frame_rect.is_some() {
+                            // A lost partial patch can leave a stale region on
+                            // the controller canvas. Full-frame replacements
+                            // are self-contained (H.264 is all-IDR), so forcing
+                            // another 4K keyframe there only amplifies load.
                             maybe_force_full(&force_tx, &mut last_force_full);
                         }
                         // Sparse partial updates are normal on a quiet desktop.
@@ -1251,6 +1545,11 @@ async fn stream_loop(
                         }
                     }
                     Some(CaptureEvent::Error(err)) => {
+                        // The capture/encode stage may have advanced its diff
+                        // baseline without delivering the frame. Rebuild the
+                        // next frame from a full baseline so a later partial
+                        // cannot be applied to a canvas the client never saw.
+                        let _ = force_tx.send_replace(());
                         if last_capture_error
                             .map(|at| at.elapsed() > Duration::from_secs(3))
                             .unwrap_or(true)
@@ -1321,7 +1620,7 @@ async fn stream_loop(
                                     host_token,
                                 })
                             .await?;
-                            let (frame_tx, frame_rx) = latest::channel();
+                            let (frame_tx, frame_rx) = mpsc::channel(VIDEO_QUEUE_DEPTH);
                             let (event_tx, event_rx) = mpsc::channel(16);
                             let task = spawn_p2p_host(
                                 server,
@@ -1412,15 +1711,25 @@ async fn stream_loop(
                         });
                     }
                     ControlMessage::PointerMove { monitor_id, x, y } => {
-                        if let Some(injector) = state.injector.as_mut() {
-                            let target = state
-                                .targets
-                                .iter()
-                                .find(|target| target.monitor.id == monitor_id);
-                            if !x.is_finite() || !y.is_finite() {
-                                warn!(monitor_id, "pointer rejected: non-finite coordinate");
-                            } else if let Some(target) = target {
-                                let (px, py) = map_to_screen(&target.monitor, 0, 0, x, y);
+                        let target = state
+                            .targets
+                            .iter()
+                            .find(|target| target.monitor.id == monitor_id);
+                        if !x.is_finite() || !y.is_finite() {
+                            warn!(monitor_id, "pointer rejected: non-finite coordinate");
+                        } else if let Some(target) = target {
+                            let (px, py) = map_to_screen(&target.monitor, 0, 0, x, y);
+                            if secure_active {
+                                if let Some(bridge) = secure_bridge.as_ref() {
+                                    if bridge.pointer(px, py) {
+                                        debug!(monitor_id, x, y, px, py, "secure pointer injected");
+                                    } else {
+                                        warn!("安全桌面指针通道已关闭");
+                                    }
+                                } else {
+                                    debug!("secure pointer ignored: helper not ready");
+                                }
+                            } else if let Some(injector) = state.injector.as_mut() {
                                 let result =
                                     tokio::task::block_in_place(|| injector.pointer(px, py));
                                 if let Err(err) = result {
@@ -1430,14 +1739,22 @@ async fn stream_loop(
                                     nudge_capture(&nudge_tx, &mut last_input_nudge);
                                 }
                             } else {
-                                warn!(monitor_id, "pointer rejected: unknown monitor");
+                                debug!("pointer ignored: input disabled");
                             }
                         } else {
-                            debug!("pointer ignored: input disabled");
+                            warn!(monitor_id, "pointer rejected: unknown monitor");
                         }
                     }
                     ControlMessage::MouseButton { button, action } => {
-                        if let Some(injector) = state.injector.as_mut() {
+                        if secure_active {
+                            if let Some(bridge) = secure_bridge.as_ref() {
+                                if bridge.button(button, action) {
+                                    info!(?button, ?action, "secure mouse button injected");
+                                } else {
+                                    warn!("安全桌面鼠标通道已关闭");
+                                }
+                            }
+                        } else if let Some(injector) = state.injector.as_mut() {
                             let result = tokio::task::block_in_place(|| injector.button(button, action));
                             if let Err(err) = result {
                                 warn!(error = %err, "button injection failed");
@@ -1450,7 +1767,15 @@ async fn stream_loop(
                         }
                     }
                     ControlMessage::Wheel { horizontal, vertical } => {
-                        if let Some(injector) = state.injector.as_mut() {
+                        if secure_active {
+                            if let Some(bridge) = secure_bridge.as_ref() {
+                                if bridge.wheel(horizontal, vertical) {
+                                    info!(horizontal, vertical, "secure wheel injected");
+                                } else {
+                                    warn!("安全桌面滚轮通道已关闭");
+                                }
+                            }
+                        } else if let Some(injector) = state.injector.as_mut() {
                             let result = tokio::task::block_in_place(|| injector.wheel(horizontal, vertical));
                             if let Err(err) = result {
                                 warn!(error = %err, "wheel injection failed");
@@ -1463,7 +1788,16 @@ async fn stream_loop(
                         }
                     }
                     ControlMessage::Key(event) => {
-                        if let Some(injector) = state.injector.as_mut() {
+                        if secure_active {
+                            if let Some(bridge) = secure_bridge.as_ref() {
+                                if bridge.key(&event) {
+                                    let (kind, chars) = key_event_log_fields(&event);
+                                    info!(kind, chars, "secure key injected");
+                                } else {
+                                    warn!("安全桌面键盘通道已关闭");
+                                }
+                            }
+                        } else if let Some(injector) = state.injector.as_mut() {
                             let result = tokio::task::block_in_place(|| injector.key(&event));
                             if let Err(err) = result {
                                 warn!(error = %err, "key injection failed");
@@ -1961,6 +2295,7 @@ fn capture_stage(
     let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
     let mut prev_raw: Option<Arc<CapturedPixels>> = None;
     let mut prev_delivery_size: Option<(u32, u32)> = None;
+    let mut last_codec: Option<Codec> = None;
     let mut monitor_id = initial_monitor_id;
     let mut partials_since_full: u32 = 0;
     let mut idle_ticks: u32 = 0;
@@ -1995,13 +2330,14 @@ fn capture_stage(
             return;
         };
         if *secure.borrow_and_update() {
-            // The Winlogon secure desktop is not capturable from the normal
-            // user session. Keep the last ordinary frame on the controller
-            // under an explicit lock-screen notice instead of sending black.
+            // The normal user-session capture path cannot read Winlogon.
+            // stream_loop's LocalSystem helper owns frame and input delivery
+            // while this flag is set; keep the ordinary pipeline idle.
             next_slot = Some(tokio::time::Instant::now() + Duration::from_millis(250));
             continue;
         }
         let codec = *codec.borrow_and_update();
+        let codec_changed = last_codec.replace(codec) != Some(codec);
         let quality = settings.borrow_and_update().clone();
         let requested = quality.monitor_id.unwrap_or(initial_monitor_id);
         if requested != monitor_id {
@@ -2040,26 +2376,6 @@ fn capture_stage(
             }
             continue;
         }
-        let delivery_permit = match delivery_gate.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(TryAcquireError::NoPermits) => {
-                if matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec) {
-                    deferred_full = true;
-                }
-                continue;
-            }
-            Err(TryAcquireError::Closed) => return,
-        };
-        let pending_permit = match pending.try_reserve() {
-            Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Full(())) => {
-                if matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec) {
-                    deferred_full = true;
-                }
-                continue;
-            }
-            Err(mpsc::error::TrySendError::Closed(())) => return,
-        };
         let started = Instant::now();
         let captured =
             shared_capture.sample(&mut source, &mut cursor_cache, monitor_id, overlay_cursor);
@@ -2086,6 +2402,7 @@ fn capture_stage(
         // 只有编码切换与监控器切换需要整帧重同步；帧率档位调整不再触发。
         let keyframe_requested = partials_since_full >= KEYFRAME_MAX_PARTIALS
             || deferred_full
+            || codec_changed
             || matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec);
         let full_width = sample.pixels.width();
         let full_height = sample.pixels.height();
@@ -2178,6 +2495,32 @@ fn capture_stage(
                 }
             }
         };
+        // Both codecs now use a bounded FIFO in the network writer. Limit the
+        // number of frames that may be encoded ahead of the writer so a slow
+        // link cannot make the host spend its time producing 4K keyframes
+        // that are guaranteed to be dropped. JPEG patches also need ordering
+        // for their shared diff baseline; the permits are held until the
+        // corresponding batch has been written.
+        let delivery_permit = match delivery_gate.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(TryAcquireError::NoPermits) => {
+                if matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec) {
+                    deferred_full = true;
+                }
+                continue;
+            }
+            Err(TryAcquireError::Closed) => return,
+        };
+        let pending_permit = match pending.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                if matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec) {
+                    deferred_full = true;
+                }
+                continue;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return,
+        };
         pending_permit.send(PendingEncode {
             monitor_id,
             timestamp_ms: sample.timestamp_ms,
@@ -2187,7 +2530,7 @@ fn capture_stage(
             capture_ms,
             rect,
             produce_probe,
-            delivery_permit: Some(delivery_permit),
+            delivery_permit,
         });
         prev_raw = Some(sample);
         deferred_full = false;
@@ -2334,6 +2677,7 @@ fn encode_job(
         produce_probe: job.produce_probe && !recovery_attempted && codec == job.codec,
         rect,
         delivery_permit: job.delivery_permit,
+        sensitive: false,
     })
 }
 
@@ -2355,6 +2699,15 @@ async fn send_frame(
     seq: u64,
     mut frame: CapturedFrame,
 ) -> Result<bool> {
+    if frame.sensitive {
+        // Lock-screen pixels may contain password characters. They bypass the
+        // plaintext video optimisation and any P2P video queue; every chunk is
+        // sealed by the Noise session before it reaches the relay or network.
+        for message in frame_chunks(seq, p2p.generation, &frame)? {
+            link.send_sealed_video(message).await?;
+        }
+        return Ok(false);
+    }
     let is_rect = frame.rect.is_some();
     let mut delivery_permit = frame.delivery_permit.take();
     if p2p.active {
@@ -2363,19 +2716,23 @@ async fn send_frame(
                 messages: frame_chunks(seq, p2p.generation, &frame)?,
                 permit: delivery_permit.take(),
             };
-            match sender.tx.replace(batch) {
-                Ok(replaced) => {
-                    p2p.frames_sent = p2p.frames_sent.saturating_add(u64::from(!replaced));
-                    p2p.frames_dropped = p2p.frames_dropped.saturating_add(u64::from(replaced));
-                    p2p.rect_frames_sent = p2p
-                        .rect_frames_sent
-                        .saturating_add(u64::from(is_rect && !replaced));
-                    return Ok(replaced);
+            match sender.tx.try_send(batch) {
+                Ok(()) => {
+                    p2p.frames_sent = p2p.frames_sent.saturating_add(1);
+                    p2p.rect_frames_sent = p2p.rect_frames_sent.saturating_add(u64::from(is_rect));
+                    return Ok(false);
                 }
-                Err(batch) => {
+                Err(mpsc::error::TrySendError::Full(batch)) => {
+                    // Drop this frame rather than keeping a stale ordered
+                    // backlog. JPEG partials trigger a keyframe resync.
+                    drop(batch);
+                    p2p.frames_dropped = p2p.frames_dropped.saturating_add(1);
+                    return Ok(true);
+                }
+                Err(mpsc::error::TrySendError::Closed(batch)) => {
                     // The P2P receiver closed. Its queued batch is gone with
                     // the task; the fallback keyframe will restore the canvas.
-                    delivery_permit = batch.permit;
+                    drop(batch);
                     fallback_host_p2p(link, force_full, p2p, "P2P 发送队列已关闭").await?;
                 }
             }
@@ -2649,6 +3006,9 @@ impl HostWire {
 
 enum HostOutbound {
     Message(HostMessage),
+    /// A video message that must be Noise-sealed even when the session
+    /// negotiated plaintext video for ordinary frames.
+    SealedVideo(HostMessage),
     Raw(Message),
 }
 
@@ -2663,7 +3023,7 @@ enum HostOutbound {
 struct HostLink {
     session: Arc<Mutex<SecureSession>>,
     control_tx: mpsc::Sender<HostOutbound>,
-    frame_tx: latest::Sender<FrameBatch>,
+    frame_tx: mpsc::Sender<FrameBatch>,
     cursor_tx: latest::Sender<Vec<HostMessage>>,
     delivery_stats: Arc<Mutex<DeliveryStats>>,
     incoming: WsStream,
@@ -2710,7 +3070,7 @@ impl HostLink {
         let (sink, incoming) = wire.ws.split();
         let session = Arc::new(Mutex::new(session));
         let (control_tx, control_rx) = mpsc::channel(HOST_CONTROL_QUEUE);
-        let (frame_tx, frame_rx) = latest::channel();
+        let (frame_tx, frame_rx) = mpsc::channel(VIDEO_QUEUE_DEPTH);
         let (cursor_tx, cursor_rx) = latest::channel();
         let delivery_stats = Arc::new(Mutex::new(DeliveryStats::default()));
         let writer = spawn_host_writer(
@@ -2747,10 +3107,19 @@ impl HostLink {
             .map_err(|_| anyhow!("中继写队列已关闭"))
     }
 
+    async fn send_sealed_video(&self, message: HostMessage) -> Result<()> {
+        self.control_tx
+            .send(HostOutbound::SealedVideo(message))
+            .await
+            .map_err(|_| anyhow!("中继写队列已关闭"))
+    }
+
     fn queue_frame(&self, batch: FrameBatch) -> Result<bool> {
-        self.frame_tx
-            .replace(batch)
-            .map_err(|_| anyhow!("中继帧写队列已关闭"))
+        match self.frame_tx.try_send(batch) {
+            Ok(()) => Ok(false),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(true),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(anyhow!("中继帧写队列已关闭")),
+        }
     }
 
     /// Cursor positions are lossy-by-design: an older position superseded by
@@ -2814,7 +3183,7 @@ fn spawn_host_writer(
     session: Arc<Mutex<SecureSession>>,
     mut control_rx: mpsc::Receiver<HostOutbound>,
     mut cursor_rx: latest::Receiver<Vec<HostMessage>>,
-    mut frame_rx: latest::Receiver<FrameBatch>,
+    mut frame_rx: mpsc::Receiver<FrameBatch>,
     delivery_stats: Arc<Mutex<DeliveryStats>>,
     plain_video: bool,
 ) -> tokio::task::JoinHandle<()> {
@@ -2893,24 +3262,26 @@ async fn write_host_outbound(
     outbound: HostOutbound,
     plain_video: bool,
 ) -> Result<()> {
-    let message = match outbound {
-        HostOutbound::Message(message) => {
-            let plain = encode_host(&message)?;
-            let wire = if plain_video {
-                if message.is_video() {
-                    tagged_payload(aurora_proto::WIRE_PLAIN_TAG, &plain)
-                } else {
-                    tagged_payload(aurora_proto::WIRE_SEALED_TAG, &session.lock().seal(&plain)?)
-                }
-            } else {
-                // Legacy peers receive untagged ciphertext as before.
-                session.lock().seal(&plain)?
-            };
-            Message::Binary(Bytes::from(wire))
+    let (message, force_sealed) = match outbound {
+        HostOutbound::SealedVideo(message) => (message, true),
+        HostOutbound::Message(message) => (message, false),
+        HostOutbound::Raw(message) => {
+            sink.send(message).await?;
+            return Ok(());
         }
-        HostOutbound::Raw(message) => message,
     };
-    sink.send(message).await?;
+    let plain = encode_host(&message)?;
+    let wire = if plain_video {
+        if message.is_video() && !force_sealed {
+            tagged_payload(aurora_proto::WIRE_PLAIN_TAG, &plain)
+        } else {
+            tagged_payload(aurora_proto::WIRE_SEALED_TAG, &session.lock().seal(&plain)?)
+        }
+    } else {
+        // Legacy peers receive untagged ciphertext as before.
+        session.lock().seal(&plain)?
+    };
+    sink.send(Message::Binary(Bytes::from(wire))).await?;
     Ok(())
 }
 
@@ -2979,7 +3350,7 @@ mod tests {
     #[test]
     fn config_validates_code_and_password() {
         let mut config = HostConfig::default();
-        config.code = Some("ABC-DEF-GHJ".into());
+        config.code = Some("123456789".into());
         config.password = Some("correct horse battery".into());
         assert!(config.validate().is_ok());
         config.password = Some("123456789012".into());
@@ -2995,7 +3366,7 @@ mod tests {
         let password = config.effective_password();
         assert!(normalize_code(&code).is_ok());
         assert!(aurora_proto::validate_password(&password).is_ok());
-        assert_eq!(code.len(), 11);
+        assert_eq!(code.len(), aurora_proto::SESSION_CODE_LEN);
     }
 
     #[test]
@@ -3035,6 +3406,7 @@ mod tests {
             produce_probe: true,
             rect: None,
             delivery_permit: None,
+            sensitive: false,
         };
         let chunks = frame_chunks(42, 0, &frame).unwrap();
         assert_eq!(chunks.len(), 3);
@@ -3073,6 +3445,7 @@ mod tests {
             produce_probe: true,
             rect: Some(rect),
             delivery_permit: None,
+            sensitive: false,
         };
         let chunks = frame_chunks(9, 2, &frame).unwrap();
         assert_eq!(chunks.len(), 2);
@@ -3116,12 +3489,12 @@ mod tests {
         // The same completed batch must not depress the adaptive level again.
         assert!(!stats.take_slow(Instant::now(), 60));
 
-        stats.record(Duration::from_millis(12));
+        stats.record(Duration::from_millis(31));
         assert!(stats.take_slow(Instant::now(), 60));
         assert!(!stats.take_slow(Instant::now(), 60));
 
         let slow = Instant::now();
-        stats.record(Duration::from_millis(12));
+        stats.record(Duration::from_millis(31));
         assert!(!stats.take_slow(slow + Duration::from_secs(3), 60));
     }
 

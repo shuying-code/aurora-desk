@@ -2,7 +2,7 @@
 
 本文固定 Aurora Desk `0.1.0` 的线上协议。字段、长度和顺序以 `crates/aurora-proto/src/lib.rs` 为准；本文区分已经实现的行为与仍未补齐的边界检查。
 
-协议版本：`6`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。版本 `2` → `3` 新增双向 `FileDigest` 并允许 `FileOffer.sha256` 使用全零待定哨兵；版本 `4` → `5` 把双向 `ClipboardImage` 重定义为分片 PNG 载荷，并让 responder 以 `AuthFailed` 区分“错误密码”与其他握手错误；版本 `5` → `6` 新增 `HostMessage::SecureDesktop`，用于报告 Windows Winlogon 安全桌面。
+协议版本：`7`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。版本 `2` → `3` 新增双向 `FileDigest` 并允许 `FileOffer.sha256` 使用全零待定哨兵；版本 `4` → `5` 把双向 `ClipboardImage` 重定义为分片 PNG 载荷，并让 responder 以 `AuthFailed` 区分“错误密码”与其他握手错误；版本 `5` → `6` 新增 `HostMessage::SecureDesktop`，用于报告 Windows Winlogon 安全桌面；版本 `6` → `7` 为该消息增加 `interactive`，表示 LocalSystem 安全桌面助手是否已接入并允许远程键鼠。
 
 ## 1. 连接与分层
 
@@ -23,7 +23,7 @@
 
 每个 WebSocket 文本消息承载一条完整的 relay JSON 消息。每个 `payload` 的 base64 解码结果承载一条完整的 Noise transport message，不对 Noise 消息做二次分片。应用层大对象（屏幕帧、文件块、剪贴板图片）在 Noise 明文内部使用自己的分片字段。
 
-两端原生客户端在 Welcome 之后协商启用明文画面（`HostMessage::PlainVideoEnabled`）时，host→controller 的 `payload.data` 解码结果以 1 字节线路标记开头：`0x00` 后跟 Noise 密文（键鼠、剪贴板、文件等控制数据），或 `0x01` 后跟明文 `bincode HostMessage`（整个画面 / 补丁 / 光标元数据）。relay 仍然只把它当作不透明字节转发。浏览器客户端、未协商双方或 host 设置 `AURORA_SECURE_VIDEO=1` 时，仍是无标记的 Noise 密文。
+两端原生客户端在 Welcome 之后协商启用明文画面（`HostMessage::PlainVideoEnabled`）时，host→controller 的 `payload.data` 解码结果以 1 字节线路标记开头：`0x00` 后跟 Noise 密文（键鼠、剪贴板、文件等控制数据，以及所有 Winlogon 锁屏画面分片），或 `0x01` 后跟明文 `bincode HostMessage`（普通桌面的整个画面 / 补丁 / 光标元数据）。relay 仍然只把它当作不透明字节转发。锁屏/Winlogon 帧即使双方协商了明文画面，也强制走 `0x00` 密封路径且不进入 P2P 视频队列。浏览器客户端、未协商双方或 host 设置 `AURORA_SECURE_VIDEO=1` 时，仍是无标记的 Noise 密文。
 
 当前 `MAX_WS_MESSAGE = 256 KiB`，`MAX_WIRE_PAYLOAD = 65,519` 字节（Noise 单条 65,535 字节上限减去 16 字节 AEAD 开销），relay 对单个二进制 `payload` 的密文上限为 `MAX_WIRE_PAYLOAD + 16 = 65,535` 字节。`SecureSession::seal` 已按 `MAX_WIRE_PAYLOAD` 执行明文上限检查。
 
@@ -32,8 +32,8 @@
 ### 2.1 client -> relay
 
 ```json
-{"type":"create","code":"ABC-DEF-GHJ"}
-{"type":"join","code":"ABC-DEF-GHJ"}
+{"type":"create","code":"123456789"}
+{"type":"join","code":"123456789"}
 {"type":"payload","data":"BASE64_NOISE_BYTES"}
 {"type":"leave"}
 {"type":"ping"}
@@ -41,7 +41,7 @@
 
 | 消息 | 字段 | 约束 |
 | --- | --- | --- |
-| `create` | `code` | 规范化后的 `XXX-XXX-XXX`；host 注册房间 |
+| `create` | `code` | 规范化后的 9 位数字；host 注册房间 |
 | `join` | `code` | 同一格式；controller 加入已有房间 |
 | `payload` | `data` | 标准 Base64 字符串，解码后为一条完整 Noise 消息 |
 | `leave` | 无 | 主动离开当前房间 |
@@ -50,8 +50,8 @@
 ### 2.2 relay -> client
 
 ```json
-{"type":"created","code":"ABC-DEF-GHJ","expires_in_secs":43200}
-{"type":"joined","code":"ABC-DEF-GHJ"}
+{"type":"created","code":"123456789","expires_in_secs":43200}
+{"type":"joined","code":"123456789"}
 {"type":"peer_joined"}
 {"type":"peer_left"}
 {"type":"payload","data":"BASE64_NOISE_BYTES"}
@@ -77,7 +77,7 @@ relay 已执行房间 12 小时寿命与“无 controller 时 10 分钟空闲”
 | 偏移 | 长度 | 字段 | 说明 |
 | --- | --- | --- | --- |
 | 0 | 11 | magic | ASCII `AURORA-P2P1` |
-| 11 | 9 | code | 去掉连字符的会话码，字符集同 relay |
+| 11 | 9 | code | 9 位数字会话码，字符集同 relay |
 | 20 | 1 | role | `1` = host，`2` = controller |
 | 21 | 8 | nonce | 大端 `u64`，每次客户端启动随机生成 |
 
@@ -176,21 +176,21 @@ ControlMessage::P2pAck { generation: u32, seq: u64 }
 
 - 密码只在浏览器内用于 Argon2id 派生 PSK，不发送给 relay；PSK 与 Noise 密钥不出 WASM 内存边界。
 - 不得实现“relay 代理解密”或明文降级路径。
-- `Welcome` 必须校验 `version == 6` 且 `session_code` 归一化后与用户输入一致；否则拒绝会话。
+- `Welcome` 必须校验 `version == 7` 且 `session_code` 归一化后与用户输入一致；否则拒绝会话。
 - 浏览器当前不支持 P2P，仅走 relay 密文转发；不实现剪贴板、文件传输、显示器选择。
 
 ## 3. 会话码与密码
 
 ### 3.1 会话码
 
-- 展示格式：`XXX-XXX-XXX`，总长 11 个 ASCII 字符。
+- 展示格式：9 位数字，界面按三位一组显示，例如 `123 456 789`。
 - 实际字符数：9。
-- 字符集：`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`。
-- 大小写不敏感；输入时忽略所有非字母数字字符，再统一转大写。
+- 字符集：`0123456789`。
+- 输入时忽略所有非数字字符。
 - 校验失败返回 `invalid_code`。
 - 会话码只提供房间寻址，不提供机密性、身份认证或抗暴力破解能力。
 
-示例：`7K4-PQ2-MNX`。示例中的 `0`、`1`、`I`、`O` 不属于字符集。
+示例：`123456789`。
 
 ### 3.2 密码
 
@@ -295,7 +295,7 @@ host 把控制端下发的质量与分辨率视为原画偏好上限，目标帧
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `Pong` | `sequence` | 对应 `Ping` |
 | `Notice` | `level`、`text` | 面向用户的提示，不得包含秘密 |
-| `SecureDesktop` | `active`、`reason` | 被控端进入/离开 Windows Winlogon 安全桌面；进入时 host 暂停采集与键鼠注入 |
+| `SecureDesktop` | `active`、`interactive`、`reason` | 被控端进入/离开 Windows Winlogon 安全桌面；`interactive=true` 仅用于真实锁屏且安全桌面助手已就绪，此时控制端键鼠会转发到 Winlogon；UAC 安全桌面始终为 `false`，host 不注入 |
 | `Bye` | `reason` | 正常结束 |
 
 注意：帧消息名是 `FrameChunk` 与 `FrameRect`，不存在名为 `Frame` 的线上消息。

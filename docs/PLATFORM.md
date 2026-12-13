@@ -60,12 +60,24 @@ logical_height = monitor.height / scale_factor
 
 ### 限制
 
-- 锁屏、UAC 安全桌面和受保护视频可能无法采集或注入。
 - 任务管理器等管理员窗口受 UIPI 保护：普通权限 host 无法直接注入键鼠。
   被控端默认在程序启动时通过 UAC 预启动隐藏的提权输入助手
   （Windows），授权后即可控制管理员窗口；运行期间不再请求 UAC。
   拒绝授权或 `--no-elevate-input` / 设置项关闭后保持普通权限注入。
-  UAC 安全桌面与锁屏界面不在此列。
+- Windows `Win+L` 锁屏：同一次启动 UAC 会把 `aurora-secure-service.exe`
+  安装到 `%ProgramFiles%\Aurora Desk` 并注册为 LocalSystem 自动启动服务。
+  服务仅在真实锁屏状态、当前控制台会话和随机安装 token 校验通过后，启动
+  `winsta0\Winlogon` 助手采集画面并注入键鼠；主控端可输入锁屏密码解锁。
+  被控端关闭远程键鼠、会话不是主控制位或当前是 UAC 安全桌面时不会启动
+  输入桥，也不会注入。
+- UAC 安全桌面只显示状态提示，不开放远程键鼠，避免自动点击权限提升。
+- 安全边界：安装 token 保存在 `%ProgramData%\Aurora Desk`，ACL 允许
+  LocalSystem、Administrators 和当前用户读取；同一用户权限的恶意进程仍可
+  读取 token 并请求锁屏助手。当前版本没有 Authenticode 签名，也没有对调用
+  方二进制做签名校验，不能把该边界描述为“已完全防住同用户恶意软件”。
+- 锁屏采集使用 GDI `BitBlt` + JPEG，和普通桌面的 WGC 路径独立；锁屏帧
+  始终经 Noise 密封且不走 P2P 明文视频路径。远程锁屏功能仍需在目标
+  Windows 版本上做真实 `Win+L` 验收。
 - 本次只有 1 台显示器，多屏切换和多屏 DPI 映射未实机验收。
 - `AURORA_MASK_SECRETS=1` 只用于截图遮罩，不是运行时秘密保护机制。
 

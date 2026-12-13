@@ -22,6 +22,7 @@ pub fn request_startup_permissions(
         #[cfg(windows)]
         if elevated_input {
             crate::elevated::request_startup();
+            crate::secure::request_startup(true);
         }
         #[cfg(not(windows))]
         let _ = elevated_input;

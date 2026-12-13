@@ -79,9 +79,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-all-split.ps
 
 - `dist\aurora-server-windows-x64.zip`：服务端，`aurora-relay.exe`（内嵌 Web 控制台、
   浏览器客户端与 P2P rendezvous）。
-- `dist\aurora-client-windows-x64.zip`：客户端，仅一个 `aurora-client.exe`
-  （控制端 GUI；被控端用 `aurora-client.exe host ...`，P2P 诊断用
-  `aurora-client.exe probe ...`）。
+- `dist\aurora-client-windows-x64.zip`：客户端，包含 `aurora-client.exe`
+  和 `aurora-secure-service.exe`（控制端 GUI；被控端用
+  `aurora-client.exe host ...`，P2P 诊断用 `aurora-client.exe probe ...`）。
+  `aurora-secure-service.exe` 必须与客户端放在同一目录；程序启动时的 UAC
+  授权会把它安装到 `%ProgramFiles%\Aurora Desk` 并注册 LocalSystem 服务，
+  用于 `Win+L` 锁屏画面与密码输入。缺少该文件时锁屏远程输入不可用。
 
 WASM 已是最新时可加 `-SkipWebCore` 跳过重建。
 
@@ -124,6 +127,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 ### Windows
 
 解压 `aurora-client-windows-x64.zip` 后直接运行 `aurora-client.exe`（控制端）；
+同一目录的 `aurora-secure-service.exe` 不要删除，锁屏/管理员输入依赖它。
 被控端用 `aurora-client.exe host ...`，P2P 诊断用 `aurora-client.exe probe ...`；
 `aurora-server-windows-x64.zip` 是服务端包，内含 `aurora-relay.exe`。
 二进制未签名，SmartScreen 可能拦截，需手动"仍要运行"。

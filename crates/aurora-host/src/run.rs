@@ -49,6 +49,9 @@ pub struct Args {
     /// 内部参数：管理员输入助手的握手令牌（由主进程自动传入）
     #[arg(long, hide = true)]
     pub input_helper_token: Option<String>,
+    /// 内部参数：发起 UAC 的桌面用户 SID，用于授予安全桌面令牌读取权限
+    #[arg(long, hide = true)]
+    pub input_helper_user_sid: Option<String>,
 }
 
 fn mask_password(password: &str) -> String {
@@ -130,10 +133,15 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         return crate::elevated::run_input_helper(
             port,
             args.input_helper_token.as_deref().unwrap_or_default(),
+            args.input_helper_user_sid.as_deref(),
         );
     }
     #[cfg(not(windows))]
-    let _ = (&args.input_helper_port, &args.input_helper_token);
+    let _ = (
+        &args.input_helper_port,
+        &args.input_helper_token,
+        &args.input_helper_user_sid,
+    );
     if args.list_gpus {
         print_gpu_report();
         return Ok(());

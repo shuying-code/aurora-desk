@@ -43,7 +43,7 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $pkg | Out-Null
     $release = Join-Path $TargetDir "release"
-    foreach ($name in @("aurora-client.exe", "aurora-relay.exe")) {
+    foreach ($name in @("aurora-client.exe", "aurora-relay.exe", "aurora-secure-service.exe")) {
         $source = Join-Path $release $name
         if (-not (Test-Path $source)) {
             throw "missing release binary: $source"

@@ -380,10 +380,15 @@ pub unsafe extern "C" fn aurora_open_host(payload_ptr: *const u8, payload_len: u
                 "level": format!("{level:?}").to_lowercase(),
                 "text": text,
             }))),
-            HostMessage::SecureDesktop { active, reason } => Ok(succeed(json!({
+            HostMessage::SecureDesktop {
+                active,
+                interactive,
+                reason,
+            } => Ok(succeed(json!({
                 "ok": true,
                 "kind": "secure_desktop",
                 "active": active,
+                "interactive": interactive,
                 "reason": reason,
             }))),
             HostMessage::Bye { reason } => Ok(succeed(json!({

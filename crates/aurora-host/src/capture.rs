@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -112,7 +115,9 @@ struct CachedMonitor {
 struct RecorderState {
     monitor_id: u32,
     recorder: xcap::VideoRecorder,
-    frames: std::sync::mpsc::Receiver<xcap::Frame>,
+    latest: Arc<Mutex<Option<xcap::Frame>>>,
+    alive: Arc<AtomicBool>,
+    pump: Option<std::thread::JoinHandle<()>>,
     last: Option<Arc<RgbaImage>>,
 }
 
@@ -233,10 +238,26 @@ impl CaptureCache {
                 )
                 .context("无法创建持续屏幕采集器")?;
             recorder.start().context("无法启动持续屏幕采集器")?;
+            let latest = Arc::new(Mutex::new(None));
+            let pump_latest = latest.clone();
+            let alive = Arc::new(AtomicBool::new(true));
+            let pump_alive = alive.clone();
+            let pump = std::thread::spawn(move || {
+                // xcap's WGC recorder uses an unbuffered channel. If the
+                // capture stage stops receiving while encode/network is busy,
+                // the WinRT callback blocks and the desktop itself stops being
+                // sampled. Drain continuously and keep only the newest frame.
+                while let Ok(frame) = frames.recv() {
+                    *pump_latest.lock() = Some(frame);
+                }
+                pump_alive.store(false, Ordering::Release);
+            });
             self.recorder = Some(RecorderState {
                 monitor_id,
                 recorder,
-                frames,
+                latest,
+                alive,
+                pump: Some(pump),
                 last: None,
             });
         }
@@ -247,26 +268,37 @@ impl CaptureCache {
             .recorder
             .as_mut()
             .ok_or_else(|| anyhow!("持续屏幕采集器未初始化"))?;
-        match state.frames.try_recv() {
-            Ok(frame) => {
+        let newest = state.latest.lock().take();
+        match newest {
+            Some(frame) => {
                 state.last = Some(Arc::new(
                     RgbaImage::from_raw(frame.width, frame.height, frame.raw)
                         .ok_or_else(|| anyhow!("持续屏幕采集帧尺寸无效"))?,
                 ));
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) if state.last.is_some() => {}
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                let frame = state
-                    .frames
-                    .recv_timeout(Duration::from_millis(500))
-                    .context("持续屏幕采集首帧超时")?;
+            None if state.last.is_some() => {
+                if !state.alive.load(Ordering::Acquire) {
+                    return Err(anyhow!("持续屏幕采集器已停止"));
+                }
+            }
+            None => {
+                if !state.alive.load(Ordering::Acquire) {
+                    return Err(anyhow!("持续屏幕采集器已停止"));
+                }
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let frame = loop {
+                    if let Some(frame) = state.latest.lock().take() {
+                        break frame;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(anyhow!("持续屏幕采集首帧超时"));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
                 state.last = Some(Arc::new(
                     RgbaImage::from_raw(frame.width, frame.height, frame.raw)
                         .ok_or_else(|| anyhow!("持续屏幕采集帧尺寸无效"))?,
                 ));
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                return Err(anyhow!("持续屏幕采集器已停止"));
             }
         }
         let pixels = state
@@ -285,7 +317,19 @@ impl CaptureCache {
     #[cfg(windows)]
     fn stop_recorder(&mut self) {
         if let Some(state) = self.recorder.take() {
-            let _ = state.recorder.stop();
+            let RecorderState {
+                recorder,
+                pump,
+                latest,
+                alive: _,
+                ..
+            } = state;
+            let _ = recorder.stop();
+            drop(recorder);
+            *latest.lock() = None;
+            if let Some(pump) = pump {
+                let _ = pump.join();
+            }
         }
     }
 
@@ -311,6 +355,13 @@ impl CaptureCache {
             })
             .collect();
         Ok(())
+    }
+}
+
+impl Drop for CaptureCache {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        self.stop_recorder();
     }
 }
 
@@ -551,9 +602,11 @@ fn resize_rgba(rgba: &RgbaImage, target_width: u32, target_height: u32) -> Optio
 /// JPEG-encodes an image at its current size without any resizing.
 ///
 /// Encoding goes through libjpeg-turbo (via `mozjpeg`) with its SIMD 4:2:0
-/// paths. The pure-Rust encoder in the `image` crate was the hottest spot in
-/// the capture pipeline (tens of milliseconds per 1600×900 frame) and forced
-/// the adaptive quality logic to degrade more often than necessary.
+/// paths. MozJPEG's default trellis/scan optimization is aimed at archival
+/// compression and cost 100–160 ms per 1080p frame on the reference host;
+/// the libjpeg-v6 fast profile keeps q92 output visually equivalent while
+/// bringing the same frame down to roughly 10 ms. This is the live remote
+/// desktop path, so encoder latency matters more than a few percent of size.
 pub fn encode_raw_jpeg(pixels: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     let (width, height) = (pixels.width() as usize, pixels.height() as usize);
     if width == 0 || height == 0 {
@@ -561,6 +614,9 @@ pub fn encode_raw_jpeg(pixels: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     }
     let mut data = Vec::new();
     let mut encoder = Compress::new(ColorSpace::JCS_EXT_RGBA);
+    encoder.set_fastest_defaults();
+    encoder.set_optimize_coding(false);
+    encoder.set_optimize_scans(false);
     encoder.set_size(width, height);
     encoder.set_quality(f32::from(quality.clamp(1, 95)));
     let mut started = encoder
@@ -829,6 +885,70 @@ mod tests {
             encode_ms / rounds,
             dirty_ms / rounds
         );
+    }
+
+    #[test]
+    #[ignore = "manual micro-benchmark for JPEG encoder choices"]
+    fn benchmark_jpeg_encoders() {
+        use std::time::Instant;
+        fn mozjpeg_fast(pixels: &RgbaImage, quality: u8) -> Vec<u8> {
+            let mut data = Vec::new();
+            let mut encoder = Compress::new(ColorSpace::JCS_EXT_RGBA);
+            encoder.set_fastest_defaults();
+            encoder.set_optimize_coding(false);
+            encoder.set_optimize_scans(false);
+            encoder.set_size(pixels.width() as usize, pixels.height() as usize);
+            encoder.set_quality(f32::from(quality.clamp(1, 95)));
+            let mut started = encoder.start_compress(&mut data).unwrap();
+            started.write_scanlines(pixels.as_raw()).unwrap();
+            started.finish().unwrap();
+            data
+        }
+        let mut image = RgbaImage::from_pixel(1920, 1080, Rgba([120, 80, 40, 255]));
+        for y in (0..1080).step_by(5) {
+            for x in (0..1920).step_by(5) {
+                image.put_pixel(x, y, Rgba([(x % 256) as u8, (y % 256) as u8, 200, 255]));
+            }
+        }
+        for quality in [72, 82, 92] {
+            let rounds = 5;
+            let mut mozjpeg_ms = 0_u128;
+            let mut mozjpeg_fast_ms = 0_u128;
+            let mut image_ms = 0_u128;
+            for _ in 0..rounds {
+                let started = Instant::now();
+                let _ = encode_raw_jpeg(&image, quality).unwrap();
+                mozjpeg_ms += started.elapsed().as_millis();
+
+                let started = Instant::now();
+                let _ = mozjpeg_fast(&image, quality);
+                mozjpeg_fast_ms += started.elapsed().as_millis();
+
+                let started = Instant::now();
+                let rgb = image::RgbImage::from_fn(image.width(), image.height(), |x, y| {
+                    let pixel = image.get_pixel(x, y);
+                    image::Rgb([pixel[0], pixel[1], pixel[2]])
+                });
+                let mut jpeg = Vec::new();
+                let mut encoder =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality);
+                encoder
+                    .encode(
+                        rgb.as_raw(),
+                        rgb.width(),
+                        rgb.height(),
+                        image::ExtendedColorType::Rgb8,
+                    )
+                    .unwrap();
+                image_ms += started.elapsed().as_millis();
+            }
+            println!(
+                "1920x1080 q{quality}: mozjpeg {} ms/iter; mozjpeg-fast {} ms/iter; image/zune {} ms/iter",
+                mozjpeg_ms / rounds,
+                mozjpeg_fast_ms / rounds,
+                image_ms / rounds
+            );
+        }
     }
 
     #[test]

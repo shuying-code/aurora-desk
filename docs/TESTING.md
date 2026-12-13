@@ -289,10 +289,10 @@ cargo run -p aurora-relay --release --offline
 
 ```powershell
 cargo run -p aurora-p2p --bin aurora-p2p-probe --release --offline -- `
-  --server 127.0.0.1:18766 --code ABC-DEF-GHJ --role host --timeout 10
+  --server 127.0.0.1:18766 --code 123456789 --role host --timeout 10
 
 cargo run -p aurora-p2p --bin aurora-p2p-probe --release --offline -- `
-  --server 127.0.0.1:18766 --code ABC-DEF-GHJ --role controller --timeout 10
+  --server 127.0.0.1:18766 --code 123456789 --role controller --timeout 10
 ```
 
 预期两端都输出：
@@ -338,13 +338,13 @@ cargo run -p aurora-relay --release --offline
 
 # 终端 3：host（密码用 --password-file 或 --password-stdin，避免命令行泄漏）
 cargo run -p aurora-host --release --offline -- `
-  --relay ws://127.0.0.1:18765 --code ABC-DEF-GHJ --password-file <密码文件> `
+  --relay ws://127.0.0.1:18765 --code 123456789 --password-file <密码文件> `
   --p2p 127.0.0.1:18766 --fps 30
 
 # 终端 4：smoke
 $env:AURORA_PASSWORD = '<配对密码>'
 cargo run -p aurora-client --bin aurora-smoke --release --offline -- `
-  --relay ws://127.0.0.1:18765 --code ABC-DEF-GHJ --password $env:AURORA_PASSWORD `
+  --relay ws://127.0.0.1:18765 --code 123456789 --password $env:AURORA_PASSWORD `
   --p2p 127.0.0.1:18766 --require-p2p `
   --timeout 60 --output E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-data-frame-2026-12-04.png
 ```
@@ -388,7 +388,7 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-data-frame-
 Chromium/Edge 1280×900：uptime 1 分 37 秒 → 1 分 40 秒，service=aurora-desk-relay，protocol=v3
 Firefox 161.0.1 390×844：uptime 1 分 39 秒 → 1 分 42 秒，service=aurora-desk-relay，protocol=v3
 两个独立 Edge 实例同时打开：均显示 2 / 512 rooms、2 / 2 host/controller、P2P 已启用
-无 console error，无 ABC-DEF-GHJ 房间码泄漏
+无 console error，无 123456789 房间码泄漏
 ```
 
 证据文件：
@@ -477,11 +477,11 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-admin-instance2
 
 ```powershell
 # host
-aurora-host --relay ws://127.0.0.1:19765 --code ABC-DEF-GHJ --password-file <密码文件> `
+aurora-host --relay ws://127.0.0.1:19765 --code 123456789 --password-file <密码文件> `
   --receive-dir <receive目录> --share-dir <share目录>
 
 # controller
-aurora-smoke --relay ws://127.0.0.1:19765 --code ABC-DEF-GHJ --password <密码> `
+aurora-smoke --relay ws://127.0.0.1:19765 --code 123456789 --password <密码> `
   --upload <upload-src.bin> --download <共享文件名> --download-dir <download目录> --timeout 90
 ```
 

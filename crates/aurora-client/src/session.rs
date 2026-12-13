@@ -230,6 +230,7 @@ pub enum ControllerEvent {
     Notice(NoticeLevel, String),
     SecureDesktop {
         active: bool,
+        interactive: bool,
         reason: String,
     },
     ClipboardText(String),
@@ -1557,9 +1558,16 @@ async fn connected_loop(
                     HostMessage::Notice { level, text } => {
                         let _ = events.try_send(ControllerEvent::Notice(level, text));
                     }
-                    HostMessage::SecureDesktop { active, reason } => {
-                        let _ = events
-                            .try_send(ControllerEvent::SecureDesktop { active, reason });
+                    HostMessage::SecureDesktop {
+                        active,
+                        interactive,
+                        reason,
+                    } => {
+                        let _ = events.try_send(ControllerEvent::SecureDesktop {
+                            active,
+                            interactive,
+                            reason,
+                        });
                     }
                     HostMessage::ClipboardText { text } => {
                         if config.allow_clipboard && aurora_clipboard::is_syncable(&text) {

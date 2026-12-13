@@ -241,8 +241,12 @@ async fn run() -> Result<(), String> {
             ControllerEvent::Notice(level, text) => {
                 println!("notice {level:?}: {text}");
             }
-            ControllerEvent::SecureDesktop { active, reason } => {
-                println!("secure desktop active={active}: {reason}");
+            ControllerEvent::SecureDesktop {
+                active,
+                interactive,
+                reason,
+            } => {
+                println!("secure desktop active={active} interactive={interactive}: {reason}");
             }
             ControllerEvent::Latency(ms) => println!("latency {} ms", ms),
             ControllerEvent::ClipboardText(_) => {}

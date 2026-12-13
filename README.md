@@ -20,7 +20,7 @@ Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应�
 - `enigo` 在 Windows 上完成真实鼠标移动和 Shift 按下/抬起验证；不是只记录事件的测试后端。
 - 会话码只负责寻址；密码独立生成，自动密码 16 位、最低 12 位，拒绝纯数字和低多样性密码。
 - `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` 端到端加密；PSK 由密码和会话码经 Argon2id 派生，relay 不持有密码或 PSK。
-- 画面低延迟明文通道（仅原生客户端）：两端均为同版本原生客户端且通过 Hello/Welcome 协商后，屏幕画面（整帧与补丁、光标元数据）在中继与 P2P 数据面以 1 字节明文标记 + 明文载荷传输，省去每帧 Noise 加解密开销；键鼠、剪贴板、文件等控制数据仍全部走 Noise 端到端加密。浏览器客户端始终加密，被控端 `AURORA_SECURE_VIDEO=1` 可强制全链路加密。
+- 画面低延迟明文通道（仅原生客户端）：两端均为同版本原生客户端且通过 Hello/Welcome 协商后，普通屏幕画面（整帧与补丁、光标元数据）在中继与 P2P 数据面以 1 字节明文标记 + 明文载荷传输，省去每帧 Noise 加解密开销；键鼠、剪贴板、文件等控制数据仍全部走 Noise 端到端加密。Windows 锁屏/Winlogon 安全桌面帧是例外，始终逐块 Noise 密封并经 relay 发送，不进入明文视频或 P2P 明文路径。浏览器客户端始终加密，被控端 `AURORA_SECURE_VIDEO=1` 可强制全链路加密。
 - 文本剪贴板双向同步已接入（默认关闭，12 KiB 上限，独立阻塞线程）；图片剪贴板同步已实现（PNG、4096×4096 像素/4 MiB 上限，默认关闭）；文件剪贴板未实现。
 - 桌面客户端带系统托盘（显示/隐藏、开始/停止共享、重新生成会话码、彻底退出）与登录自启（`--hidden` 静默进入托盘）；`aurora-client host --record <DIR>` 可本地录屏（MJPEG + JSONL 索引）。
 - 密码失败在线锁定：host 按房间统计错误密码握手（10 分钟窗口 5/10/20 → 锁定 1/5/30 分钟），`AURORA_HOST_LOCKOUT=off` 可关闭。
@@ -243,10 +243,10 @@ cargo run -p aurora-p2p --bin aurora-p2p-server --release --offline
 
 ```powershell
 cargo run -p aurora-p2p --bin aurora-p2p-probe --release --offline -- `
-  --server 127.0.0.1:18766 --code ABC-DEF-GHJ --role host --timeout 10
+  --server 127.0.0.1:18766 --code 123456789 --role host --timeout 10
 
 cargo run -p aurora-p2p --bin aurora-p2p-probe --release --offline -- `
-  --server 127.0.0.1:18766 --code ABC-DEF-GHJ --role controller --timeout 10
+  --server 127.0.0.1:18766 --code 123456789 --role controller --timeout 10
 ```
 
 两端都应打印 `local=... observed=... peer=...` 和 `punch_ok source=...`。这只证明 rendezvous 与 UDP 打洞探测可用，不代表屏幕流已经走 P2P。relay 也可以同进程启动该服务：设置 `AURORA_P2P_BIND=0.0.0.0:8766` 后，`/health` 的 `p2p` 字段会显示房间与探测计数。
@@ -373,11 +373,15 @@ Windows 下 `aurora-client.exe` 按 GUI 子系统链接，双击启动不会再�
 | Linux X11 | 代码路径存在 | 代码路径存在 | 未实机验证 |
 | Linux Wayland | 需 portal 适配 | 通常受限 | portal 未实现，未实机验证 |
 
-Windows 上锁屏、UAC 安全桌面和受保护视频可能无法采集或注入；任务管理器
-等管理员窗口由被控端在程序启动时集中请求一次 UAC 授权，运行期间不再弹窗
-（可在设置中关闭）。被控端按 `Win+L` 后，主控端会显示“安全桌面”常驻提示，
-并停止向普通桌面发送键鼠事件，避免黑屏下误操作；远程解锁锁屏需要另行安装
-以 LocalSystem 运行的安全桌面服务，当前发行版不包含该服务。
+Windows 上的任务管理器等管理员窗口由被控端在程序启动时集中请求一次 UAC
+授权，运行期间不再弹窗（可在设置中关闭）。同一次授权还会把随客户端分发的
+`aurora-secure-service.exe` 安装到 `%ProgramFiles%\Aurora Desk`，注册为
+LocalSystem 自动启动服务，用于在 `Win+L` 锁屏后采集 Winlogon 安全桌面并
+转发真实键鼠输入；被控端开启远程键鼠时，主控端可直接输入锁屏密码解锁。
+UAC 安全桌面仍不开放远程键鼠，避免自动点击权限提示。UAC 安全桌面和受保护
+视频的采集仍取决于 Windows 版本与内容保护策略。服务需要管理员权限安装，
+可用 `aurora-secure-service.exe --uninstall` 卸载。该锁屏路径需在目标
+Windows 版本上完成真实 `Win+L` 验收，不能仅以同机回环截图替代。
 坐标语义是“采集帧内归一化 0..1”，host 再映射到 DPI 缩放后的逻辑桌面坐标；
 不要描述为物理像素。详见 [PLATFORM.md](docs/PLATFORM.md)。
 
