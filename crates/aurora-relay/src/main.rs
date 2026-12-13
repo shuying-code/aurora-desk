@@ -44,12 +44,12 @@ const P2P_PORT_DEFAULT: u16 = aurora_proto::DEFAULT_PORT;
 /// limit is 65,535 bytes including the 16-byte AEAD tag.
 const MAX_PAYLOAD_BYTES: usize = MAX_WIRE_PAYLOAD + 16;
 // Keep relay buffering bounded so a slow client cannot accumulate hundreds of
-// encrypted frame chunks in memory. A short queue (~0.8s of video at 20 fps
-// worst-case, never exceeding 16 x ~65 KiB per peer) absorbs transient TCP
-// stalls as brief, recoverable latency instead of relay-forced frame drops;
-// beyond this limit the sender's socket stops being read, so backpressure
-// still applies instead of queueing seconds of stale screen data.
-const OUTBOUND_QUEUE: usize = 16;
+// encrypted frame chunks in memory. The writer drains the queue continuously,
+// so this only needs to absorb transient TCP stalls; a larger bounded queue
+// gives those brief stalls more headroom. Once full, the sender's socket stops
+// being read and TCP backpressure takes over instead of dropping part of a
+// frame or queueing stale screen data indefinitely.
+const OUTBOUND_QUEUE: usize = 32;
 const JOIN_ATTEMPTS_WINDOW: Duration = Duration::from_secs(60);
 const JOIN_ATTEMPTS_LIMIT: usize = 10;
 // Per-source-IP abuse controls. A single public NAT can legitimately host a
@@ -1509,30 +1509,16 @@ async fn forward_to_peer(
     let Some(target) = target_peer(state, code, role, peer_id) else {
         return Ok(());
     };
-    // Payloads this large carry screen video: when the target peer's bounded
-    // outbound queue is full the pixels in them are already stale, so they are
-    // dropped with a short breather instead of stalling the sender. That
-    // couples the relay's bounded queue to host-side adaptive quality instead
-    // of a five-second stall that ends in a session disconnect.
-    let video = match &message {
-        PeerOutbound::Payload(data) => data.len() >= 16 * 1024,
-        PeerOutbound::Json(RelayServerMessage::Payload { data }) => data.len() >= 16 * 1024,
-        PeerOutbound::Json(_) => false,
-    };
-    let grace = if video {
-        Duration::from_millis(200)
-    } else {
-        Duration::from_secs(5)
-    };
-    match tokio::time::timeout(grace, target.tx.send(message)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => return Err(anyhow::anyhow!("target peer left the room")),
-        Err(_) if video => {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-        Err(_) => return Err(anyhow::anyhow!("target peer outbound queue stalled")),
-    }
-    Ok(())
+    // A frame spans multiple independent payloads. Dropping one queued payload
+    // would corrupt the whole frame and make the controller request another
+    // keyframe, so video must only ever suffer ordered backpressure. The
+    // per-connection writer still bounds each socket write and closes the
+    // queue if the peer stops reading entirely.
+    target
+        .tx
+        .send(message)
+        .await
+        .map_err(|_| anyhow::anyhow!("target peer left the room"))
 }
 
 fn target_peer(state: &AppState, code: &str, role: Role, id: u64) -> Option<PeerHandle> {
@@ -2308,6 +2294,51 @@ mod tests {
         observer.await.unwrap();
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_peer_backpressures_instead_of_dropping_frame_chunks() {
+        let state = AppState::new(2);
+        let ip = "127.0.0.1".parse().unwrap();
+        let (host_tx, _host_rx) = mpsc::channel(8);
+        let (controller_tx, mut controller_rx) = mpsc::channel(1);
+        let (code, host) = create_room(&state, "123-456-789", &host_tx, ip).unwrap();
+        let (_, _controller) = join_room(&state, "123-456-789", &controller_tx, ip).unwrap();
+
+        let producer = tokio::spawn(async move {
+            for marker in 0_u8..3 {
+                forward_to_peer(
+                    &state,
+                    &code,
+                    host.id,
+                    Role::Host,
+                    PeerOutbound::Payload(Bytes::from(vec![marker; 50 * 1024])),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !producer.is_finished(),
+            "relay must wait for queue space instead of dropping a chunk"
+        );
+
+        for marker in 0_u8..3 {
+            let message = tokio::time::timeout(Duration::from_secs(2), controller_rx.recv())
+                .await
+                .expect("slow peer should eventually receive every chunk")
+                .expect("controller queue closed");
+            let PeerOutbound::Payload(data) = message else {
+                panic!("expected a forwarded video payload");
+            };
+            assert_eq!(data.len(), 50 * 1024);
+            assert!(
+                data.iter().all(|byte| *byte == marker),
+                "chunks arrived out of order or one was dropped"
+            );
+        }
+        producer.await.unwrap();
     }
 
     async fn spawn_http_server(state: AppState) -> (SocketAddr, tokio::task::JoinHandle<()>) {

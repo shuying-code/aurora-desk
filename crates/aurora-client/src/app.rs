@@ -188,22 +188,23 @@ fn blit_rgba(
 /// 从一次事件排空批次里选最终要上屏的帧序列。
 ///
 /// 中继与 P2P 两条路径的到达顺序不保证，关键帧重建整块画布、局部帧
-/// 只补一个区域：返回"最新关键帧 → 其后的最新局部帧"两个槽位，序号
-/// 不大于关键帧的局部帧内容已被覆盖，不再上屏。
+/// 只补一个区域：以最新关键帧为基准，保留其后的全部局部帧并按序号
+/// 排序。任一局部帧都不能丢，否则对应区域会一直保留陈旧像素直到下次
+/// 关键帧。序号不大于关键帧的局部帧内容已被覆盖，不再上屏。
 fn select_batch_frames(
     best_full: Option<RemoteFrame>,
-    newest_partial: Option<RemoteFrame>,
+    mut partials: Vec<RemoteFrame>,
 ) -> Vec<RemoteFrame> {
-    let mut pending = Vec::with_capacity(2);
     let base_seq = best_full.as_ref().map(|frame| frame.seq);
+    partials.retain(|frame| base_seq.is_none_or(|seq| frame.seq > seq));
+    partials.sort_by_key(|frame| frame.seq);
+    partials.dedup_by_key(|frame| frame.seq);
+
+    let mut pending = Vec::with_capacity(partials.len() + usize::from(best_full.is_some()));
     if let Some(frame) = best_full {
         pending.push(frame);
     }
-    if let Some(frame) = newest_partial {
-        if base_seq.is_none_or(|seq| frame.seq > seq) {
-            pending.push(frame);
-        }
-    }
+    pending.extend(partials);
     pending
 }
 
@@ -668,10 +669,10 @@ impl AuroraApp {
     fn drain_events(&mut self, ctx: &egui::Context) {
         // 一个处理批次可能同时包含关键帧和局部帧（两条传输路径到达
         // 顺序不保证）。关键帧重建整块画布，局部帧只更新一个区域：
-        // 两者分槽保留——先上最新关键帧，再在其上叠加更新的局部帧，
-        // 否则被丢弃的局部帧区域会一直缺块到下一次关键帧。
+        // 先选最新关键帧，再按序叠加其后的全部局部帧；漏掉任何一个
+        // 局部帧都会让对应区域一直缺块到下一次关键帧。
         let mut best_full: Option<RemoteFrame> = None;
-        let mut newest_partial: Option<RemoteFrame> = None;
+        let mut partials = Vec::new();
         let mut notices = Vec::new();
         let mut clipboard_notice = None;
         let mut events = Vec::new();
@@ -685,7 +686,7 @@ impl AuroraApp {
                 ControllerEvent::Status(status) => {
                     if status.session_id() != self.status.session_id() {
                         best_full = None;
-                        newest_partial = None;
+                        partials.clear();
                         self.background_runtime.clear_frame();
                     }
                     if matches!(
@@ -719,16 +720,14 @@ impl AuroraApp {
                             {
                                 best_full = Some(frame);
                             }
-                        } else if newest_partial
-                            .as_ref()
-                            .is_none_or(|current| frame.seq > current.seq)
-                        {
-                            newest_partial = Some(frame);
+                        } else {
+                            partials.push(frame);
                         }
                     }
                 }
                 ControllerEvent::Cursor(cursor) => {
                     self.remote.cursor = Some(cursor);
+                    ctx.request_repaint();
                 }
                 ControllerEvent::CursorShape(shape) => {
                     self.remote.cursor_shape_req = None;
@@ -748,6 +747,7 @@ impl AuroraApp {
                             );
                         }
                     }
+                    ctx.request_repaint();
                 }
                 ControllerEvent::PlainVideoEnabled => {}
                 ControllerEvent::Latency(ms) => {
@@ -874,8 +874,9 @@ impl AuroraApp {
         if let Some(text) = clipboard_notice {
             self.push_notice(text, theme::text_mid());
         }
-        for (batch_index, mut frame) in
-            select_batch_frames(best_full, newest_partial).into_iter().enumerate()
+        for (batch_index, mut frame) in select_batch_frames(best_full, partials)
+            .into_iter()
+            .enumerate()
         {
             if crate::session::accepts_frame(self.remote.last_seq, frame.seq) {
                 self.remote.last_seq = frame.seq;
@@ -6116,30 +6117,57 @@ mod tests {
     }
 
     #[test]
-    fn batch_selection_keeps_keyframe_and_newer_patch() {
-        // 关键帧后的更新局部帧必须叠加，不能只留关键帧。
-        let picked = select_batch_frames(Some(frame(10, false)), Some(frame(12, true)));
-        assert_eq!(picked.len(), 2);
-        assert_eq!((picked[0].seq, picked[0].is_full()), (10, true));
-        assert_eq!((picked[1].seq, picked[1].is_full()), (12, false));
+    fn batch_selection_keeps_keyframe_and_all_newer_patches_in_order() {
+        // 关键帧后的每个局部帧都必须叠加，不能只留最后一个。
+        let picked = select_batch_frames(
+            Some(frame(10, false)),
+            vec![frame(13, true), frame(11, true), frame(12, true)],
+        );
+        assert_eq!(
+            picked
+                .iter()
+                .map(|frame| (frame.seq, frame.is_full()))
+                .collect::<Vec<_>>(),
+            vec![(10, true), (11, false), (12, false), (13, false)]
+        );
     }
 
     #[test]
-    fn batch_selection_drops_patch_older_than_keyframe() {
-        let picked = select_batch_frames(Some(frame(10, false)), Some(frame(9, true)));
-        assert_eq!(picked.len(), 1);
-        assert_eq!(picked[0].seq, 10);
+    fn batch_selection_drops_patches_older_than_keyframe() {
+        let picked = select_batch_frames(
+            Some(frame(10, false)),
+            vec![frame(12, true), frame(9, true), frame(11, true)],
+        );
+        assert_eq!(
+            picked.iter().map(|frame| frame.seq).collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
     }
 
     #[test]
-    fn batch_selection_without_keyframe_keeps_newest_patch() {
-        let picked = select_batch_frames(None, Some(frame(7, true)));
-        assert_eq!(picked.len(), 1);
-        assert_eq!(picked[0].seq, 7);
+    fn batch_selection_without_keyframe_keeps_every_patch_in_order() {
+        let picked =
+            select_batch_frames(None, vec![frame(7, true), frame(5, true), frame(6, true)]);
+        assert_eq!(
+            picked.iter().map(|frame| frame.seq).collect::<Vec<_>>(),
+            vec![5, 6, 7]
+        );
+    }
+
+    #[test]
+    fn batch_selection_deduplicates_patches_from_both_paths() {
+        let picked = select_batch_frames(
+            Some(frame(10, false)),
+            vec![frame(12, true), frame(11, true), frame(12, true)],
+        );
+        assert_eq!(
+            picked.iter().map(|frame| frame.seq).collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
     }
 
     #[test]
     fn batch_selection_empty_batch_is_empty() {
-        assert!(select_batch_frames(None, None).is_empty());
+        assert!(select_batch_frames(None, Vec::new()).is_empty());
     }
 }

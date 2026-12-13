@@ -71,6 +71,10 @@ const HOST_CONTROL_QUEUE: usize = 32;
 /// Lower bound between input-driven immediate captures. Busier streams are
 /// rate-limited to this cadence so a hundred-Hz mouse cannot pin a full core.
 const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(8);
+/// Cursor metadata is tiny and independent of screen encoding. Sampling it at
+/// display cadence keeps pointer motion smooth even when a busy relay lowers
+/// the effective video frame rate.
+const CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
 /// A full keyframe is emitted at least once every this many partial updates
 /// so a controller canvas always converges even after a dropped patch.
 const KEYFRAME_MAX_PARTIALS: u32 = 24;
@@ -976,7 +980,7 @@ async fn stream_loop(
         crate::cursor::CursorShapeData,
     >::new()));
     let capture_initial = state.target.monitor.id;
-    let (pending_tx, pending_rx) = latest::channel::<PendingEncode>();
+    let (pending_tx, pending_rx) = mpsc::channel::<PendingEncode>(1);
     let encode_tx = capture_tx.clone();
     let capture_shapes = shapes.clone();
     let capture_task = tokio::task::spawn_blocking(move || {
@@ -1855,12 +1859,15 @@ enum CaptureWake {
     Keyframe,
     Settings,
     Codec,
+    Cursor,
 }
 
 /// Capture stage: grabs monitor pixels on the target frame cadence and hands
-/// changed frames to the encode stage. A busy encoder is bypassed by
-/// replacing the pending frame, so the encoder always runs on the newest
-/// pixels and capture latency never compounds with encode latency.
+/// changed frames to the encode stage. The one-slot encode queue applies
+/// backpressure instead of replacing a queued job: while the encoder is busy,
+/// capture ticks are skipped without advancing the diff baseline. Every dirty
+/// region is therefore included in the next encoded patch, preserving canvas
+/// correctness without escalating each drop into a full-frame encode.
 ///
 /// Pixel-identical captures skip the downscale and the tile diff entirely.
 /// Changed frames are downscaled once to the delivery size and diffed on a
@@ -1875,7 +1882,7 @@ fn capture_stage(
     mut nudge: watch::Receiver<()>,
     mut force_full: watch::Receiver<()>,
     events: mpsc::Sender<CaptureEvent>,
-    pending: latest::Sender<PendingEncode>,
+    pending: mpsc::Sender<PendingEncode>,
     overlay_cursor: bool,
     cursor_meta: bool,
     shapes: Arc<parking_lot::Mutex<HashMap<u64, crate::cursor::CursorShapeData>>>,
@@ -1896,8 +1903,9 @@ fn capture_stage(
     let mut monitor_id = initial_monitor_id;
     let mut partials_since_full: u32 = 0;
     let mut idle_ticks: u32 = 0;
-    let mut encode_drop: bool = false;
+    let mut deferred_full = false;
     let mut next_slot = Some(tokio::time::Instant::now());
+    let mut next_cursor = cursor_meta.then(|| tokio::time::Instant::now() + CURSOR_SAMPLE_INTERVAL);
     loop {
         let wake = runtime.block_on(async {
             tokio::select! {
@@ -1907,6 +1915,12 @@ fn capture_stage(
                 changed = force_full.changed() => changed.ok().map(|()| CaptureWake::Keyframe),
                 changed = nudge.changed() => changed.ok().map(|()| CaptureWake::Input),
                 _ = events.closed() => return None,
+                _ = async {
+                    match next_cursor {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => Some(CaptureWake::Cursor),
                 _ = async {
                     match next_slot {
                         Some(at) => tokio::time::sleep_until(at).await,
@@ -1936,7 +1950,37 @@ fn capture_stage(
         // 零视频流量，只付出采样与周期差分的 CPU 开销。
         let paced = interval;
         let tick_start = tokio::time::Instant::now();
-        next_slot = Some(tick_start + paced);
+        if !matches!(wake, CaptureWake::Cursor) {
+            next_slot = Some(tick_start + paced);
+        }
+        if cursor_meta {
+            next_cursor = Some(tokio::time::Instant::now() + CURSOR_SAMPLE_INTERVAL);
+        }
+        if matches!(wake, CaptureWake::Cursor) {
+            if let Some((origin_x, origin_y)) = source.origin(monitor_id) {
+                if let Some(cursor) = crate::cursor::sample(origin_x, origin_y, &mut cursor_cache) {
+                    emit_cursor_update(
+                        &events,
+                        &shapes,
+                        monitor_id,
+                        cursor,
+                        &mut last_shape_hash,
+                        &mut last_cursor,
+                    );
+                }
+            }
+            continue;
+        }
+        let pending_permit = match pending.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                if matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec) {
+                    deferred_full = true;
+                }
+                continue;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return,
+        };
         let started = Instant::now();
         let captured =
             shared_capture.sample(&mut source, &mut cursor_cache, monitor_id, overlay_cursor);
@@ -1950,30 +1994,19 @@ fn capture_stage(
         };
         if cursor_meta {
             if let Some(cursor) = cursor {
-                let hash = cursor.hash();
-                if last_shape_hash != Some(hash) {
-                    if let Some(shape) = crate::cursor::render(&cursor) {
-                        shapes.lock().insert(shape.hash, shape.clone());
-                        let _ = events.try_send(CaptureEvent::CursorShape(shape));
-                    }
-                    last_shape_hash = Some(hash);
-                }
-                let position = (cursor.x, cursor.y, cursor.visible, hash);
-                if last_cursor != Some(position) {
-                    let _ = events.try_send(CaptureEvent::Cursor(CursorPosUpdate {
-                        monitor_id,
-                        x: cursor.x,
-                        y: cursor.y,
-                        visible: cursor.visible,
-                        hash,
-                    }));
-                    last_cursor = Some(position);
-                }
+                emit_cursor_update(
+                    &events,
+                    &shapes,
+                    monitor_id,
+                    cursor,
+                    &mut last_shape_hash,
+                    &mut last_cursor,
+                );
             }
         }
         // 只有编码切换与监控器切换需要整帧重同步；帧率档位调整不再触发。
         let keyframe_requested = partials_since_full >= KEYFRAME_MAX_PARTIALS
-            || encode_drop
+            || deferred_full
             || matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec);
         let full_width = sample.pixels.width();
         let full_height = sample.pixels.height();
@@ -1990,11 +2023,7 @@ fn capture_stage(
             && idle_ticks > 0
             && idle_ticks % IDLE_DIFF_EVERY_N != 0
             && matches!(wake, CaptureWake::Timer);
-        let previous = if skip_diff {
-            prev_raw.as_ref().cloned()
-        } else {
-            prev_raw.replace(sample.clone())
-        };
+        let previous = prev_raw.as_ref().cloned();
         // A full-resolution tile diff doubles as the idle-screen check: when no
         // tile differs the frame is skipped before any downscale. When only a
         // small region changed, only that region is downscaled and encoded, so
@@ -2050,13 +2079,7 @@ fn capture_stage(
                 }
             }
         };
-        // Any fresh full frame satisfies a pending resync debt, whether or
-        // not a newer partial displaces it in the single-slot queue: if it
-        // is displaced, the replacement cycle re-arms the debt below.
-        if rect.is_none() {
-            encode_drop = false;
-        }
-        match pending.replace(PendingEncode {
+        pending_permit.send(PendingEncode {
             monitor_id,
             timestamp_ms: sample.timestamp_ms,
             pixels: delivery.clone(),
@@ -2064,17 +2087,9 @@ fn capture_stage(
             quality: quality.clone(),
             capture_ms,
             rect,
-        }) {
-            Ok(replaced) => {
-                if replaced {
-                    // The encoder never saw the job this slot just displaced;
-                    // controller canvas and host diff baseline diverge until
-                    // the next full keyframe.
-                    encode_drop = true;
-                }
-            }
-            Err(_) => return,
-        }
+        });
+        prev_raw = Some(sample);
+        deferred_full = false;
         prev_delivery_size = Some((delivery_width, delivery_height));
         partials_since_full = if rect.is_some() {
             partials_since_full.saturating_add(1)
@@ -2090,12 +2105,44 @@ fn capture_stage(
     }
 }
 
-/// Encode stage: JPEG-encodes the newest pending capture and pushes it into
+fn emit_cursor_update(
+    events: &mpsc::Sender<CaptureEvent>,
+    shapes: &parking_lot::Mutex<HashMap<u64, crate::cursor::CursorShapeData>>,
+    monitor_id: u32,
+    cursor: crate::cursor::CursorSample,
+    last_shape_hash: &mut Option<u64>,
+    last_cursor: &mut Option<(i32, i32, bool, u64)>,
+) {
+    let hash = cursor.hash();
+    if *last_shape_hash != Some(hash) {
+        if let Some(shape) = crate::cursor::render(&cursor) {
+            shapes.lock().insert(shape.hash, shape.clone());
+            let _ = events.try_send(CaptureEvent::CursorShape(shape));
+        }
+        *last_shape_hash = Some(hash);
+    }
+    let position = (cursor.x, cursor.y, cursor.visible, hash);
+    if *last_cursor != Some(position)
+        && events
+            .try_send(CaptureEvent::Cursor(CursorPosUpdate {
+                monitor_id,
+                x: cursor.x,
+                y: cursor.y,
+                visible: cursor.visible,
+                hash,
+            }))
+            .is_ok()
+    {
+        *last_cursor = Some(position);
+    }
+}
+
+/// Encode stage: JPEG-encodes the next pending capture and pushes it into
 /// the session loop while honoring its backpressure permit. The capture stage
 /// already cropped partial updates to their rectangle, so the encoder only
 /// ever compresses the pixels the controller is missing.
 fn encode_stage(
-    mut pending: latest::Receiver<PendingEncode>,
+    mut pending: mpsc::Receiver<PendingEncode>,
     events: mpsc::Sender<CaptureEvent>,
     codec: &watch::Sender<Codec>,
     gpu: &video::GpuEncoders,

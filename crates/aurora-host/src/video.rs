@@ -142,6 +142,10 @@ const BANDWIDTH_WINDOW: Duration = Duration::from_secs(2);
 const CHANGE_STEP: Duration = Duration::from_millis(500);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_LEVEL: u8 = 3;
+/// Adaptation may temporarily go below the UI's 30 fps minimum. Keeping the
+/// floor at 30 makes a 30 fps preference impossible to reduce, so congestion
+/// cannot recover at all.
+const MIN_ADAPTIVE_FPS: u32 = 15;
 
 pub(crate) struct AdaptiveVideo {
     level: u8,
@@ -264,8 +268,7 @@ impl AdaptiveVideo {
         QualityUpdate {
             quality,
             max_width: width.max(preferred.max_width.min(480)),
-            // 帧率下限固定 30：即使在压力降级期间也不低于用户可选范围。
-            target_fps: fps.max(30) as u8,
+            target_fps: fps.max(MIN_ADAPTIVE_FPS) as u8,
             monitor_id: preferred.monitor_id,
         }
     }
@@ -477,6 +480,23 @@ mod tests {
         assert!(reduced.max_width < preferred.max_width);
         assert!(reduced.quality < preferred.quality);
         assert!(reduced.target_fps < preferred.target_fps);
+    }
+
+    #[test]
+    fn thirty_fps_preference_can_reduce_below_the_ui_minimum() {
+        let start = Instant::now();
+        let mut video = AdaptiveVideo::new(start);
+        let preferred = QualityUpdate {
+            quality: 92,
+            max_width: 3840,
+            target_fps: 30,
+            monitor_id: None,
+        };
+        assert!(!video.observe_bandwidth(true, start + Duration::from_secs(1)));
+        assert!(video.observe_bandwidth(true, start + Duration::from_millis(1500)));
+        let reduced = video.settings(&preferred);
+        assert!(reduced.target_fps < preferred.target_fps);
+        assert!(reduced.target_fps >= MIN_ADAPTIVE_FPS as u8);
     }
 
     #[test]
