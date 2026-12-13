@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, time::Duration};
 
-use clap::Parser;
 use aurora_proto::Role;
+use clap::Parser;
 
 /// Dispatch the `aurora-desk host ...` subcommand.
 pub fn run_host(args: Vec<String>) {
@@ -43,10 +43,12 @@ pub fn run_probe(args: Vec<String>) {
     let mut timeout = Duration::from_secs(15);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        let mut value = |name: &str| args.next().unwrap_or_else(|| {
-            eprintln!("{name} 缺少参数值");
-            std::process::exit(1);
-        });
+        let mut value = |name: &str| {
+            args.next().unwrap_or_else(|| {
+                eprintln!("{name} 缺少参数值");
+                std::process::exit(1);
+            })
+        };
         match arg.as_str() {
             "--server" => server = Some(value("--server")),
             "--code" => code = Some(value("--code")),
