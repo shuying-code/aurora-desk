@@ -42,7 +42,7 @@ use aurora_proto::{
 use bytes::Bytes;
 use capture::{
     delivery_size, downscale_region, encode_raw_jpeg, host_info, map_rect_to_delivery,
-    map_to_screen, CaptureCache, CaptureTarget, SharedCapture,
+    map_to_screen, CaptureCache, CaptureTarget, CapturedPixels, SharedCapture,
 };
 use dirty::{changed_region, rect_is_worth_encoding};
 use futures_util::{SinkExt, StreamExt};
@@ -1166,11 +1166,14 @@ async fn stream_loop(
                         // Sparse partial updates are normal on a quiet desktop.
                         // Congestion is only credible when a complete batch
                         // actually spent too long in the transport writer.
-                        let delivery_slow = produce_probe
-                            && link
-                                .delivery_stats
-                                .lock()
-                                .slow(Instant::now(), u32::from(effective.target_fps.max(1)));
+                        let delivery_slow = {
+                            let mut stats = link.delivery_stats.lock();
+                            let slow = stats.take_slow(
+                                Instant::now(),
+                                u32::from(effective.target_fps.max(1)),
+                            );
+                            produce_probe && slow
+                        };
                         let pressure =
                             video.observe_pressure(replaced, produce_slow, delivery_slow, now);
                         let recovered = if produce_probe {
@@ -1913,7 +1916,7 @@ fn capture_stage(
     let mut cursor_cache = crate::cursor::CursorGeometryCache::default();
     let mut last_shape_hash: Option<u64> = None;
     let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
-    let mut prev_raw = None;
+    let mut prev_raw: Option<Arc<CapturedPixels>> = None;
     let mut prev_delivery_size: Option<(u32, u32)> = None;
     let mut monitor_id = initial_monitor_id;
     let mut partials_since_full: u32 = 0;
@@ -2041,6 +2044,12 @@ fn capture_stage(
             .is_none_or(|(width, height)| width != delivery_width || height != delivery_height);
         let full_frame = codec == Codec::H264 || keyframe_requested || canvas_changed;
         let produce_probe = !keyframe_requested && !canvas_changed;
+        let pixels_unchanged = prev_raw
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(&previous.pixels, &sample.pixels));
+        if codec == Codec::H264 && pixels_unchanged && !keyframe_requested && !canvas_changed {
+            continue;
+        }
         // Idle-screen cadence: once a tick produced no change, re-diff only
         // every IDLE_DIFF_EVERY_N-th timer tick. The previous reference is
         // not advanced on skipped ticks, so motion during a skipped tick is
@@ -2058,7 +2067,7 @@ fn capture_stage(
             None
         } else {
             match previous.as_ref() {
-                Some(previous) if !Arc::ptr_eq(previous, &sample) => {
+                Some(previous) if !Arc::ptr_eq(&previous.pixels, &sample.pixels) => {
                     changed_region(Some(&previous.pixels), &sample.pixels)
                 }
                 _ => None,
@@ -2601,18 +2610,28 @@ struct HostLink {
 /// from the same thread that produces frames, avoiding a second task.
 #[derive(Default)]
 struct DeliveryStats {
+    sequence: u64,
+    consumed_sequence: u64,
     last: Option<(Instant, u64)>,
 }
 
 impl DeliveryStats {
     fn record(&mut self, elapsed: Duration) {
+        self.sequence = self.sequence.wrapping_add(1);
         self.last = Some((
             Instant::now(),
             elapsed.as_millis().min(u64::MAX as u128) as u64,
         ));
     }
 
-    fn slow(&self, now: Instant, frames_per_second: u32) -> bool {
+    /// Consume each completed batch at most once. Keeping a slow sample alive
+    /// for the whole freshness window let one relay stall lower several
+    /// adaptive levels in a row.
+    fn take_slow(&mut self, now: Instant, frames_per_second: u32) -> bool {
+        if self.sequence == self.consumed_sequence {
+            return false;
+        }
+        self.consumed_sequence = self.sequence;
         let Some((written_at, elapsed_ms)) = self.last else {
             return false;
         };
@@ -3023,18 +3042,23 @@ mod tests {
     }
 
     #[test]
-    fn delivery_stats_only_flag_recent_batches_that_miss_the_frame_budget() {
+    fn delivery_stats_consume_each_batch_once_and_ignore_stale_samples() {
         let mut stats = DeliveryStats::default();
         let now = Instant::now();
-        assert!(!stats.slow(now, 60));
+        assert!(!stats.take_slow(now, 60));
 
         stats.record(Duration::from_millis(11));
-        assert!(!stats.slow(Instant::now(), 60));
+        assert!(!stats.take_slow(Instant::now(), 60));
+        // The same completed batch must not depress the adaptive level again.
+        assert!(!stats.take_slow(Instant::now(), 60));
 
         stats.record(Duration::from_millis(12));
-        assert!(stats.slow(Instant::now(), 60));
+        assert!(stats.take_slow(Instant::now(), 60));
+        assert!(!stats.take_slow(Instant::now(), 60));
 
-        assert!(!stats.slow(Instant::now() + Duration::from_secs(3), 60));
+        let slow = Instant::now();
+        stats.record(Duration::from_millis(12));
+        assert!(!stats.take_slow(slow + Duration::from_secs(3), 60));
     }
 
     #[test]
