@@ -141,8 +141,8 @@ xattr -dr com.apple.quarantine aurora-client-macos-universal  # 未公证产物�
 ad-hoc 签名可让 macOS 的屏幕录制/辅助功能授权稳定绑定到应用）；客户端包只含这一个
 可执行文件，headless 被控端用 `Aurora Desk.app/Contents/MacOS/aurora-client host ...`，
 P2P 诊断用同目录下的 `aurora-client probe ...`；`aurora-relay` 在服务端包。
-首次运行 host 需在「系统设置 → 隐私与安全性」授予屏幕录制与
-辅助功能，授权后重启应用。未用 Developer ID 签名未公证，替代分发的安装体验不可承诺。
+首次启动会集中请求「屏幕录制」与「辅助功能」权限，授权后重启应用；
+运行期间不会再次请求这两项授权。未用 Developer ID 签名未公证，替代分发的安装体验不可承诺。
 
 ### Linux
 

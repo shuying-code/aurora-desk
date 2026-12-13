@@ -37,7 +37,7 @@ pub(crate) fn become_dpi_aware() {}
 
 /// Windows 下判断当前进程是否以提升的管理员令牌运行。管理员权限的输入
 /// 注入可以作用于任务管理器等受 UIPI 保护的窗口；普通权限进程需要借助
-/// [`crate::elevated`] 里按需提权的子进程。
+/// [`crate::elevated`] 里在启动阶段预热的提权子进程。
 #[cfg(windows)]
 pub(crate) fn is_elevated() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -68,28 +68,16 @@ pub(crate) fn is_elevated() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn check_host_access(allow_input: bool) -> Result<()> {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGPreflightScreenCaptureAccess() -> bool;
-        fn CGRequestScreenCaptureAccess() -> bool;
-    }
-    #[link(name = "ApplicationServices", kind = "framework")]
-    extern "C" {
-        fn AXIsProcessTrusted() -> bool;
-    }
+pub(crate) fn request_startup_access(screen_capture: bool, input_control: bool) {
+    macos_access::request(screen_capture, input_control);
+}
 
-    // These APIs query the calling process. Requesting access lets macOS show
-    // its system prompt when the user starts sharing.
-    if !unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
-        anyhow::bail!("请在「系统设置 → 隐私与安全性 → 屏幕录制」授权，然后重启 Aurora Desk");
-    }
-    if allow_input && !unsafe { AXIsProcessTrusted() } {
-        anyhow::bail!(
-            "请在「系统设置 → 隐私与安全性 → 辅助功能」授权，或关闭「允许远程键鼠」仅共享屏幕"
-        );
-    }
-    Ok(())
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn request_startup_access(_screen_capture: bool, _input_control: bool) {}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn check_host_access(allow_input: bool) -> Result<()> {
+    macos_access::check(allow_input)
 }
 
 #[cfg(target_os = "linux")]
@@ -109,4 +97,82 @@ pub(crate) fn check_host_access(allow_input: bool) -> Result<()> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn check_host_access(_allow_input: bool) -> Result<()> {
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+mod macos_access {
+    use anyhow::Result;
+    use core_foundation_sys::base::{kCFAllocatorDefault, CFRelease, CFTypeRef};
+    use core_foundation_sys::dictionary::{
+        kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks, CFDictionaryCreate,
+        CFDictionaryRef,
+    };
+    use core_foundation_sys::number::kCFBooleanTrue;
+    use core_foundation_sys::string::CFStringRef;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+        fn CGRequestScreenCaptureAccess() -> bool;
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        static kAXTrustedCheckOptionPrompt: CFStringRef;
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    }
+
+    pub(super) fn request(screen_capture: bool, input_control: bool) {
+        if screen_capture {
+            if unsafe { CGPreflightScreenCaptureAccess() } {
+                log::info!("macOS screen recording permission already granted");
+            } else {
+                let granted = unsafe { CGRequestScreenCaptureAccess() };
+                log::info!("requested macOS screen recording permission (granted={granted})");
+            }
+        }
+        if input_control {
+            if unsafe { AXIsProcessTrusted() } {
+                log::info!("macOS accessibility permission already granted");
+            } else {
+                // `WithOptions` with the prompt flag is what asks macOS to
+                // show the accessibility consent dialog instead of only
+                // reporting the current trust state.
+                let trusted = unsafe { request_accessibility() };
+                log::info!("requested macOS accessibility permission (trusted={trusted})");
+            }
+        }
+    }
+
+    pub(super) fn check(allow_input: bool) -> Result<()> {
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            anyhow::bail!("请在「系统设置 → 隐私与安全性 → 屏幕录制」授权，然后重启 Aurora Desk");
+        }
+        if allow_input && !unsafe { AXIsProcessTrusted() } {
+            anyhow::bail!(
+                "请在「系统设置 → 隐私与安全性 → 辅助功能」授权，然后重启 Aurora Desk"
+            );
+        }
+        Ok(())
+    }
+
+    unsafe fn request_accessibility() -> bool {
+        let key: CFTypeRef = kAXTrustedCheckOptionPrompt as CFTypeRef;
+        let value: CFTypeRef = kCFBooleanTrue as CFTypeRef;
+        let options = CFDictionaryCreate(
+            kCFAllocatorDefault,
+            &key,
+            &value,
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        if options.is_null() {
+            return false;
+        }
+        let trusted = AXIsProcessTrustedWithOptions(options);
+        CFRelease(options as CFTypeRef);
+        trusted
+    }
 }

@@ -128,7 +128,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
 - TURN/中继回退、跨公网 NAT 穿透验收（基础 STUN Binding 已兼容，不等于完整 STUN/TURN 服务）。
 - P2P 的跨公网真实 NAT/弱网验收；本机回环不能代表公网直连成功，对称 NAT 没有 TURN 时只能回退 relay。
 - relay 侧按来源 IP 的密码失败计数（relay 看不见握手结果）；host 侧已实现按房间的密码失败锁定。
-- macOS 屏幕录制/辅助功能授权的自动引导；Linux Wayland portal 适配。
+- macOS 权限被拒后的一键跳转与状态面板；Linux Wayland portal 适配。
 - 安装包、代码签名、公证、自动更新。
 
 ## 最近验证
@@ -210,6 +210,7 @@ relay 负责房间配对和密文转发，不参与 Noise 握手。controller �
 
 - Windows 10/11 桌面会话；当前实机为 Windows 11 `10.0.26200`。
 - Rust 清单最低版本为 `1.89`；本次验证使用 `rustc 1.97.1`。
+- Windows GUI 默认使用 `wgpu` 的 D3D12 后端，避免旧 AMD OpenGL 驱动（`atio6axx.dll`）闪退；如遇兼容问题，可设置 `AURORA_RENDERER=glow` 临时回退到 OpenGL。
 - relay 默认监听 `0.0.0.0:8765`，局域网内客户端只需填写服务端 IP；经 TLS 反向代理暴露到公网时，把 `AURORA_BIND` 改为 `127.0.0.1:8765` 并使用 `wss://`。
 - 项目目录不要保留 `target`。F 盘空间紧张时，把构建目录放到其它盘：
 
@@ -368,12 +369,13 @@ Windows 下 `aurora-client.exe` 按 GUI 子系统链接，双击启动不会再�
 | 平台 | 采集 | 注入 | 当前验证状态 |
 | --- | --- | --- | --- |
 | Windows 10/11 | `xcap` | `enigo` | 唯一完成真实采集/注入/GUI 回环验证的平台 |
-| macOS | 需「屏幕录制」授权 | 需「辅助功能」授权 | 未实机验证 |
+| macOS | 启动时请求「屏幕录制」授权 | 启动时请求「辅助功能」授权 | 未实机验证 |
 | Linux X11 | 代码路径存在 | 代码路径存在 | 未实机验证 |
 | Linux Wayland | 需 portal 适配 | 通常受限 | portal 未实现，未实机验证 |
 
 Windows 上锁屏、UAC 安全桌面和受保护视频可能无法采集或注入；任务管理器
-等管理员窗口由被控端按需弹出 UAC 授权后即可远程控制（可在设置中关闭）。
+等管理员窗口由被控端在程序启动时集中请求一次 UAC 授权，运行期间不再弹窗
+（可在设置中关闭）。
 坐标语义是“采集帧内归一化 0..1”，host 再映射到 DPI 缩放后的逻辑桌面坐标；
 不要描述为物理像素。详见 [PLATFORM.md](docs/PLATFORM.md)。
 

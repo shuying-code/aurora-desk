@@ -22,12 +22,17 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("host") => cli::run_host(args[1..].to_vec()),
         Some("probe") => cli::run_probe(args[1..].to_vec()),
-        _ => {
-            if let Err(err) = run_gui() {
-                eprintln!("aurora-desk error: {err}");
+        _ => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_gui)) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                report_gui_failure(&format!("图形界面启动失败：{err}"));
                 std::process::exit(1);
             }
-        }
+            Err(_) => {
+                report_gui_failure("程序遇到未捕获异常并已终止。");
+                std::process::exit(1);
+            }
+        },
     }
 }
 
@@ -97,6 +102,8 @@ mod cli;
 fn run_gui() -> eframe::Result {
     // 桌面端日志统一落文件（位置见 `--log-file` / `AURORA_LOG_DIR`），不再依赖控制台。
     #[cfg(not(target_os = "android"))]
+    aurora_client::logging::install_panic_hook();
+    #[cfg(not(target_os = "android"))]
     if let Some(path) = aurora_client::logging::init() {
         log::info!("日志文件: {}", path.display());
     }
@@ -109,6 +116,7 @@ fn run_gui() -> eframe::Result {
     // hotkey and the browser UI's "召唤客户端" can still bring it up.
     let start_hidden = std::env::args().any(|arg| arg == "--hidden" || arg == "--background");
 
+    let renderer = desktop_renderer();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -116,6 +124,7 @@ fn run_gui() -> eframe::Result {
     let _guard = runtime.enter();
 
     let options = eframe::NativeOptions {
+        renderer,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Aurora Desk")
             .with_inner_size([1100.0, 700.0])
@@ -124,7 +133,9 @@ fn run_gui() -> eframe::Result {
             // 当前显示器尺寸再收紧一次（见 `fit_window_to_monitor`）。
             .with_min_inner_size([560.0, 420.0])
             .with_clamp_size_to_monitor_size(true)
-            .with_transparent(true)
+            // The D3D12 wgpu surface is opaque. The client paints its own
+            // background, so requesting alpha would only add a warning.
+            .with_transparent(matches!(renderer, eframe::Renderer::Glow))
             .with_app_id("aurora-desk"),
         ..Default::default()
     };
@@ -140,3 +151,73 @@ fn run_gui() -> eframe::Result {
         }),
     )
 }
+
+fn desktop_renderer() -> eframe::Renderer {
+    // The legacy AMD OpenGL driver (atio6axx.dll) has crashed inside WGL on
+    // some RX 580 systems. Default to D3D12 through wgpu and keep OpenGL only
+    // as an explicit compatibility escape hatch.
+    let renderer = match std::env::var("AURORA_RENDERER") {
+        Ok(value) if matches!(value.to_ascii_lowercase().as_str(), "glow" | "opengl") => {
+            log::warn!("使用 OpenGL 兼容渲染器（AURORA_RENDERER={value}）");
+            eframe::Renderer::Glow
+        }
+        _ => eframe::Renderer::Wgpu,
+    };
+    #[cfg(windows)]
+    if matches!(renderer, eframe::Renderer::Wgpu) && std::env::var_os("WGPU_BACKEND").is_none() {
+        // wgpu otherwise prefers Vulkan when more than one backend is
+        // available. D3D12 has the best transparent-surface support on
+        // Windows and never loads the crashing atio6axx OpenGL driver.
+        std::env::set_var("WGPU_BACKEND", "dx12");
+    }
+    #[cfg(windows)]
+    if matches!(renderer, eframe::Renderer::Wgpu) {
+        log::info!("GUI 渲染器: wgpu (D3D12)");
+    }
+    #[cfg(not(windows))]
+    if matches!(renderer, eframe::Renderer::Wgpu) {
+        log::info!("GUI 渲染器: wgpu");
+    }
+    renderer
+}
+
+#[cfg(not(target_os = "android"))]
+fn report_gui_failure(message: &str) {
+    let log = aurora_client::logging::resolve_log_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "<未配置>".into());
+    let crash = aurora_client::logging::crash_log_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "<未配置>".into());
+    let details = format!(
+        "{message}\n\n\
+         日志：{log}\n\
+         崩溃记录：{crash}\n\n\
+         若提示图形初始化失败，可尝试兼容渲染：\n\
+         set AURORA_RENDERER=glow\n\
+         然后重新启动 Aurora Desk。"
+    );
+    log::error!("{details}");
+    eprintln!("aurora-desk error: {message}");
+    show_error_dialog("Aurora Desk", &details);
+}
+
+#[cfg(windows)]
+fn show_error_dialog(title: &str, message: &str) {
+    use std::ptr;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let title: Vec<u16> = format!("{title}\0").encode_utf16().collect();
+    let message: Vec<u16> = format!("{message}\0").encode_utf16().collect();
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_dialog(_title: &str, _message: &str) {}

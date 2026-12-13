@@ -295,6 +295,8 @@ async fn main() -> anyhow::Result<()> {
             info!("administrator console authentication enabled");
         }
     }
+    // Bind every public listener before serving. Any OS firewall prompt for
+    // this process therefore happens during startup, not while sessions run.
     let p2p = start_p2p().await?;
     let state = AppState::with_p2p_and_admin(max_rooms, p2p, admin);
     spawn_janitor(state.clone());

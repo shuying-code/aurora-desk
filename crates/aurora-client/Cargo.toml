@@ -58,6 +58,7 @@ tracing = "0.1"
 winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
 
 [target.'cfg(windows)'.dependencies]
+wgpu = { version = "24.0", default-features = false, features = ["dx12", "wgsl"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

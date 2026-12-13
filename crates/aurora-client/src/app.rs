@@ -284,6 +284,14 @@ impl AuroraApp {
         start_hidden: bool,
     ) -> Self {
         let settings = Settings::load();
+        // Collect all OS grants before the host starts. Runtime reconnects and
+        // the first remote input must never open another consent dialog.
+        #[cfg(not(target_os = "android"))]
+        aurora_host::permissions::request_startup_permissions(
+            true,
+            settings.allow_input,
+            settings.allow_input && settings.elevate_input,
+        );
         let relay_setup_needed = settings.relay_url.trim().is_empty();
         theme::apply(&cc.egui_ctx, settings.ui_skin);
         let window_hwnd = theme::apply_window_material(cc, settings.ui_material, settings.ui_skin);
@@ -5175,8 +5183,8 @@ impl AuroraApp {
                             "控制管理员窗口（UAC 授权）",
                         ))
                         .on_hover_text(
-                            "主控端操作键鼠时弹出 UAC 授权，通过后可控制任务管理器等管理员窗口；\
-                             拒绝授权则保持普通权限",
+                            "程序启动时请求一次 UAC 授权，通过后可控制任务管理器等管理员窗口；\
+                             运行期间不再弹窗，拒绝授权则保持普通权限",
                         )
                         .changed()
                     {
@@ -5722,12 +5730,13 @@ fn platform_notes() -> Vec<&'static str> {
     if cfg!(target_os = "windows") {
         vec![
             "Windows 采集与注入通常无需额外授权",
+            "管理员输入助手在程序启动时请求一次 UAC",
             "UAC 安全桌面与锁屏界面不可远程注入",
         ]
     } else if cfg!(target_os = "macos") {
         vec![
-            "共享屏幕需要「屏幕录制」权限",
-            "开启远程键鼠还需要「辅助功能」权限",
+            "程序启动时统一请求「屏幕录制」与「辅助功能」权限",
+            "运行期间不会再次请求这两项授权；变更后请重启应用",
         ]
     } else {
         vec![

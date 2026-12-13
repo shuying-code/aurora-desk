@@ -21,14 +21,17 @@ pub struct InputInjector {
 }
 
 impl InputInjector {
-    /// `allow_admin` additionally permits (on Windows) the lazy launch of an
-    /// elevated input helper when the first remote input event arrives.
+    /// `allow_admin` attaches the UAC helper that was pre-started during
+    /// process startup. It never requests elevation from the runtime path.
     pub fn new(enabled: bool, allow_admin: bool) -> Result<Self> {
         crate::platform::become_dpi_aware();
         #[cfg(not(windows))]
         let _ = allow_admin;
         let enigo = Enigo::new(&Settings {
-            open_prompt_to_get_permissions: true,
+            // macOS consent was collected by `permissions` during startup.
+            // Setting this to false keeps input creation prompt-free even if
+            // a host session reconnects while the app is running.
+            open_prompt_to_get_permissions: false,
             ..Settings::default()
         })
         .map_err(|err| anyhow::anyhow!("无法初始化输入注入: {err:?}"))?;
@@ -39,7 +42,7 @@ impl InputInjector {
             buttons_down: [false; 3],
             #[cfg(windows)]
             admin: (enabled && allow_admin)
-                .then(crate::elevated::AdminBridge::new)
+                .then(crate::elevated::AdminBridge::existing)
                 .flatten(),
         })
     }

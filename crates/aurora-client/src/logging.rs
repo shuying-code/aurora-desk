@@ -14,9 +14,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 /// 日志文件名；`--log-dir` / `AURORA_LOG_DIR` 只改目录，文件名保持固定。
 pub const LOG_FILE_NAME: &str = "aurora-client.log";
+
+/// Panic reports are kept separately so they survive normal log rotation.
+pub const CRASH_LOG_FILE_NAME: &str = "aurora-client-crash.log";
 
 /// 单个日志文件的大小上限，超过后在下次启动时轮转。
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
@@ -42,6 +46,58 @@ pub fn init() -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// Installs a panic hook that appends the panic payload, location, thread and
+/// backtrace to [`CRASH_LOG_FILE_NAME`]. The normal logger is not used here
+/// because a panic may happen before logging is initialized or inside it.
+pub fn install_panic_hook() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(path) = crash_log_path() {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+                    let _ = file.write_all(panic_report(info).as_bytes());
+                    let _ = file.flush();
+                }
+            }
+            previous(info);
+        }));
+    });
+}
+
+/// Location of the crash-only log; follows the same directory overrides as
+/// the regular client log.
+pub fn crash_log_path() -> Option<PathBuf> {
+    let log = resolve_log_path()?;
+    Some(
+        log.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(CRASH_LOG_FILE_NAME),
+    )
+}
+
+fn panic_report(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let thread = std::thread::current();
+    let thread = thread.name().unwrap_or("<unnamed>");
+    let message = info
+        .payload()
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>");
+    let location = info
+        .location()
+        .map(|location| location.to_string())
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    format!(
+        "\n=== Aurora Desk panic ===\nthread: {thread}\nlocation: {location}\nmessage: {message}\nbacktrace:\n{}\n",
+        std::backtrace::Backtrace::force_capture()
+    )
 }
 
 /// 解析日志文件路径：命令行 > 环境变量 > 平台默认目录。

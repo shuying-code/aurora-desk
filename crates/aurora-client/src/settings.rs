@@ -89,8 +89,8 @@ pub struct Settings {
     pub target_fps: u8,
     pub auto_reconnect: bool,
     pub allow_input: bool,
-    /// Windows：远程控制时自动弹出 UAC 请求管理员权限，以获得对任务管理器
-    /// 等管理员窗口的键鼠控制（被控端已在管理员权限下运行时不重复提示）。
+    /// Windows：程序启动时请求一次 UAC，预启动管理员输入助手，以获得对
+    /// 任务管理器等管理员窗口的键鼠控制。运行期间不再重复请求。
     #[serde(default = "default_true")]
     pub elevate_input: bool,
     pub allow_clipboard_text: bool,

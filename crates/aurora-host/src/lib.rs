@@ -5,6 +5,7 @@ pub(crate) mod dirty;
 pub mod elevated;
 pub mod input;
 mod lockout;
+pub mod permissions;
 mod platform;
 mod record;
 mod video;
@@ -91,8 +92,8 @@ pub struct HostConfig {
     pub max_width: u32,
     pub target_fps: u8,
     pub allow_input: bool,
-    /// 允许被控端在普通权限下按需请求管理员权限（Windows UAC），以便远程
-    /// 键鼠能操作任务管理器等管理员窗口。`--no-elevate-input` 可关闭。
+    /// 允许被控端在程序启动时通过 Windows UAC 预启动提权输入助手，以便
+    /// 远程键鼠能操作任务管理器等管理员窗口。`--no-elevate-input` 可关闭。
     pub elevate_input: bool,
     pub allow_clipboard: bool,
     /// Optional directory for local MJPEG session recording. JPEG codec
@@ -231,6 +232,8 @@ impl HostSession {
 
     pub fn start_on(runtime: &tokio::runtime::Handle, config: HostConfig) -> Result<Self> {
         config.validate()?;
+        // Startup already asked for every grant. Reconnections only verify the
+        // current state here and must never open another OS consent dialog.
         platform::check_host_access(config.allow_input)?;
         let code = config.effective_code();
         let password = Zeroizing::new(config.effective_password());

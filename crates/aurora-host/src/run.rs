@@ -138,6 +138,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         print_gpu_report();
         return Ok(());
     }
+    // The standalone host (and `aurora-client host`) requests every OS grant
+    // at startup. Reconnects and later remote input only query the grants.
+    crate::permissions::request_startup_permissions(
+        true,
+        !args.no_input,
+        !args.no_input && !args.no_elevate_input,
+    );
     for gpu in aurora_video::gpus() {
         tracing::info!("GPU: {gpu}");
     }

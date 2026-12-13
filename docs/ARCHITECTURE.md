@@ -229,9 +229,10 @@ logical_h = monitor.height / scale_factor
 - 按键名通过受控映射表转换，不接受任意系统扫描码。
 - `--no-input`/`allow_input=false` 会跳过注入。
 - 注入错误只记录类别与坐标，不记录用户文本内容。
-- Windows 普通权限下收到首个远程输入事件时，host 会通过 UAC 拉起隐藏的
-  提权输入助手（`--input-helper-*` 回环握手后经 127.0.0.1 转发事件），用于
-  控制任务管理器等管理员窗口；`--no-elevate-input`/设置项可关闭。
+- Windows 普通权限下，host 在程序启动阶段通过 UAC 预启动隐藏的提权输入
+  助手（`--input-helper-*` 回环握手后经 127.0.0.1 转发事件），用于控制
+  任务管理器等管理员窗口。运行期间不会再次请求 UAC；
+  `--no-elevate-input`/设置项可关闭。
 
 真实回环验证：
 

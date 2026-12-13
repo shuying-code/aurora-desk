@@ -41,6 +41,7 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let handle = runtime.handle().clone();
 
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Aurora Desk")
             .with_app_id("aurora-desk"),

@@ -2,13 +2,15 @@
 //! windows.
 //!
 //! 任务管理器等以管理员权限运行的窗口受 UIPI 保护：普通权限进程注入的
-//! 键鼠事件会被丢弃。本模块在被控端以普通权限运行时，按需通过 UAC
-//! 拉起一个隐藏的提权子进程，并把远程输入事件经 127.0.0.1 回环转发给
-//! 它，由子进程执行 `SendInput` / `SetCursorPos`，从而恢复对管理员窗口
-//! 的控制。UAC 安全桌面与锁屏界面不在本文范围内。
+//! 键鼠事件会被丢弃。本模块在被控端以普通权限运行时，在程序启动阶段
+//! 通过 UAC 拉起一个隐藏的提权子进程，并把远程输入事件经 127.0.0.1
+//! 回环转发给它，由子进程执行 `SendInput` / `SetCursorPos`，从而恢复对
+//! 管理员窗口的控制。运行期间不会再请求 UAC。UAC 安全桌面与锁屏界面
+//! 不在本文范围内。
 
 use anyhow::{bail, Context, Result};
 use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -16,7 +18,7 @@ use std::{
     os::windows::ffi::OsStrExt,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -41,15 +43,13 @@ pub(crate) enum AdminEvent {
     Key(KeyEvent),
 }
 
-/// Owned by [`crate::input::InputInjector`]. Lazily starts the elevated
-/// helper on the first forwarded event and then queues every event to it.
+/// Process-wide handle to the elevated helper that was started during startup.
+#[derive(Clone)]
 pub(crate) struct AdminBridge {
-    state: State,
+    state: Arc<Mutex<State>>,
 }
 
 enum State {
-    /// UAC consent not requested yet.
-    Idle,
     /// The helper was launched; waiting for it to connect back and
     /// authenticate. Events keep being applied locally until then.
     Pending {
@@ -63,65 +63,92 @@ enum State {
     Disabled,
 }
 
-impl AdminBridge {
-    pub(crate) fn new() -> Option<Self> {
+enum ForwardAction {
+    Wait,
+    Send(mpsc::Sender<String>),
+    Disabled,
+}
+
+static ADMIN_BRIDGE: OnceLock<Option<AdminBridge>> = OnceLock::new();
+
+/// Requests UAC once while the process starts and keeps the helper alive for
+/// the rest of the process lifetime.
+///
+/// `ShellExecuteW("runas")` is intentionally kept on a worker thread so the
+/// startup path does not block while the user answers the prompt.
+pub(crate) fn request_startup() {
+    let _ = ADMIN_BRIDGE.get_or_init(|| -> Option<AdminBridge> {
         if crate::platform::is_elevated() {
             // 进程本身已提权，注入可直接作用于管理员窗口，无需子进程。
+            log::info!("管理员输入：当前进程已提权，无需 UAC");
             return None;
         }
-        Some(Self { state: State::Idle })
+        let (sender, ready, alive) = AdminBridge::start()?;
+        log::info!("已请求管理员权限：UAC 授权助手在程序启动阶段启动");
+        Some(AdminBridge {
+            state: Arc::new(Mutex::new(State::Pending {
+                sender,
+                ready,
+                alive,
+            })),
+        })
+    });
+}
+
+impl AdminBridge {
+    /// Returns the process-wide startup helper, never starting one itself.
+    pub(crate) fn existing() -> Option<Self> {
+        if crate::platform::is_elevated() {
+            return None;
+        }
+        ADMIN_BRIDGE.get().and_then(|bridge| bridge.clone())
     }
 
     /// Routes `event` to the elevated helper when one is available.
     ///
     /// Returns `true` when the event was consumed by the helper; the caller
     /// falls back to local injection on `false`.
-    pub(crate) fn forward(&mut self, event: &AdminEvent) -> bool {
-        loop {
-            match self.state {
-                State::Disabled => return false,
-                State::Ready { ref sender } => {
-                    let Ok(line) = serde_json::to_string(event) else {
-                        return false;
-                    };
-                    if sender.send(line).is_ok() {
-                        return true;
-                    }
-                    log::warn!("管理员输入助手已退出，恢复本进程直接注入");
-                    self.state = State::Disabled;
-                    return false;
-                }
+    pub(crate) fn forward(&self, event: &AdminEvent) -> bool {
+        let Ok(line) = serde_json::to_string(event) else {
+            return false;
+        };
+        let action = {
+            let mut state = self.state.lock();
+            match &*state {
+                State::Disabled => ForwardAction::Disabled,
+                State::Ready { sender } => ForwardAction::Send(sender.clone()),
                 State::Pending {
-                    ref sender,
-                    ref ready,
-                    ref alive,
+                    sender,
+                    ready,
+                    alive,
                 } => {
                     if !alive.load(Ordering::Acquire) {
                         log::warn!("管理员输入助手未能建立通道，恢复本进程直接注入");
-                        self.state = State::Disabled;
-                        return false;
+                        *state = State::Disabled;
+                        ForwardAction::Disabled
+                    } else if !ready.load(Ordering::Acquire) {
+                        // 启动阶段 UAC 尚未答复：本事件先由本进程注入。
+                        // 这里绝不重新发起授权，避免运行期再次弹窗。
+                        ForwardAction::Wait
+                    } else {
+                        let sender = sender.clone();
+                        *state = State::Ready {
+                            sender: sender.clone(),
+                        };
+                        ForwardAction::Send(sender)
                     }
-                    if !ready.load(Ordering::Acquire) {
-                        // UAC 尚未授权：本事件先由本进程注入，授权完成后的事件再走助手。
-                        return false;
-                    }
-                    self.state = State::Ready {
-                        sender: sender.clone(),
-                    };
                 }
-                State::Idle => {
-                    let Some((sender, ready, alive)) = Self::start() else {
-                        log::info!("管理员输入助手不可用，保持普通权限注入");
-                        self.state = State::Disabled;
-                        return false;
-                    };
-                    log::info!("已请求管理员权限：UAC 授权后即可控制任务管理器等管理员窗口");
-                    self.state = State::Pending {
-                        sender,
-                        ready,
-                        alive,
-                    };
+            }
+        };
+        match action {
+            ForwardAction::Wait | ForwardAction::Disabled => false,
+            ForwardAction::Send(sender) => {
+                if sender.send(line).is_ok() {
+                    return true;
                 }
+                log::warn!("管理员输入助手已退出，恢复本进程直接注入");
+                *self.state.lock() = State::Disabled;
+                false
             }
         }
     }
@@ -140,13 +167,14 @@ impl AdminBridge {
         std::thread::Builder::new()
             .name("aurora-admin-input".into())
             .spawn(move || {
+                let _guard = AliveGuard(alive_clone);
                 // ShellExecuteW("runas") 会阻塞到用户答复 UAC 弹窗，必须放在
-                // 后台线程，避免拖住主控端的整个输入/画面循环。
+                // 后台线程，避免拖住程序启动。
                 if let Err(error) = Self::launch_helper(port, &token) {
                     log::info!("管理员输入助手未启动: {error}");
                     return;
                 }
-                relay_writer(listener, token, receiver, ready_clone, alive_clone)
+                relay_writer(listener, token, receiver, ready_clone)
             })
             .ok()?;
         Some((sender, ready, alive))
@@ -203,9 +231,7 @@ fn relay_writer(
     token: String,
     receiver: mpsc::Receiver<String>,
     ready: Arc<AtomicBool>,
-    alive: Arc<AtomicBool>,
 ) {
-    let _guard = AliveGuard(alive);
     let Some(mut stream) = accept_with_timeout(&listener, UAC_CONSENT_TIMEOUT) else {
         log::warn!("等待管理员输入助手连接超时");
         return;

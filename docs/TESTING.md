@@ -679,6 +679,8 @@ cargo run -p aurora-relay --offline 2>&1 | Tee-Object -FilePath E:\Codex\2026-11
 ### GUI
 
 - [x] GUI 真实启动。
+- [x] Windows 默认使用 `wgpu` D3D12 后端；旧 AMD OpenGL 驱动 `atio6axx.dll` 崩溃路径不再加载，`AURORA_RENDERER=glow` 回退开关可用。
+- [x] 图形初始化失败会弹出日志路径与兼容回退提示；Rust panic 写入独立崩溃日志。
 - [x] 单应用三页与双模式入口。
 - [x] 被控页接真实 `HostSession`。
 - [x] 连接页/被控页截图，密码已遮罩。
