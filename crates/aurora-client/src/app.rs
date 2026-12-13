@@ -10,8 +10,8 @@ use aurora_proto::{
 };
 use bytes::Bytes;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText,
-    NumExt, Sense, Stroke, Vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, NumExt, Rect,
+    RichText, Sense, Stroke, Vec2,
 };
 use zeroize::Zeroize;
 
@@ -533,9 +533,7 @@ impl AuroraApp {
                 &mut keep,
                 RichText::new("长期不变").size(9.5).color(theme::text_low()),
             ))
-            .on_hover_text(
-                "勾选后会话码和密码保存在本机并保持不变，重新生成按钮将不可用",
-            );
+            .on_hover_text("勾选后会话码和密码保存在本机并保持不变，重新生成按钮将不可用");
         if response.changed() {
             self.set_keep_share_session(keep);
         }
@@ -759,8 +757,8 @@ impl AuroraApp {
                     while self.latency_samples.len() > 4 {
                         self.latency_samples.pop_front();
                     }
-                    let average: u32 =
-                        self.latency_samples.iter().sum::<u32>() / self.latency_samples.len() as u32;
+                    let average: u32 = self.latency_samples.iter().sum::<u32>()
+                        / self.latency_samples.len() as u32;
                     if average > 200 && self.settings.target_fps > 30 {
                         if !self.latency_fps_clamped {
                             self.latency_fps_clamped = true;
@@ -879,13 +877,24 @@ impl AuroraApp {
             .enumerate()
         {
             if crate::session::accepts_frame(self.remote.last_seq, frame.seq) {
+                let full = frame.is_full();
+                let canvas_size = [frame.frame_width as usize, frame.frame_height as usize];
+                let needs_base = self.remote.canvas_size != Some(canvas_size);
+                if !full
+                    && (needs_base
+                        || !crate::session::partial_frame_is_contiguous(
+                            self.remote.last_seq,
+                            frame.seq,
+                        ))
+                {
+                    // A missing partial leaves a stale region until a full
+                    // keyframe rebuilds the retained canvas.
+                    self.remote.resync_due = true;
+                }
                 self.remote.last_seq = frame.seq;
                 self.remote.displayed_monitor = Some(frame.monitor_id);
-                let canvas_size = [frame.frame_width as usize, frame.frame_height as usize];
                 self.remote.size = canvas_size;
                 self.remote.jpeg_bytes = frame.jpeg_bytes;
-                let full = frame.is_full();
-                let needs_base = self.remote.canvas_size != Some(canvas_size);
                 if full || !needs_base {
                     if full || needs_base {
                         // Take ownership of the freshly decoded buffer (pixels are
@@ -1699,7 +1708,10 @@ impl AuroraApp {
             }
             crate::tray::TrayAction::ShareStop => {
                 // 被控端始终运行，托盘停止操作无效
-                self.push_notice("被控端始终运行，关闭程序才会停止共享。".into(), theme::warning());
+                self.push_notice(
+                    "被控端始终运行，关闭程序才会停止共享。".into(),
+                    theme::warning(),
+                );
             }
             crate::tray::TrayAction::ShareRegenerate => {
                 // 共享始终运行，重新生成会话码
@@ -1728,10 +1740,12 @@ impl AuroraApp {
                     self.start_host();
                 }
             }
-            UiCommand::ShareStop =>
-            {
+            UiCommand::ShareStop => {
                 // 被控端始终运行，浏览器界面停止操作无效
-                self.push_notice("被控端始终运行，关闭程序才会停止共享。".into(), theme::warning());
+                self.push_notice(
+                    "被控端始终运行，关闭程序才会停止共享。".into(),
+                    theme::warning(),
+                );
             }
             UiCommand::ShareRegenerate => {
                 // 共享始终运行，重新生成会话码
@@ -2244,8 +2258,8 @@ impl AuroraApp {
                         self.relay_setup_needed = false;
                         self.relay_setup_error = None;
                         self.restart_relay_health();
-                       #[cfg(not(target_os = "android"))]
-                       self.start_host();
+                        #[cfg(not(target_os = "android"))]
+                        self.start_host();
                     }
                     Err(err) => {
                         self.relay_setup_error = Some(err);
@@ -2345,10 +2359,9 @@ impl AuroraApp {
                     self.relay_health_rx = None;
                     self.relay_health_attempt += 1;
                     self.relay_status = RelayStatus::Disconnected("中继检测任务异常".into());
-                    let delay = Duration::from_secs(
-                        2u64.saturating_pow(self.relay_health_attempt.min(4)),
-                    )
-                    .min(Duration::from_secs(30));
+                    let delay =
+                        Duration::from_secs(2u64.saturating_pow(self.relay_health_attempt.min(4)))
+                            .min(Duration::from_secs(30));
                     self.relay_health_retry_at = Some(Instant::now() + delay);
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
@@ -2357,9 +2370,7 @@ impl AuroraApp {
             }
         }
         // Schedule a check if it's time and we're not already checking
-        if self.relay_health_rx.is_none()
-            && !self.settings.relay_url.trim().is_empty()
-        {
+        if self.relay_health_rx.is_none() && !self.settings.relay_url.trim().is_empty() {
             let should_check = match self.relay_health_retry_at {
                 Some(retry_at) => Instant::now() >= retry_at,
                 None => {
@@ -2784,7 +2795,8 @@ impl AuroraApp {
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (color, text) = {
-                        let connected = matches!(self.host_status, Some(HostStatus::Connected { .. }));
+                        let connected =
+                            matches!(self.host_status, Some(HostStatus::Connected { .. }));
                         if connected {
                             (theme::success(), "正在被控")
                         } else {
@@ -2822,7 +2834,10 @@ impl AuroraApp {
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let (color, text) = {
-                                        let connected = matches!(self.host_status, Some(HostStatus::Connected { .. }));
+                                        let connected = matches!(
+                                            self.host_status,
+                                            Some(HostStatus::Connected { .. })
+                                        );
                                         if connected {
                                             (theme::success(), "正在被控")
                                         } else {
@@ -2854,8 +2869,7 @@ impl AuroraApp {
                             ui.add_space(6.0);
                             let groups = code_groups(&self.share_code);
                             let code_gap = 10.0;
-                            let block_w =
-                                ((ui.available_width() - code_gap * 2.0) / 3.0).max(80.0);
+                            let block_w = ((ui.available_width() - code_gap * 2.0) / 3.0).max(80.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = code_gap;
                                 for (index, group) in groups.iter().enumerate() {
@@ -2863,17 +2877,11 @@ impl AuroraApp {
                                         Vec2::new(block_w, 58.0),
                                         Sense::click(),
                                     );
-                                    if response
-                                        .on_hover_text("点击复制会话码与密码")
-                                        .clicked()
+                                    if response.on_hover_text("点击复制会话码与密码").clicked()
                                     {
                                         self.copy_share_pair(ui.ctx());
                                     }
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        12.0,
-                                            theme::input_fill(),
-                                    );
+                                    ui.painter().rect_filled(rect, 12.0, theme::input_fill());
                                     ui.painter().rect_stroke(
                                         rect,
                                         12.0,
@@ -2917,8 +2925,7 @@ impl AuroraApp {
                                     {
                                         self.show_share_password = !self.show_share_password;
                                     }
-                                    let masked =
-                                        self.mask_secrets || !self.show_share_password;
+                                    let masked = self.mask_secrets || !self.show_share_password;
                                     let display = if masked {
                                         "••••••••••••".to_string()
                                     } else {
@@ -2939,9 +2946,13 @@ impl AuroraApp {
                                 let primary_width = (available - button_gap) * 0.62;
                                 // 被控端始终运行，显示运行状态
                                 let status_label = match &self.host_status {
-                                    Some(HostStatus::Connected { peer }) => format!("主控端 {peer} 已连接"),
+                                    Some(HostStatus::Connected { peer }) => {
+                                        format!("主控端 {peer} 已连接")
+                                    }
                                     Some(HostStatus::Starting) => "被控端启动中…".into(),
-                                    Some(HostStatus::WaitingPeer { .. }) => "等待主控端连接…".into(),
+                                    Some(HostStatus::WaitingPeer { .. }) => {
+                                        "等待主控端连接…".into()
+                                    }
                                     _ => "被控端运行中".into(),
                                 };
                                 widgets::primary_button(
@@ -3208,7 +3219,8 @@ impl AuroraApp {
             }
             if busy {
                 ui.add_space(6.0);
-                if widgets::danger_button(ui, "退出连接", ui.available_width(), 34.0).clicked() {
+                if widgets::danger_button(ui, "退出连接", ui.available_width(), 34.0).clicked()
+                {
                     self.disconnect();
                 }
             }
@@ -3223,15 +3235,12 @@ impl AuroraApp {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                for (index, text) in ["端到端加密", "P2P 优先", "多显示器"].iter().enumerate() {
+                for (index, text) in ["端到端加密", "P2P 优先", "多显示器"].iter().enumerate()
+                {
                     if index > 0 {
-                        ui.label(
-                            RichText::new("·").size(9.0).color(theme::text_disabled()),
-                        );
+                        ui.label(RichText::new("·").size(9.0).color(theme::text_disabled()));
                     }
-                    ui.label(
-                        RichText::new(*text).size(9.0).color(theme::text_disabled()),
-                    );
+                    ui.label(RichText::new(*text).size(9.0).color(theme::text_disabled()));
                 }
             });
         });
@@ -3308,9 +3317,7 @@ impl AuroraApp {
             });
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("会话码").size(11.5).color(theme::text_mid()),
-                );
+                ui.label(RichText::new("会话码").size(11.5).color(theme::text_mid()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
                         .on_hover_text("复制会话码与密码")
@@ -3334,14 +3341,10 @@ impl AuroraApp {
                 for group in groups.iter() {
                     let (rect, response) =
                         ui.allocate_exact_size(Vec2::new(block_w, 54.0), Sense::click());
-                    if response
-                        .on_hover_text("点击复制会话码与密码")
-                        .clicked()
-                    {
+                    if response.on_hover_text("点击复制会话码与密码").clicked() {
                         self.copy_share_pair(ui.ctx());
                     }
-                    ui.painter()
-                        .rect_filled(rect, 12.0, theme::input_fill());
+                    ui.painter().rect_filled(rect, 12.0, theme::input_fill());
                     ui.painter().rect_stroke(
                         rect,
                         12.0,
@@ -4143,7 +4146,8 @@ impl AuroraApp {
                     ui.painter().circle_filled(rect.center(), 3.0, dot);
                     ui.label(RichText::new(text).size(10.0).color(theme::text_low()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::primary_button(ui, "保存设置", 130.0, 36.0, true).clicked() {
+                        if widgets::primary_button(ui, "保存设置", 130.0, 36.0, true).clicked()
+                        {
                             self.save_settings_now();
                             self.push_notice("设置已保存".into(), theme::success());
                         }
@@ -4468,7 +4472,10 @@ impl AuroraApp {
         if canvas.width() >= 620.0 {
             let hud_center_width = 120.0_f32;
             let hud_center = Rect::from_min_size(
-                egui::pos2(canvas.center().x - hud_center_width * 0.5, canvas.top() + 14.0),
+                egui::pos2(
+                    canvas.center().x - hud_center_width * 0.5,
+                    canvas.top() + 14.0,
+                ),
                 Vec2::new(hud_center_width, 52.0),
             );
             blocked_rects.push(hud_center);
@@ -5515,9 +5522,8 @@ impl eframe::App for AuroraApp {
             .show(ctx, |ui| {
                 // 小窗/小屏时连接与帮助页整体滚动；设置页自身带滚动区，
                 // 不套外层滚动，避免嵌套滚动冲突。
-                let scrollable = !remote_live
-                    && self.page != Page::Settings
-                    && ui.available_height() < 620.0;
+                let scrollable =
+                    !remote_live && self.page != Page::Settings && ui.available_height() < 620.0;
                 if scrollable {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])

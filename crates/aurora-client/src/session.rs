@@ -15,7 +15,7 @@ use aurora_clipboard::{ClipboardBridge, ClipboardEvent, ClipboardImage};
 use aurora_file::{
     FileOfferInfo, IncomingTransfer, OutgoingFile, TRANSFER_CHUNKS_PER_TICK, TRANSFER_TICK_INTERVAL,
 };
-use aurora_net::{latest, relay_preferences, IpFamily, RelayChoice, RelayEndpoint};
+use aurora_net::{relay_preferences, IpFamily, RelayChoice, RelayEndpoint};
 use aurora_p2p::{connect_controller, P2pDataStats};
 use aurora_proto::{
     decode_host, derive_p2p_session_id, encode_control, image_chunks, normalize_code, now_ms,
@@ -31,6 +31,8 @@ use crate::transport::{connect_relay_with_preference, join_room, RelayWire};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 32;
+const FRAME_EVENT_QUEUE: usize = 4;
+const FRAME_DECODE_QUEUE: usize = 4;
 const RECONNECT_BASE: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(20);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
@@ -354,7 +356,7 @@ pub struct ControllerSession {
 
 pub struct ControllerEvents {
     control: mpsc::Receiver<ControllerEvent>,
-    frames: latest::Receiver<RemoteFrame>,
+    frames: mpsc::Receiver<RemoteFrame>,
 }
 
 impl ControllerEvents {
@@ -381,7 +383,7 @@ impl ControllerEvents {
 
 #[derive(Clone)]
 struct FrameOutput {
-    tx: latest::Sender<RemoteFrame>,
+    tx: mpsc::Sender<RemoteFrame>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -397,7 +399,7 @@ impl ControllerSession {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE);
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
-        let (frame_tx, frame_rx) = latest::channel();
+        let (frame_tx, frame_rx) = mpsc::channel(FRAME_EVENT_QUEUE);
         let output = FrameOutput {
             tx: frame_tx,
             repaint: Arc::new(repaint),
@@ -439,6 +441,16 @@ impl Drop for ControllerSession {
 /// must forget the previous session's high-water mark before accepting frames.
 pub(crate) fn accepts_frame(last_seq: u64, seq: u64) -> bool {
     seq > last_seq
+}
+
+/// Whether a partial update can be applied to the retained canvas.
+///
+/// The first frame of a session has no baseline to compare against. After
+/// that, a partial patch must directly follow the last applied sequence;
+/// otherwise the missing patch has left a stale region behind and the caller
+/// should request a full keyframe.
+pub(crate) fn partial_frame_is_contiguous(last_seq: u64, seq: u64) -> bool {
+    last_seq == 0 || last_seq.checked_add(1) == Some(seq)
 }
 
 /// Opens one host payload. After the host sent `PlainVideoEnabled`, every
@@ -669,8 +681,7 @@ fn validate_welcome(
     if version != PROTOCOL_VERSION {
         return Err(format!(
             "协议版本不一致：被控端协议 v{}，当前客户端协议 v{}，请使用相同版本的 aurora-desk",
-            version,
-            PROTOCOL_VERSION
+            version, PROTOCOL_VERSION
         ));
     }
     if session_code != expected_code {
@@ -1033,13 +1044,15 @@ async fn connected_loop(
         .map_err(|err| Failure::Network(err.to_string()))?;
     }
 
-    let (decode_tx, decode_rx) = latest::channel();
+    let (decode_tx, decode_rx) = mpsc::channel(FRAME_DECODE_QUEUE);
     let (fallback_tx, mut fallback_rx) = tokio::sync::oneshot::channel();
+    let frame_output_lagged = Arc::new(AtomicBool::new(false));
     let mut decoder = tokio::task::JoinSet::new();
     decoder.spawn(run_frame_decoder(
         decode_rx,
         events.clone(),
         frames.clone(),
+        frame_output_lagged.clone(),
         session_id,
         NativeDecoder {
             ffmpeg,
@@ -1068,7 +1081,7 @@ async fn connected_loop(
     }
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut sweep = tokio::time::interval(Duration::from_secs(2));
+    let mut sweep = tokio::time::interval(Duration::from_millis(250));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
     p2p_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1409,17 +1422,16 @@ async fn connected_loop(
                     message @ (HostMessage::FrameChunk { .. } | HostMessage::FrameRect { .. }) => {
                         if let Some(frame) = accept_frame(&mut gate, &mut assembler, message)? {
                             p2p.relay_frames = p2p.relay_frames.saturating_add(1);
-                            if decode_tx.replace(FrameDecodeJob {
-                                frame,
-                                via_p2p: false,
-                                received_at: Instant::now(),
-                            })
-                            .unwrap_or(false)
-                            {
-                                // An assembled frame never reached the
-                                // decoder; the retained canvas no longer
-                                // matches the host diff baseline.
-                                resync_due = true;
+                            match decode_tx.try_send(FrameDecodeJob {
+                                    frame,
+                                    via_p2p: false,
+                                    received_at: Instant::now(),
+                                }) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => resync_due = true,
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    return Err(Failure::Network("画面解码任务已结束".into()));
+                                }
                             }
                         }
                         if gate.take_missed() {
@@ -1871,14 +1883,16 @@ async fn connected_loop(
                             {
                                 let seq = frame.seq;
                                 p2p.p2p_frames = p2p.p2p_frames.saturating_add(1);
-                                if decode_tx.replace(FrameDecodeJob {
-                                    frame,
-                                    via_p2p: true,
-                                    received_at: Instant::now(),
-                                })
-                                .unwrap_or(false)
-                                {
-                                    resync_due = true;
+                                match decode_tx.try_send(FrameDecodeJob {
+                                        frame,
+                                        via_p2p: true,
+                                        received_at: Instant::now(),
+                                    }) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => resync_due = true,
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        return Err(Failure::Network("画面解码任务已结束".into()));
+                                    }
                                 }
                                 // Acknowledge one complete frame instead of
                                 // every 60 KiB chunk. This cuts relay control
@@ -1989,6 +2003,9 @@ async fn connected_loop(
                     .map_err(|err| Failure::Network(err.to_string()))?;
             }
             _ = sweep.tick() => {
+                if frame_output_lagged.swap(false, Ordering::Relaxed) {
+                    resync_due = true;
+                }
                 let swept = assembler.sweep(now_ms(), FRAME_REASSEMBLY_TIMEOUT_MS);
                 if swept > 0 {
                     // Incomplete frames timed out; those pixels never reach
@@ -2263,7 +2280,7 @@ fn send_control<'a>(
 /// Result of decoding one frame job.
 enum DecodeOutcome {
     Frame(RemoteFrame),
-    /// The payload could not be decoded or was superseded.
+    /// The payload could not be decoded.
     Skipped,
     /// The blocking pool task itself failed; the decoder cannot continue.
     TaskFailed,
@@ -2296,156 +2313,41 @@ async fn decode_job(
     }
 }
 
-/// Typical per-frame interval between two host captures, derived from
-/// sequence numbers and capture timestamps.
-///
-/// Returns `None` when there is no previous frame or the sequence did not
-/// advance. Large sequence gaps and timestamp drifts are clamped so a
-/// reconnect or a stalled pipe cannot skew the cadence estimate.
-fn cadence_step(prev: Option<(u64, u64)>, seq: u64, ts: u64) -> Option<Duration> {
-    let (prev_seq, prev_ts) = prev?;
-    if seq <= prev_seq {
-        return None;
-    }
-    let delta_ts = ts.saturating_sub(prev_ts).min(2_500);
-    let delta_seq = (seq - prev_seq).min(4);
-    let step_ms = delta_ts / delta_seq;
-    Some(Duration::from_millis(step_ms.clamp(8, 200)))
-}
-
-/// How long a decoded frame should wait before being shown.
-///
-/// Frames that arrive later than the host cadence (`last_shown + interval`)
-/// or have no cadence baseline yet show immediately. Frames that arrive
-/// early are held so a network burst is replayed at a steady rate; the hold
-/// is capped so interactivity never suffers from unbounded scheduling.
-fn display_delay(
-    interval: Option<Duration>,
-    last_shown: Option<Instant>,
-    now: Instant,
-) -> Duration {
-    let (Some(interval), Some(last_shown)) = (interval, last_shown) else {
-        return Duration::ZERO;
-    };
-    let due = last_shown.checked_add(interval).unwrap_or(now);
-    let delay = due.saturating_duration_since(now);
-    let cap = interval.min(Duration::from_millis(8));
-    delay.min(cap)
-}
-
-/// Blends a newly observed cadence step into the running estimate.
-fn smooth_interval(
-    interval: Option<Duration>,
-    last_host: Option<(u64, u64)>,
-    seq: u64,
-    ts: u64,
-) -> Option<Duration> {
-    let step = cadence_step(last_host, seq, ts)?;
-    Some(interval.map_or(step, |old| old.mul_f32(0.75) + step.mul_f32(0.25)))
-}
-
 /// Publishes a decoded frame to the UI and asks for a repaint.
 ///
-/// Returns `false` when the frame output closed; the decoder must stop then.
-fn show_frame(frames: &FrameOutput, frame: RemoteFrame) -> bool {
-    if frames.tx.replace(frame).is_err() {
-        return false;
+/// A full UI queue drops this frame instead of blocking the decoder forever.
+/// The caller's resync flag then requests a keyframe to rebuild the canvas.
+/// Returns `false` only when the frame output closed.
+fn show_frame(frames: &FrameOutput, frame: RemoteFrame, lagged: &AtomicBool) -> bool {
+    match frames.tx.try_send(frame) {
+        Ok(()) => (frames.repaint)(),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            lagged.store(true, Ordering::Relaxed);
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => return false,
     }
-    (frames.repaint)();
     true
 }
 
-/// Decodes frames and delivers them at the host capture cadence.
-///
-/// Drawing frames back to back as soon as each one leaves the decoder makes
-/// bursty network delivery visibly stutter: a batch arrives together, is
-/// drawn in quick succession, then the display stalls until the next batch.
-/// Instead each decoded frame is held until `last_shown + interval` (bounded
-/// by [`display_delay`]); frames that arrive after their slot display
-/// immediately, and a newer frame always supersedes a held one.
+/// Decodes frames in arrival order and publishes every frame to the UI.
 async fn run_frame_decoder(
-    mut jobs: latest::Receiver<FrameDecodeJob>,
+    mut jobs: mpsc::Receiver<FrameDecodeJob>,
     events: mpsc::Sender<ControllerEvent>,
     frames: FrameOutput,
+    output_lagged: Arc<AtomicBool>,
     session_id: u64,
     decoder: NativeDecoder,
 ) {
     let decoder = Arc::new(std::sync::Mutex::new(decoder));
-    let mut interval: Option<Duration> = None;
-    let mut last_host: Option<(u64, u64)> = None;
-    let mut show_at: Option<Instant> = None;
-    let mut parked: Option<(RemoteFrame, tokio::time::Instant)> = None;
-    loop {
-        while parked.is_none() {
-            let job = match jobs.recv().await {
-                Some(job) => job,
-                None => return,
-            };
-            match decode_job(job, session_id, &events, &decoder).await {
-                DecodeOutcome::Frame(frame) => {
-                    interval = smooth_interval(interval, last_host, frame.seq, frame.timestamp_ms);
-                    last_host = Some((frame.seq, frame.timestamp_ms));
-                    let delay = if frame.codec == Codec::H264 || !frame.is_full() {
-                        Duration::ZERO
-                    } else {
-                        display_delay(interval, show_at, Instant::now())
-                    };
-                    if delay.is_zero() {
-                        if !show_frame(&frames, frame) {
-                            return;
-                        }
-                        show_at = Some(Instant::now());
-                    } else {
-                        parked = Some((frame, tokio::time::Instant::now() + delay));
-                    }
-                }
-                DecodeOutcome::Skipped => continue,
-                DecodeOutcome::TaskFailed => return,
-            }
-        }
-        let deadline = parked
-            .as_ref()
-            .map(|(_, deadline)| *deadline)
-            .expect("parked just established");
-        let sleep = tokio::time::sleep_until(deadline);
-        tokio::pin!(sleep);
-        tokio::select! {
-            biased;
-            newer = jobs.recv() => {
-                let Some(newer) = newer else { return; };
-                match decode_job(newer, session_id, &events, &decoder).await {
-                    DecodeOutcome::Frame(new_frame) => {
-                        interval =
-                            smooth_interval(interval, last_host, new_frame.seq, new_frame.timestamp_ms);
-                        last_host = Some((new_frame.seq, new_frame.timestamp_ms));
-                        let delay = if new_frame.codec == Codec::H264 || !new_frame.is_full() { Duration::ZERO }
-                            else { display_delay(interval, show_at, Instant::now()) };
-                        if delay.is_zero() {
-                            // A newer frame supersedes the held one; show it now.
-                            if !show_frame(&frames, new_frame) {
-                                return;
-                            }
-                            show_at = Some(Instant::now());
-                            parked = None;
-                        } else {
-                            let deadline = tokio::time::Instant::now() + delay;
-                            if let Some((held, held_at)) = parked.as_mut() {
-                                *held = new_frame;
-                                *held_at = deadline;
-                            }
-                        }
-                    }
-                    DecodeOutcome::Skipped => {}
-                    DecodeOutcome::TaskFailed => return,
-                }
-            }
-            _ = &mut sleep => {
-                let (frame, _) = parked.take().expect("parked while waiting");
-                if !show_frame(&frames, frame) {
+    while let Some(job) = jobs.recv().await {
+        match decode_job(job, session_id, &events, &decoder).await {
+            DecodeOutcome::Frame(frame) => {
+                if !show_frame(&frames, frame, &output_lagged) {
                     return;
                 }
-                show_at = Some(Instant::now());
             }
+            DecodeOutcome::Skipped => {}
+            DecodeOutcome::TaskFailed => return,
         }
     }
 }
@@ -2603,6 +2505,27 @@ impl MessageWire for RelayWire {
 mod tests {
     use super::*;
 
+    fn test_frame(seq: u64) -> RemoteFrame {
+        RemoteFrame {
+            session_id: 1,
+            seq,
+            timestamp_ms: seq,
+            monitor_id: 7,
+            frame_width: 1280,
+            frame_height: 720,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            rgba: vec![0; 64],
+            jpeg: Vec::new(),
+            received_at: Instant::now(),
+            codec: Codec::Jpeg,
+            jpeg_bytes: 0,
+            via_p2p: false,
+        }
+    }
+
     #[test]
     fn zune_decode_is_faithful_to_the_image_decoder() {
         let source = image::RgbaImage::from_fn(64, 48, |x, y| {
@@ -2625,24 +2548,7 @@ mod tests {
 
     #[test]
     fn remote_frame_classifies_full_payloads_and_partial_patches() {
-        let frame = RemoteFrame {
-            session_id: 1,
-            seq: 3,
-            timestamp_ms: 42,
-            monitor_id: 7,
-            frame_width: 1280,
-            frame_height: 720,
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 720,
-            rgba: vec![0; 64],
-            jpeg: Vec::new(),
-            received_at: Instant::now(),
-            codec: Codec::Jpeg,
-            jpeg_bytes: 0,
-            via_p2p: false,
-        };
+        let frame = test_frame(3);
         assert!(frame.is_full());
         let patch = RemoteFrame {
             x: 320,
@@ -2674,52 +2580,35 @@ mod tests {
     }
 
     #[test]
-    fn cadence_step_clamps_sequence_gaps_and_timestamp_drift() {
-        let prev = Some((10, 1_000));
-        assert_eq!(
-            cadence_step(prev, 11, 1_100),
-            Some(Duration::from_millis(100))
-        );
-        // Huge timestamp delta clamps to the cadence ceiling.
-        assert_eq!(
-            cadence_step(prev, 11, 60_000),
-            Some(Duration::from_millis(200))
-        );
-        // A large sequence gap amortizes the elapsed time over 4 slots.
-        assert_eq!(
-            cadence_step(prev, 14, 1_100),
-            Some(Duration::from_millis(25))
-        );
-        // Timestamps going backwards stay bounded to the floor.
-        assert_eq!(cadence_step(prev, 11, 900), Some(Duration::from_millis(8)));
-        // Duplicate or regressed sequence numbers carry no cadence signal.
-        assert_eq!(cadence_step(prev, 10, 1_200), None);
-        assert_eq!(cadence_step(prev, 9, 1_200), None);
-        assert_eq!(cadence_step(None, 11, 1_100), None);
+    fn partial_patches_require_an_exact_sequence_after_the_first_frame() {
+        assert!(partial_frame_is_contiguous(0, 7));
+        assert!(partial_frame_is_contiguous(7, 8));
+        assert!(!partial_frame_is_contiguous(7, 9));
+        assert!(!partial_frame_is_contiguous(7, 7));
+        assert!(!partial_frame_is_contiguous(u64::MAX, 0));
     }
 
-    #[test]
-    fn display_delay_shows_late_frames_immediately_and_caps_early_ones() {
-        let now = Instant::now();
-        let interval = Duration::from_millis(50);
-        // No baseline yet: show immediately.
-        assert_eq!(display_delay(None, None, now), Duration::ZERO);
-        assert_eq!(display_delay(Some(interval), None, now), Duration::ZERO);
-        // Exactly on the cadence slot: nothing to wait.
-        let due = now + interval;
-        assert!(display_delay(Some(interval), Some(now), due) <= Duration::from_millis(1));
-        // Early frames cannot spend more than 24 ms waiting for presentation.
-        let early = now.checked_sub(Duration::from_secs(10)).unwrap();
-        assert_eq!(
-            display_delay(Some(interval), Some(now), early),
-            Duration::from_millis(24)
-        );
-        // The same ceiling also applies to slow cadences.
-        let wide = Duration::from_millis(200);
-        assert_eq!(
-            display_delay(Some(wide), Some(now), early),
-            Duration::from_millis(24)
-        );
+    #[tokio::test]
+    async fn controller_events_preserve_every_queued_frame_in_order() {
+        let (control_tx, control_rx) = mpsc::channel(1);
+        drop(control_tx);
+        let (frame_tx, frame_rx) = mpsc::channel(FRAME_EVENT_QUEUE);
+        let mut events = ControllerEvents {
+            control: control_rx,
+            frames: frame_rx,
+        };
+
+        for seq in 1..=FRAME_EVENT_QUEUE as u64 {
+            frame_tx.send(test_frame(seq)).await.unwrap();
+        }
+        drop(frame_tx);
+        for seq in 1..=FRAME_EVENT_QUEUE as u64 {
+            let Some(ControllerEvent::Frame(frame)) = events.recv().await else {
+                panic!("frame event queue closed early");
+            };
+            assert_eq!(frame.seq, seq);
+        }
+        assert!(events.recv().await.is_none());
     }
 
     #[test]
@@ -2743,33 +2632,23 @@ mod tests {
 
     #[test]
     fn welcome_requires_matching_protocol_and_session_code() {
+        assert!(validate_welcome(
+            PROTOCOL_VERSION,
+            env!("CARGO_PKG_VERSION"),
+            "ABC-DEF-GHJ",
+            "ABC-DEF-GHJ"
+        )
+        .is_ok());
         assert!(
-            validate_welcome(
-                PROTOCOL_VERSION,
-                env!("CARGO_PKG_VERSION"),
-                "ABC-DEF-GHJ",
-                "ABC-DEF-GHJ"
-            )
-            .is_ok()
+            validate_welcome(PROTOCOL_VERSION + 1, "0.2.0", "ABC-DEF-GHJ", "ABC-DEF-GHJ").is_err()
         );
-        assert!(
-            validate_welcome(
-                PROTOCOL_VERSION + 1,
-                "0.2.0",
-                "ABC-DEF-GHJ",
-                "ABC-DEF-GHJ"
-            )
-            .is_err()
-        );
-        assert!(
-            validate_welcome(
-                PROTOCOL_VERSION,
-                env!("CARGO_PKG_VERSION"),
-                "ABC-DEF-GHK",
-                "ABC-DEF-GHJ"
-            )
-            .is_err()
-        );
+        assert!(validate_welcome(
+            PROTOCOL_VERSION,
+            env!("CARGO_PKG_VERSION"),
+            "ABC-DEF-GHK",
+            "ABC-DEF-GHJ"
+        )
+        .is_err());
     }
 
     #[test]

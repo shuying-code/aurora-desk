@@ -51,7 +51,7 @@ use lockout::Lockout;
 use parking_lot::Mutex;
 use rand::Rng;
 use record::Recorder;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
 use video::AdaptiveVideo;
@@ -75,9 +75,22 @@ const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(8);
 /// display cadence keeps pointer motion smooth even when a busy relay lowers
 /// the effective video frame rate.
 const CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
-/// A full keyframe is emitted at least once every this many partial updates
-/// so a controller canvas always converges even after a dropped patch.
-const KEYFRAME_MAX_PARTIALS: u32 = 24;
+/// A full keyframe is emitted at least once every this many partial updates.
+/// Ordered delivery below keeps patches intact, so periodic resyncs only
+/// protect against decoder loss or a peer joining mid-stream. A low threshold
+/// forced 4K JPEG sessions to encode an expensive full frame every few
+/// hundred milliseconds.
+const KEYFRAME_MAX_PARTIALS: u32 = 300;
+/// A frame whose encode time reaches this share of the frame budget is slow
+/// enough to lower the adaptive level.
+const ENCODE_SLOW_BUDGET: u64 = 700;
+/// Recovery needs substantially more headroom than the downgrade threshold.
+/// Together with the consecutive-fast requirement this keeps a resolution
+/// change from recovering into a level that immediately falls back again.
+const ENCODE_FAST_BUDGET: u64 = 300;
+/// A complete frame batch that takes this share of the frame budget to write
+/// is evidence of a slow transport, not a quiet desktop.
+const DELIVERY_SLOW_BUDGET: u64 = 700;
 /// Once a tick produced no change, the idle screen is re-diffed only every
 /// Nth timer tick. The previous reference is not advanced on skipped ticks,
 /// so motion during a skipped tick is still caught by the next executed
@@ -584,7 +597,9 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         let _ = send_host(
             &mut session,
             &mut wire,
-            &HostMessage::Bye { reason: msg.clone() },
+            &HostMessage::Bye {
+                reason: msg.clone(),
+            },
         )
         .await;
         bail!("{msg}");
@@ -763,10 +778,18 @@ struct CapturedFrame {
     codec: Codec,
     capture_ms: u64,
     encode_ms: u64,
+    /// Whether this encode time represents steady-state work. Initial frames,
+    /// keyframe resyncs and codec switches are one-off full-frame encodes and
+    /// must not drive the adaptive controller.
+    produce_probe: bool,
     /// `Some` marks a partial-region payload whose JPEG covers exactly the
     /// rectangle inside a `frame_width` x `frame_height` canvas. `None` is a
     /// full-frame payload.
     rect: Option<FrameRectInfo>,
+    /// Held until every chunk of this frame has been written to the selected
+    /// transport. Capture cannot produce the next frame before this releases,
+    /// so a slow link throttles the source instead of dropping patches.
+    delivery_permit: Option<OwnedSemaphorePermit>,
 }
 
 /// A captured frame handed from the capture stage to the encode stage.
@@ -780,6 +803,8 @@ struct PendingEncode {
     quality: QualityUpdate,
     capture_ms: u64,
     rect: Option<FrameRectInfo>,
+    produce_probe: bool,
+    delivery_permit: Option<OwnedSemaphorePermit>,
 }
 
 enum P2pHostEvent {
@@ -794,8 +819,14 @@ enum P2pHostEvent {
 }
 
 struct P2pSender {
-    tx: latest::Sender<Vec<HostMessage>>,
+    tx: latest::Sender<FrameBatch>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// One complete video frame, kept together with its in-flight capture permit.
+struct FrameBatch {
+    messages: Vec<HostMessage>,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Default)]
@@ -819,8 +850,9 @@ fn spawn_p2p_host(
     session_id: [u8; 32],
     generation: u32,
     plain_video: bool,
-    mut frames: latest::Receiver<Vec<HostMessage>>,
+    mut frames: latest::Receiver<FrameBatch>,
     events: mpsc::Sender<P2pHostEvent>,
+    delivery_stats: Arc<Mutex<DeliveryStats>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut p2p = match accept_host(
@@ -871,12 +903,16 @@ fn spawn_p2p_host(
                             .await;
                         return;
                     };
-                    for message in batch {
+                    let FrameBatch { messages, permit } = batch;
+                    let _permit = permit;
+                    let started = Instant::now();
+                    for message in messages {
                         if let Err(error) = p2p.send_message(&message).await {
                             let _ = events.send(P2pHostEvent::Failed(format!("{error:#}"))).await;
                             return;
                         }
                     }
+                    delivery_stats.lock().record(started.elapsed());
                 }
                 _ = heartbeat.tick() => {
                     heartbeat_seq = heartbeat_seq.wrapping_add(1);
@@ -981,8 +1017,10 @@ async fn stream_loop(
     >::new()));
     let capture_initial = state.target.monitor.id;
     let (pending_tx, pending_rx) = mpsc::channel::<PendingEncode>(1);
+    let delivery_gate = Arc::new(Semaphore::new(1));
     let encode_tx = capture_tx.clone();
     let capture_shapes = shapes.clone();
+    let capture_delivery_gate = delivery_gate.clone();
     let capture_task = tokio::task::spawn_blocking(move || {
         capture_stage(
             capture_initial,
@@ -993,6 +1031,7 @@ async fn stream_loop(
             force_rx,
             capture_tx,
             pending_tx,
+            capture_delivery_gate,
             overlay_cursor,
             cursor_meta_active,
             capture_shapes,
@@ -1012,25 +1051,16 @@ async fn stream_loop(
         );
     });
     let mut video = AdaptiveVideo::new(Instant::now());
-    let mut bandwidth = video::BandwidthMeter::new();
     let mut seq = 0_u64;
     let mut last_input_nudge: Option<Instant> = None;
     let mut last_capture_error: Option<Instant> = None;
     let mut last_slow_warn: Option<Instant> = None;
-    // How many unsent keyframe batches currently wait in the relay outbound
-    // slot (at most one at a time); partial batches must not displace them.
-    let mut fulls_pending = 0_usize;
-    let mut slot_holds_full = false;
     // Throttles full-resync pokes so a congested link cannot livelock the
     // capture/encode pipeline into producing keyframes at full capture rate.
     let mut last_force_full: Option<Instant> = None;
     let mut last_control = Instant::now();
     let mut liveness = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Move the writer's drain signal out of the link so the select loop can
-    // poll it without holding a second borrow of `link`.
-    let mut link_drained = mpsc::unbounded_channel().1;
-    std::mem::swap(&mut link.drained, &mut link_drained);
     let mut p2p = HostP2p::default();
     let mut p2p_events: Option<mpsc::Receiver<P2pHostEvent>> = None;
     let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
@@ -1089,22 +1119,19 @@ async fn stream_loop(
                         }
                         let now = Instant::now();
                         let effective = video.settings(&state.quality);
-                        let produce_slow = frame
-                            .capture_ms
-                            .max(frame.encode_ms)
-                            .saturating_mul(u64::from(effective.target_fps.max(1)))
-                            >= 1400;
+                        let encode_budget = frame
+                            .encode_ms
+                            .saturating_mul(u64::from(effective.target_fps.max(1)));
+                        let produce_probe = frame.produce_probe;
+                        let produce_slow = produce_probe
+                            && frame.encode_ms > 0
+                            && encode_budget >= ENCODE_SLOW_BUDGET;
+                        let produce_fast = produce_probe
+                            && frame.encode_ms > 0
+                            && encode_budget <= ENCODE_FAST_BUDGET;
                         let capture_ms = frame.capture_ms;
                         let encode_ms = frame.encode_ms;
                         let frame_rect = frame.rect;
-                        let frame_bytes = frame.data.len() as u64;
-                        let partial = frame_rect.is_some();
-                        // An unsent keyframe occupies the outbound slot right
-                        // now; queueing this patch would displace it and the
-                        // keyframe already covers its pixels.
-                        if partial && !p2p.active && fulls_pending > 0 {
-                            continue;
-                        }
                         if let Some(recorder) = recorder.as_mut() {
                             recorder.push(
                                 frame.codec,
@@ -1136,31 +1163,22 @@ async fn stream_loop(
                             // the capture stage for a fresh full resync.
                             maybe_force_full(&force_tx, &mut last_force_full);
                         }
-                        if !p2p.active {
-                            if replaced && slot_holds_full {
-                                // The replaced keyframe will never produce a
-                                // drain token; stop waiting for it.
-                                fulls_pending = fulls_pending.saturating_sub(1);
-                            }
-                            if partial {
-                                slot_holds_full = false;
-                            } else {
-                                slot_holds_full = true;
-                                fulls_pending = fulls_pending.saturating_add(1);
-                            }
-                        }
-                        let send_pressure = video.observe(replaced, now);
-                        let produce_pressure = video.observe_produce(produce_slow, now);
-                        // Only frames that actually drained to the link feed
-                        // the bandwidth meter; a replaced batch never left the
-                        // writer queue.
-                        let bandwidth_low = !replaced
-                            && bandwidth.congested(
-                                frame_bytes,
-                                u32::from(effective.target_fps.max(1)),
-                                now,
-                            );
-                        let bandwidth_pressure = video.observe_bandwidth(bandwidth_low, now);
+                        // Sparse partial updates are normal on a quiet desktop.
+                        // Congestion is only credible when a complete batch
+                        // actually spent too long in the transport writer.
+                        let delivery_slow = produce_probe
+                            && link
+                                .delivery_stats
+                                .lock()
+                                .slow(Instant::now(), u32::from(effective.target_fps.max(1)));
+                        let pressure =
+                            video.observe_pressure(replaced, produce_slow, delivery_slow, now);
+                        let recovered = if produce_probe {
+                            video.recover(produce_fast, now)
+                        } else {
+                            video.note_resync();
+                            false
+                        };
                         if produce_slow
                             && last_slow_warn
                                 .map(|at| at.elapsed() > Duration::from_secs(2))
@@ -1173,7 +1191,7 @@ async fn stream_loop(
                             );
                             last_slow_warn = Some(Instant::now());
                         }
-                        if send_pressure || produce_pressure || bandwidth_pressure {
+                        if pressure || recovered {
                             let quality = video.settings(&state.quality);
                             debug!(
                                 quality = quality.quality,
@@ -1182,8 +1200,8 @@ async fn stream_loop(
                                 capture_ms,
                                 encode_ms,
                                 replaced,
-                                low_bandwidth = bandwidth_low,
-                                "adjusted video for congestion or low bandwidth"
+                                delivery_slow,
+                                "adjusted adaptive video delivery"
                             );
                             settings_tx.send_replace(quality);
                         }
@@ -1236,11 +1254,6 @@ async fn stream_loop(
                     }
                 }
             }
-            drained = link_drained.recv() => {
-                if drained.is_some() {
-                    fulls_pending = fulls_pending.saturating_sub(1);
-                }
-            }
             message = link.recv_control() => {
                 let message = message?;
                 last_control = Instant::now();
@@ -1275,6 +1288,7 @@ async fn stream_loop(
                                 plain_video,
                                 frame_rx,
                                 event_tx,
+                                link.delivery_stats.clone(),
                             );
                             p2p.sender = Some(P2pSender {
                                 tx: frame_tx,
@@ -1883,6 +1897,7 @@ fn capture_stage(
     mut force_full: watch::Receiver<()>,
     events: mpsc::Sender<CaptureEvent>,
     pending: mpsc::Sender<PendingEncode>,
+    delivery_gate: Arc<Semaphore>,
     overlay_cursor: bool,
     cursor_meta: bool,
     shapes: Arc<parking_lot::Mutex<HashMap<u64, crate::cursor::CursorShapeData>>>,
@@ -1971,6 +1986,16 @@ fn capture_stage(
             }
             continue;
         }
+        let delivery_permit = match delivery_gate.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => {
+                if matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec) {
+                    deferred_full = true;
+                }
+                continue;
+            }
+            Err(TryAcquireError::Closed) => return,
+        };
         let pending_permit = match pending.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Full(())) => {
@@ -2015,6 +2040,7 @@ fn capture_stage(
         let canvas_changed = prev_delivery_size
             .is_none_or(|(width, height)| width != delivery_width || height != delivery_height);
         let full_frame = codec == Codec::H264 || keyframe_requested || canvas_changed;
+        let produce_probe = !keyframe_requested && !canvas_changed;
         // Idle-screen cadence: once a tick produced no change, re-diff only
         // every IDLE_DIFF_EVERY_N-th timer tick. The previous reference is
         // not advanced on skipped ticks, so motion during a skipped tick is
@@ -2087,6 +2113,8 @@ fn capture_stage(
             quality: quality.clone(),
             capture_ms,
             rect,
+            produce_probe,
+            delivery_permit: Some(delivery_permit),
         });
         prev_raw = Some(sample);
         deferred_full = false;
@@ -2172,12 +2200,13 @@ fn encode_job(
 ) -> Result<CapturedFrame> {
     let started = Instant::now();
     let rect = job.rect;
-    let hardware = if job.codec == Codec::H264 && *selected.borrow() == Codec::H264 {
+    let mut recovery_attempted = false;
+    let mut hardware = if job.codec == Codec::H264 && *selected.borrow() == Codec::H264 {
         match gpu.encode(job.pixels.clone(), job.quality.quality) {
             Ok(hardware) => Some(hardware),
             Err(error) => {
                 tracing::warn!(%error, "hardware encoding unavailable; switching to JPEG");
-                selected.send_replace(Codec::Jpeg);
+                select_codec(selected, Codec::Jpeg);
                 None
             }
         }
@@ -2186,19 +2215,28 @@ fn encode_job(
         && gpu.available()
         && !jpeg_requested.load(Ordering::Relaxed)
     {
+        recovery_attempted = true;
         // 自愈探测：编码故障降级到 JPEG 后，用整帧重试同一硬件槽位
         //（槽位自带 15 秒重试间隔）。成功即切回 H.264，失败继续 JPEG。
         match gpu.encode(job.pixels.clone(), job.quality.quality) {
-            Ok(hardware) => {
-                tracing::info!("hardware encoder recovered; returning to H.264");
-                selected.send_replace(Codec::H264);
-                Some(hardware)
-            }
+            Ok(hardware) => Some(hardware),
             Err(_) => None,
         }
     } else {
         None
     };
+    // A JPEG request can arrive while a blocking hardware encode is running.
+    // The client explicitly asked for JPEG because H.264 could not be decoded,
+    // so discard the hardware result and keep the codec selection at JPEG.
+    if hardware.is_some() && jpeg_requested.load(Ordering::Relaxed) {
+        hardware = None;
+        select_codec(selected, Codec::Jpeg);
+    } else if hardware.is_some() {
+        if recovery_attempted {
+            tracing::info!("hardware encoder recovered; returning to H.264");
+        }
+        select_codec(selected, Codec::H264);
+    }
     let steady_state = hardware.as_ref().is_none_or(|(_, _, _, fresh)| !fresh);
     let (codec, width, height, data) = match hardware {
         Some((width, height, data, _)) => (Codec::H264, width, height, data),
@@ -2216,12 +2254,25 @@ fn encode_job(
         codec,
         capture_ms: job.capture_ms,
         encode_ms: if steady_state {
-            started.elapsed().as_millis() as u64
+            started.elapsed().as_millis().max(1) as u64
         } else {
             0
         },
+        produce_probe: job.produce_probe && !recovery_attempted && codec == job.codec,
         rect,
+        delivery_permit: job.delivery_permit,
     })
+}
+
+fn select_codec(selected: &watch::Sender<Codec>, codec: Codec) {
+    selected.send_if_modified(|current| {
+        if *current == codec {
+            false
+        } else {
+            *current = codec;
+            true
+        }
+    });
 }
 
 async fn send_frame(
@@ -2229,15 +2280,17 @@ async fn send_frame(
     force_full: &watch::Sender<()>,
     p2p: &mut HostP2p,
     seq: u64,
-    frame: CapturedFrame,
+    mut frame: CapturedFrame,
 ) -> Result<bool> {
     let is_rect = frame.rect.is_some();
+    let mut delivery_permit = frame.delivery_permit.take();
     if p2p.active {
         if let Some(sender) = p2p.sender.as_ref() {
-            match sender
-                .tx
-                .replace(frame_chunks(seq, p2p.generation, &frame)?)
-            {
+            let batch = FrameBatch {
+                messages: frame_chunks(seq, p2p.generation, &frame)?,
+                permit: delivery_permit.take(),
+            };
+            match sender.tx.replace(batch) {
                 Ok(replaced) => {
                     p2p.frames_sent = p2p.frames_sent.saturating_add(u64::from(!replaced));
                     p2p.frames_dropped = p2p.frames_dropped.saturating_add(u64::from(replaced));
@@ -2246,7 +2299,10 @@ async fn send_frame(
                         .saturating_add(u64::from(is_rect && !replaced));
                     return Ok(replaced);
                 }
-                Err(_) => {
+                Err(batch) => {
+                    // The P2P receiver closed. Its queued batch is gone with
+                    // the task; the fallback keyframe will restore the canvas.
+                    delivery_permit = batch.permit;
                     fallback_host_p2p(link, force_full, p2p, "P2P 发送队列已关闭").await?;
                 }
             }
@@ -2254,7 +2310,11 @@ async fn send_frame(
             fallback_host_p2p(link, force_full, p2p, "P2P 发送任务已结束").await?;
         }
     }
-    let replaced = link.queue_frame(frame_chunks(seq, p2p.generation, &frame)?)?;
+    let batch = FrameBatch {
+        messages: frame_chunks(seq, p2p.generation, &frame)?,
+        permit: delivery_permit,
+    };
+    let replaced = link.queue_frame(batch)?;
     p2p.frames_dropped = p2p.frames_dropped.saturating_add(u64::from(replaced));
     p2p.relay_frames_sent = p2p.relay_frames_sent.saturating_add(u64::from(!replaced));
     p2p.rect_frames_sent = p2p
@@ -2530,13 +2590,36 @@ enum HostOutbound {
 struct HostLink {
     session: Arc<Mutex<SecureSession>>,
     control_tx: mpsc::Sender<HostOutbound>,
-    frame_tx: latest::Sender<Vec<HostMessage>>,
+    frame_tx: latest::Sender<FrameBatch>,
     cursor_tx: latest::Sender<Vec<HostMessage>>,
-    /// Signals that a queued keyframe batch left the outbound slot, so the
-    /// session loop can allow partial batches again.
-    pub(crate) drained: mpsc::UnboundedReceiver<()>,
+    delivery_stats: Arc<Mutex<DeliveryStats>>,
     incoming: WsStream,
     writer: tokio::task::JoinHandle<()>,
+}
+
+/// Last completed frame-batch write time. Sampled by the adaptive controller
+/// from the same thread that produces frames, avoiding a second task.
+#[derive(Default)]
+struct DeliveryStats {
+    last: Option<(Instant, u64)>,
+}
+
+impl DeliveryStats {
+    fn record(&mut self, elapsed: Duration) {
+        self.last = Some((
+            Instant::now(),
+            elapsed.as_millis().min(u64::MAX as u128) as u64,
+        ));
+    }
+
+    fn slow(&self, now: Instant, frames_per_second: u32) -> bool {
+        let Some((written_at, elapsed_ms)) = self.last else {
+            return false;
+        };
+        now.duration_since(written_at) <= Duration::from_secs(2)
+            && elapsed_ms.saturating_mul(u64::from(frames_per_second.max(1)))
+                >= DELIVERY_SLOW_BUDGET
+    }
 }
 
 impl HostLink {
@@ -2546,14 +2629,14 @@ impl HostLink {
         let (control_tx, control_rx) = mpsc::channel(HOST_CONTROL_QUEUE);
         let (frame_tx, frame_rx) = latest::channel();
         let (cursor_tx, cursor_rx) = latest::channel();
-        let (drained_tx, drained) = mpsc::unbounded_channel();
+        let delivery_stats = Arc::new(Mutex::new(DeliveryStats::default()));
         let writer = spawn_host_writer(
             sink,
             session.clone(),
             control_rx,
             cursor_rx,
             frame_rx,
-            drained_tx,
+            delivery_stats.clone(),
             plain_video,
         );
         Self {
@@ -2561,7 +2644,7 @@ impl HostLink {
             control_tx,
             frame_tx,
             cursor_tx,
-            drained,
+            delivery_stats,
             incoming,
             writer,
         }
@@ -2581,9 +2664,9 @@ impl HostLink {
             .map_err(|_| anyhow!("中继写队列已关闭"))
     }
 
-    fn queue_frame(&self, messages: Vec<HostMessage>) -> Result<bool> {
+    fn queue_frame(&self, batch: FrameBatch) -> Result<bool> {
         self.frame_tx
-            .replace(messages)
+            .replace(batch)
             .map_err(|_| anyhow!("中继帧写队列已关闭"))
     }
 
@@ -2648,8 +2731,8 @@ fn spawn_host_writer(
     session: Arc<Mutex<SecureSession>>,
     mut control_rx: mpsc::Receiver<HostOutbound>,
     mut cursor_rx: latest::Receiver<Vec<HostMessage>>,
-    mut frame_rx: latest::Receiver<Vec<HostMessage>>,
-    drained_tx: mpsc::UnboundedSender<()>,
+    mut frame_rx: latest::Receiver<FrameBatch>,
+    delivery_stats: Arc<Mutex<DeliveryStats>>,
     plain_video: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -2689,13 +2772,10 @@ fn spawn_host_writer(
                     let Some(batch) = batch else {
                         return;
                     };
-                    // The batch is no longer replaceable once taken out of
-                    // the slot; full batches notify the session loop so
-                    // partial patches can flow again.
-                    if batch_contains_full_keyframe(&batch) {
-                        let _ = drained_tx.send(());
-                    }
-                    for message in batch {
+                    let FrameBatch { messages, permit } = batch;
+                    let _permit = permit;
+                    let started = Instant::now();
+                    for message in messages {
                         // Choose order before sealing. Noise requires delivery in nonce order.
                         if let Ok(control) = control_rx.try_recv() {
                             if write_host_outbound(&mut sink, &session, control, plain_video)
@@ -2717,16 +2797,11 @@ fn spawn_host_writer(
                             return;
                         }
                     }
+                    delivery_stats.lock().record(started.elapsed());
                 }
             }
         }
     })
-}
-
-fn batch_contains_full_keyframe(batch: &[HostMessage]) -> bool {
-    batch
-        .iter()
-        .any(|message| matches!(message, HostMessage::FrameChunk { .. }))
 }
 
 async fn write_host_outbound(
@@ -2874,7 +2949,9 @@ mod tests {
             codec: Codec::Jpeg,
             capture_ms: 3,
             encode_ms: 5,
+            produce_probe: true,
             rect: None,
+            delivery_permit: None,
         };
         let chunks = frame_chunks(42, 0, &frame).unwrap();
         assert_eq!(chunks.len(), 3);
@@ -2910,7 +2987,9 @@ mod tests {
             codec: Codec::Jpeg,
             capture_ms: 2,
             encode_ms: 1,
+            produce_probe: true,
             rect: Some(rect),
+            delivery_permit: None,
         };
         let chunks = frame_chunks(9, 2, &frame).unwrap();
         assert_eq!(chunks.len(), 2);
@@ -2941,6 +3020,21 @@ mod tests {
         assert_eq!(ready.width, 128);
         assert_eq!(ready.height, 128);
         assert_eq!(ready.rect, Some(rect));
+    }
+
+    #[test]
+    fn delivery_stats_only_flag_recent_batches_that_miss_the_frame_budget() {
+        let mut stats = DeliveryStats::default();
+        let now = Instant::now();
+        assert!(!stats.slow(now, 60));
+
+        stats.record(Duration::from_millis(11));
+        assert!(!stats.slow(Instant::now(), 60));
+
+        stats.record(Duration::from_millis(12));
+        assert!(stats.slow(Instant::now(), 60));
+
+        assert!(!stats.slow(Instant::now() + Duration::from_secs(3), 60));
     }
 
     #[test]

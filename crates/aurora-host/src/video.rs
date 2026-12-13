@@ -130,9 +130,6 @@ impl GpuEncoders {
 }
 
 const PRESSURE_WINDOW: Duration = Duration::from_secs(1);
-/// Two slow capture/encode ticks reported within this window trigger one
-/// quality step down.
-const PRODUCE_WINDOW: Duration = Duration::from_secs(2);
 /// Two congested bandwidth reports within this window confirm that the link
 /// itself drains frames slower than the current settings demand.
 const BANDWIDTH_WINDOW: Duration = Duration::from_secs(2);
@@ -141,7 +138,12 @@ const BANDWIDTH_WINDOW: Duration = Duration::from_secs(2);
 /// moment.
 const CHANGE_STEP: Duration = Duration::from_millis(500);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_LEVEL: u8 = 3;
+/// A resolution recovery must be backed by a sustained run of fast encodes,
+/// not a single quiet sample between two expensive frames.
+const PRODUCE_FAST_FRAMES: u8 = 8;
+const MAX_LEVEL: u8 = 5;
+const WIDTH_PERCENT: [u32; 6] = [100, 85, 70, 55, 42, 32];
+const QUALITY_STEP: [u8; 6] = [0, 7, 17, 27, 37, 47];
 /// Adaptation may temporarily go below the UI's 30 fps minimum. Keeping the
 /// floor at 30 makes a 30 fps preference impossible to reduce, so congestion
 /// cannot recover at all.
@@ -153,6 +155,7 @@ pub(crate) struct AdaptiveVideo {
     last_slow: Option<Instant>,
     last_congested: Option<Instant>,
     last_change: Instant,
+    fast_streak: u8,
 }
 
 impl AdaptiveVideo {
@@ -163,6 +166,7 @@ impl AdaptiveVideo {
             last_slow: None,
             last_congested: None,
             last_change: now,
+            fast_streak: 0,
         }
     }
 
@@ -175,96 +179,89 @@ impl AdaptiveVideo {
             .all(|at| now.duration_since(*at) >= RECOVERY_INTERVAL)
     }
 
-    /// Two replacements close together indicate that the writer cannot keep
-    /// up. Recover one step at a time after sustained headroom.
-    pub(crate) fn observe(&mut self, replaced: bool, now: Instant) -> bool {
+    fn level_down(&mut self, now: Instant) -> bool {
+        if self.level >= MAX_LEVEL || now.duration_since(self.last_change) < CHANGE_STEP {
+            return false;
+        }
+        self.level += 1;
+        self.last_change = now;
+        self.fast_streak = 0;
+        true
+    }
+
+    /// Consumes every pressure signal from one frame in a single pass. A
+    /// downgrade is applied at most once, so simultaneous slow encode and slow
+    /// delivery cannot skip a level.
+    pub(crate) fn observe_pressure(
+        &mut self,
+        replaced: bool,
+        slow_encode: bool,
+        slow_delivery: bool,
+        now: Instant,
+    ) -> bool {
+        let mut changed = false;
         if replaced {
             let previous = self.last_replaced.replace(now);
-            if self.level < MAX_LEVEL
-                && now.duration_since(self.last_change) >= CHANGE_STEP
-                && previous.is_some_and(|at| now.duration_since(at) <= PRESSURE_WINDOW)
-            {
-                self.level += 1;
-                self.last_change = now;
-                return true;
+            if previous.is_some_and(|at| now.duration_since(at) <= PRESSURE_WINDOW) {
+                changed |= self.level_down(now);
             }
-        } else if self.level > 0
-            && now.duration_since(self.last_change) >= RECOVERY_INTERVAL
-            && self.settled(now)
-        {
-            self.level -= 1;
-            self.last_change = now;
-            return true;
         }
-        false
-    }
-
-    /// Two slow produce ticks close together indicate that capture and/or
-    /// JPEG encoding cannot keep up with the target frame rate. Recovery is
-    /// shared with [`Self::observe`]: sustained headroom on every signal.
-    pub(crate) fn observe_produce(&mut self, slow: bool, now: Instant) -> bool {
-        if slow {
-            let previous = self.last_slow.replace(now);
-            if self.level < MAX_LEVEL
-                && now.duration_since(self.last_change) >= CHANGE_STEP
-                && previous.is_some_and(|at| now.duration_since(at) <= PRODUCE_WINDOW)
-            {
-                self.level += 1;
-                self.last_change = now;
-                return true;
-            }
-        } else if self.level > 0
-            && now.duration_since(self.last_change) >= RECOVERY_INTERVAL
-            && self.settled(now)
-        {
-            self.level -= 1;
-            self.last_change = now;
-            return true;
+        if slow_encode {
+            self.last_slow = Some(now);
+            changed |= self.level_down(now);
         }
-        false
-    }
-
-    /// Two congested meter reports close together indicate that the effective
-    /// outbound throughput cannot sustain the current settings. Recovery is
-    /// shared with every other congestion signal via [`Self::settled`].
-    pub(crate) fn observe_bandwidth(&mut self, congested: bool, now: Instant) -> bool {
-        if congested {
+        if slow_delivery {
             let previous = self.last_congested.replace(now);
-            if self.level < MAX_LEVEL
-                && now.duration_since(self.last_change) >= CHANGE_STEP
-                && previous.is_some_and(|at| now.duration_since(at) <= BANDWIDTH_WINDOW)
-            {
-                self.level += 1;
-                self.last_change = now;
-                return true;
+            if previous.is_some_and(|at| now.duration_since(at) <= BANDWIDTH_WINDOW) {
+                changed |= self.level_down(now);
             }
-        } else if self.level > 0
-            && now.duration_since(self.last_change) >= RECOVERY_INTERVAL
-            && self.settled(now)
-        {
-            self.level -= 1;
-            self.last_change = now;
-            return true;
         }
-        false
+        if replaced || slow_encode || slow_delivery {
+            self.fast_streak = 0;
+        }
+        changed
+    }
+
+    /// A one-off full-frame resync says nothing about steady-state encoder
+    /// cost, so it invalidates any partial recovery streak.
+    pub(crate) fn note_resync(&mut self) {
+        self.fast_streak = 0;
+    }
+
+    /// Recovery requires real encode headroom, a sustained fast streak and a
+    /// quiet pressure history. It is a single action, never a side effect of a
+    /// no-pressure sample in one of the individual signal observers.
+    pub(crate) fn recover(&mut self, fast_encode: bool, now: Instant) -> bool {
+        if self.level == 0 || !fast_encode {
+            self.fast_streak = 0;
+            return false;
+        }
+        self.fast_streak = self.fast_streak.saturating_add(1);
+        if self.fast_streak < PRODUCE_FAST_FRAMES
+            || now.duration_since(self.last_change) < RECOVERY_INTERVAL
+            || !self.settled(now)
+        {
+            return false;
+        }
+        self.level -= 1;
+        self.last_change = now;
+        self.fast_streak = 0;
+        true
     }
 
     pub(crate) fn settings(&self, preferred: &QualityUpdate) -> QualityUpdate {
-        let level = u32::from(self.level);
-        // 原画模式（4K/92）只通过降低帧率泄压：改分辨率或画质会迫使硬件
-        // 编码器重开并在控制端触发整帧重同步，视觉上就是画面反复跳变。
-        let original = preferred.quality >= 90 && preferred.max_width >= 3840;
-        let width = if original {
-            preferred.max_width
-        } else {
-            preferred.max_width * (100 - level * 15) / 100
-        };
-        let quality = if original {
-            preferred.quality
-        } else {
-            preferred.quality.saturating_sub(self.level * 10).max(20)
-        };
-        let fps = u32::from(preferred.target_fps) * (100 - level * 20) / 100;
+        let level = usize::from(self.level).min(MAX_LEVEL as usize);
+        // The UI still presents one "original quality" preference. Under
+        // sustained pressure that preference must yield resolution and JPEG
+        // quality too: lowering only fps leaves every 4K keyframe expensive,
+        // so the encoder stays saturated and the controller sees single-digit
+        // fps. These levels recover to the exact preferred values.
+        let width = preferred.max_width * WIDTH_PERCENT[level] / 100;
+        let quality = preferred
+            .quality
+            .saturating_sub(QUALITY_STEP[level])
+            .max(24);
+        let fps = u32::from(preferred.target_fps) * (100 - u32::from(self.level) * 10) / 100;
         QualityUpdate {
             quality,
             max_width: width.max(preferred.max_width.min(480)),
@@ -274,112 +271,9 @@ impl AdaptiveVideo {
     }
 }
 
-/// A stream demanding less than this stays untouched: tiny partial patches
-/// fit any link, so adapting for a momentary dip would only waste quality.
-const MIN_DEMAND_BPS: f64 = 64.0 * 1024.0;
-/// The observed throughput average folds over windows of this duration.
-const RATE_WINDOW: Duration = Duration::from_secs(1);
-/// Draining below this share of the current demand declares low bandwidth.
-const RATE_SET_RATIO: f64 = 0.85;
-/// Once flagged, the estimate must reach this share of demand to clear, so
-/// borderline links neither flap nor wedge at a single level.
-const RATE_CLEAR_RATIO: f64 = 1.05;
-/// The first folded windows only warm up the average; no verdict is emitted.
-const RATE_WARMUP_FOLDS: u32 = 2;
-/// Mixing factor shared by the frame-size and throughput moving averages.
-const RATE_ALPHA: f64 = 0.3;
-
-/// Estimates how fast delivered frame bytes actually drain versus the
-/// throughput the current settings demand, without assuming anything about
-/// the codec. Full frames and tiny partial patches feed the same averages,
-/// so the demand shrinks in step with the traffic the stream really carries.
-pub(crate) struct BandwidthMeter {
-    window_start: Option<Instant>,
-    window_bytes: u64,
-    folds: u32,
-    ema_rate: Option<f64>,
-    ema_frame: f64,
-    congested: bool,
-}
-
-impl BandwidthMeter {
-    pub(crate) fn new() -> Self {
-        Self {
-            window_start: None,
-            window_bytes: 0,
-            folds: 0,
-            ema_rate: None,
-            ema_frame: 0.0,
-            congested: false,
-        }
-    }
-
-    /// Feeds one delivered frame into the meter and re-evaluates congestion.
-    /// `frames_per_second` is the effective target after adaptation, so the
-    /// demand measurement tracks the settings it is compared against.
-    pub(crate) fn congested(
-        &mut self,
-        frame_bytes: u64,
-        frames_per_second: u32,
-        now: Instant,
-    ) -> bool {
-        let bytes = frame_bytes as f64;
-        self.ema_frame = if self.ema_frame == 0.0 {
-            bytes
-        } else {
-            self.ema_frame * (1.0 - RATE_ALPHA) + bytes * RATE_ALPHA
-        };
-        let Some(start) = self.window_start else {
-            self.window_start = Some(now);
-            self.window_bytes = frame_bytes;
-            return false;
-        };
-        self.window_bytes = self.window_bytes.saturating_add(frame_bytes);
-        let elapsed = now.saturating_duration_since(start);
-        if elapsed >= RATE_WINDOW {
-            let rate = self.window_bytes as f64 / elapsed.as_secs_f64().max(0.001);
-            self.ema_rate = Some(match self.ema_rate {
-                None => rate,
-                Some(previous) => previous * (1.0 - RATE_ALPHA) + rate * RATE_ALPHA,
-            });
-            self.folds = self.folds.saturating_add(1);
-            self.window_start = Some(now);
-            self.window_bytes = 0;
-            let demand = self.ema_frame * f64::from(frames_per_second.max(1));
-            if self.folds < RATE_WARMUP_FOLDS || demand <= MIN_DEMAND_BPS {
-                self.congested = false;
-            } else if self.congested {
-                self.congested = self
-                    .ema_rate
-                    .is_some_and(|rate| rate < demand * RATE_CLEAR_RATIO);
-            } else {
-                self.congested = self
-                    .ema_rate
-                    .is_some_and(|rate| rate < demand * RATE_SET_RATIO);
-            }
-        }
-        self.congested
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_window(
-        meter: &mut BandwidthMeter,
-        start: Instant,
-        spacing: Duration,
-        samples: usize,
-        bytes: u64,
-        frames_per_second: u32,
-    ) {
-        let mut now = start;
-        for _ in 0..samples {
-            meter.congested(bytes, frames_per_second, now);
-            now += spacing;
-        }
-    }
 
     #[test]
     fn repeated_pressure_reduces_video_and_recovery_is_gradual() {
@@ -391,21 +285,26 @@ mod tests {
             target_fps: 60,
             monitor_id: Some(2),
         };
-        assert!(!video.observe(true, start + Duration::from_secs(1)));
-        assert!(video.observe(true, start + Duration::from_millis(1100)));
+        assert!(!video.observe_pressure(true, false, false, start + Duration::from_secs(1)));
+        assert!(video.observe_pressure(true, false, false, start + Duration::from_millis(1100)));
         let reduced = video.settings(&preferred);
-        // 原画模式只降帧率：分辨率与画质保持不变，避免重开编码器与整帧重同步。
-        assert_eq!(reduced.max_width, preferred.max_width);
-        assert_eq!(reduced.quality, preferred.quality);
+        assert!(reduced.max_width < preferred.max_width);
+        assert!(reduced.quality < preferred.quality);
         assert!(reduced.target_fps < preferred.target_fps);
         assert_eq!(reduced.monitor_id, preferred.monitor_id);
-        assert!(!video.observe(false, start + Duration::from_millis(5500)));
-        assert!(video.observe(false, start + Duration::from_millis(7000)));
+        assert!(!video.observe_pressure(false, false, false, start + Duration::from_millis(5500)));
+        let mut now = start + Duration::from_secs(7);
+        let mut recovered = false;
+        for _ in 0..PRODUCE_FAST_FRAMES {
+            recovered |= video.recover(true, now);
+            now += Duration::from_millis(20);
+        }
+        assert!(recovered);
         assert_eq!(video.settings(&preferred), preferred);
     }
 
     #[test]
-    fn sustained_slow_produce_reduces_video_and_fast_produce_recovers() {
+    fn one_slow_produce_tick_reduces_video_and_sustained_fast_produce_recovers() {
         let start = Instant::now();
         let mut video = AdaptiveVideo::new(start);
         let preferred = QualityUpdate {
@@ -414,14 +313,61 @@ mod tests {
             target_fps: 60,
             monitor_id: Some(2),
         };
-        assert!(!video.observe_produce(true, start + Duration::from_secs(1)));
-        assert!(video.observe_produce(true, start + Duration::from_millis(1500)));
+        assert!(video.observe_pressure(false, true, false, start + Duration::from_secs(1)));
         let reduced = video.settings(&preferred);
-        // 原画模式只降帧率：分辨率与画质保持不变，避免重开编码器与整帧重同步。
-        assert_eq!(reduced.max_width, preferred.max_width);
-        assert_eq!(reduced.quality, preferred.quality);
+        assert!(reduced.max_width < preferred.max_width);
+        assert!(reduced.quality < preferred.quality);
         assert!(reduced.target_fps < preferred.target_fps);
-        assert!(video.observe_produce(false, start + Duration::from_millis(7000)));
+        let mut now = start + Duration::from_secs(7);
+        for _ in 1..PRODUCE_FAST_FRAMES {
+            assert!(!video.recover(true, now));
+            now += Duration::from_millis(20);
+        }
+        assert!(video.recover(true, now));
+        assert_eq!(video.settings(&preferred), preferred);
+    }
+
+    #[test]
+    fn produce_recovery_requires_encode_headroom() {
+        let start = Instant::now();
+        let mut video = AdaptiveVideo::new(start);
+        let preferred = QualityUpdate::default();
+        assert!(video.observe_pressure(false, true, false, start + Duration::from_secs(1)));
+        let reduced = video.settings(&preferred);
+        assert!(reduced.max_width < preferred.max_width);
+        assert!(!video.observe_pressure(false, false, false, start + Duration::from_secs(8)));
+        assert!(!video.recover(false, start + Duration::from_secs(8)));
+        assert_eq!(video.settings(&preferred).max_width, reduced.max_width);
+        let mut now = start + Duration::from_secs(9);
+        for _ in 1..PRODUCE_FAST_FRAMES {
+            assert!(!video.recover(true, now));
+            now += Duration::from_millis(20);
+        }
+        assert!(video.recover(true, now));
+        assert_eq!(video.settings(&preferred), preferred);
+    }
+
+    #[test]
+    fn resync_frames_break_the_fast_recovery_streak() {
+        let start = Instant::now();
+        let mut video = AdaptiveVideo::new(start);
+        let preferred = QualityUpdate::default();
+        assert!(video.observe_pressure(false, true, false, start + Duration::from_secs(1)));
+        let reduced = video.settings(&preferred);
+        assert!(reduced.max_width < preferred.max_width);
+
+        let mut now = start + Duration::from_secs(8);
+        for _ in 1..PRODUCE_FAST_FRAMES {
+            assert!(!video.recover(true, now));
+            now += Duration::from_millis(20);
+        }
+        // The resized keyframe is not evidence of steady-state headroom.
+        video.note_resync();
+        for _ in 1..PRODUCE_FAST_FRAMES {
+            assert!(!video.recover(true, now));
+            now += Duration::from_millis(20);
+        }
+        assert!(video.recover(true, now));
         assert_eq!(video.settings(&preferred), preferred);
     }
 
@@ -435,14 +381,19 @@ mod tests {
             target_fps: 60,
             monitor_id: Some(2),
         };
-        assert!(!video.observe_bandwidth(true, start + Duration::from_secs(1)));
-        assert!(video.observe_bandwidth(true, start + Duration::from_millis(1500)));
+        assert!(!video.observe_pressure(false, false, true, start + Duration::from_secs(1)));
+        assert!(video.observe_pressure(false, false, true, start + Duration::from_millis(1500)));
         let reduced = video.settings(&preferred);
-        // 原画模式只降帧率：分辨率与画质保持不变，避免重开编码器与整帧重同步。
-        assert_eq!(reduced.max_width, preferred.max_width);
-        assert_eq!(reduced.quality, preferred.quality);
+        assert!(reduced.max_width < preferred.max_width);
+        assert!(reduced.quality < preferred.quality);
         assert!(reduced.target_fps < preferred.target_fps);
-        assert!(video.observe_bandwidth(false, start + Duration::from_secs(7)));
+        let mut now = start + Duration::from_secs(7);
+        let mut recovered = false;
+        for _ in 0..PRODUCE_FAST_FRAMES {
+            recovered |= video.recover(true, now);
+            now += Duration::from_millis(20);
+        }
+        assert!(recovered);
         assert_eq!(video.settings(&preferred), preferred);
     }
 
@@ -450,14 +401,25 @@ mod tests {
     fn recovery_waits_for_every_congestion_signal() {
         let start = Instant::now();
         let mut video = AdaptiveVideo::new(start);
-        assert!(!video.observe_bandwidth(true, start + Duration::from_secs(1)));
-        assert!(video.observe_bandwidth(true, start + Duration::from_millis(1500)));
-        assert!(!video.observe(true, start + Duration::from_secs(3)));
+        assert!(!video.observe_pressure(false, false, true, start + Duration::from_secs(1)));
+        assert!(video.observe_pressure(false, false, true, start + Duration::from_millis(1500)));
+        assert!(!video.observe_pressure(true, false, false, start + Duration::from_secs(3)));
         // Bandwidth cleared, but the recent writer pressure holds the level.
-        assert!(!video.observe_bandwidth(false, start + Duration::from_secs(7)));
-        // 原画偏好下分辨率不参与降级，压力只压帧率。
-        assert_eq!(video.settings(&QualityUpdate::default()).max_width, 3840);
-        assert!(video.observe_bandwidth(false, start + Duration::from_secs(9)));
+        let mut now = start + Duration::from_secs(7);
+        let mut recovered = false;
+        for _ in 0..PRODUCE_FAST_FRAMES {
+            recovered |= video.recover(true, now);
+            now += Duration::from_millis(20);
+        }
+        assert!(!recovered);
+        assert_eq!(video.settings(&QualityUpdate::default()).max_width, 3264);
+        let mut recovered = false;
+        now = start + Duration::from_secs(9);
+        for _ in 0..PRODUCE_FAST_FRAMES {
+            recovered |= video.recover(true, now);
+            now += Duration::from_millis(20);
+        }
+        assert!(recovered);
         assert_eq!(
             video.settings(&QualityUpdate::default()),
             QualityUpdate::default()
@@ -474,8 +436,8 @@ mod tests {
             target_fps: 60,
             monitor_id: None,
         };
-        assert!(!video.observe(true, start + Duration::from_secs(1)));
-        assert!(video.observe(true, start + Duration::from_millis(1100)));
+        assert!(!video.observe_pressure(true, false, false, start + Duration::from_secs(1)));
+        assert!(video.observe_pressure(true, false, false, start + Duration::from_millis(1100)));
         let reduced = video.settings(&preferred);
         assert!(reduced.max_width < preferred.max_width);
         assert!(reduced.quality < preferred.quality);
@@ -492,54 +454,34 @@ mod tests {
             target_fps: 30,
             monitor_id: None,
         };
-        assert!(!video.observe_bandwidth(true, start + Duration::from_secs(1)));
-        assert!(video.observe_bandwidth(true, start + Duration::from_millis(1500)));
+        assert!(!video.observe_pressure(false, false, true, start + Duration::from_secs(1)));
+        assert!(video.observe_pressure(false, false, true, start + Duration::from_millis(1500)));
         let reduced = video.settings(&preferred);
         assert!(reduced.target_fps < preferred.target_fps);
         assert!(reduced.target_fps >= MIN_ADAPTIVE_FPS as u8);
     }
 
     #[test]
-    fn bandwidth_meter_ignores_warmup_and_tiny_demand() {
+    fn repeated_produce_pressure_can_reach_a_low_latency_4k_delivery_size() {
         let start = Instant::now();
-        let mut meter = BandwidthMeter::new();
-        // Warm-up: demand 2 MiB/s but only ~7% of it drains. Until the first
-        // two rate windows have folded no verdict may be emitted.
-        for sample in 0..8 {
-            assert!(
-                !meter.congested(100_000, 20, start + Duration::from_millis(250) * sample),
-                "warm-up sample {sample} emitted a premature verdict"
-            );
-        }
-        // A stream whose demand stays under the floor never triggers adaptation.
-        let mut tiny = BandwidthMeter::new();
-        sample_window(&mut tiny, start, Duration::from_millis(500), 12, 2_000, 4);
-        assert!(!tiny.congested(2_000, 4, start + Duration::from_secs(9)));
-    }
-
-    #[test]
-    fn bandwidth_meter_flags_and_clears_congestion() {
-        let start = Instant::now();
-        let mut meter = BandwidthMeter::new();
-        // 100 KiB frames at a 20 fps target demand ~2 MiB/s; delivery at one
-        // frame per 250 ms only drains ~400 KiB/s.
-        let mut verdicts = Vec::new();
-        for sample in 0..16 {
-            verdicts.push(meter.congested(
-                100_000,
-                20,
-                start + Duration::from_millis(250) * sample,
+        let mut video = AdaptiveVideo::new(start);
+        let preferred = QualityUpdate {
+            quality: 92,
+            max_width: 3840,
+            target_fps: 30,
+            monitor_id: None,
+        };
+        for step in 0..MAX_LEVEL {
+            assert!(video.observe_pressure(
+                false,
+                true,
+                false,
+                start + Duration::from_millis(500 + u64::from(step) * 600)
             ));
         }
-        assert!(verdicts.iter().take(8).all(|v| !v));
-        assert!(verdicts.iter().skip(8).all(|v| *v));
-        // Draining faster than the demand clears the flag again.
-        let mut still = true;
-        let mut now = start + Duration::from_secs(4);
-        for _ in 0..300 {
-            still = meter.congested(120_000, 20, now);
-            now += Duration::from_millis(45);
-        }
-        assert!(!still);
+        let reduced = video.settings(&preferred);
+        assert_eq!(reduced.max_width, 1228);
+        assert_eq!(reduced.quality, 45);
+        assert_eq!(reduced.target_fps, MIN_ADAPTIVE_FPS as u8);
     }
 }

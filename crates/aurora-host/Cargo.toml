@@ -36,10 +36,13 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-xcap = "0.9.11"
 zeroize.workspace = true
 
+[target.'cfg(not(windows))'.dependencies]
+xcap = "0.9.11"
+
 [target.'cfg(windows)'.dependencies]
+xcap = { version = "0.9.11", features = ["wgc"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

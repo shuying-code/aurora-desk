@@ -93,6 +93,10 @@ pub fn capture_jpeg(
 /// present.
 pub struct CaptureCache {
     monitors: Vec<CachedMonitor>,
+    #[cfg(windows)]
+    recorder: Option<RecorderState>,
+    #[cfg(windows)]
+    recorder_retry_at: Option<Instant>,
 }
 
 /// A platform monitor handle plus its physical pixel origin, cached so the
@@ -104,10 +108,22 @@ struct CachedMonitor {
     y: i32,
 }
 
+#[cfg(windows)]
+struct RecorderState {
+    monitor_id: u32,
+    recorder: xcap::VideoRecorder,
+    frames: std::sync::mpsc::Receiver<xcap::Frame>,
+    last: Option<Arc<RgbaImage>>,
+}
+
 impl CaptureCache {
     pub fn new() -> Result<Self> {
         let mut cache = Self {
             monitors: Vec::new(),
+            #[cfg(windows)]
+            recorder: None,
+            #[cfg(windows)]
+            recorder_retry_at: None,
         };
         cache.refresh()?;
         Ok(cache)
@@ -134,9 +150,33 @@ impl CaptureCache {
         monitor_id: u32,
         overlay_cursor: bool,
     ) -> Result<RgbaImage> {
+        self.capture_shared(monitor_id, overlay_cursor)
+            .map(|pixels| (*pixels).clone())
+    }
+
+    pub(crate) fn capture_shared(
+        &mut self,
+        monitor_id: u32,
+        overlay_cursor: bool,
+    ) -> Result<Arc<RgbaImage>> {
         if self.find(monitor_id).is_none() {
             self.refresh()?;
         }
+        #[cfg(windows)]
+        if self.recorder_retry_at.is_none_or(|at| Instant::now() >= at) {
+            match self.capture_from_recorder(monitor_id, overlay_cursor) {
+                Ok(pixels) => return Ok(pixels),
+                Err(error) => {
+                    tracing::warn!(%error, "persistent screen capture unavailable; using fallback");
+                    self.stop_recorder();
+                    self.recorder_retry_at = Some(Instant::now() + Duration::from_secs(10));
+                }
+            }
+        }
+        self.capture_single(monitor_id, overlay_cursor)
+    }
+
+    fn capture_single(&mut self, monitor_id: u32, overlay_cursor: bool) -> Result<Arc<RgbaImage>> {
         let mut rgba = match self
             .find(monitor_id)
             .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?
@@ -165,7 +205,88 @@ impl CaptureCache {
         if overlay_cursor {
             crate::cursor::overlay(&mut rgba, cached.x, cached.y);
         }
-        Ok(rgba)
+        Ok(Arc::new(rgba))
+    }
+
+    #[cfg(windows)]
+    fn capture_from_recorder(
+        &mut self,
+        monitor_id: u32,
+        overlay_cursor: bool,
+    ) -> Result<Arc<RgbaImage>> {
+        if self
+            .recorder
+            .as_ref()
+            .is_none_or(|state| state.monitor_id != monitor_id)
+        {
+            self.stop_recorder();
+            let monitor = self
+                .find(monitor_id)
+                .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?
+                .monitor
+                .clone();
+            let (recorder, frames) = monitor
+                .video_recorder_with_options(
+                    xcap::VideoRecorderOptions::default()
+                        .fps(60)
+                        .captures_cursor(false),
+                )
+                .context("无法创建持续屏幕采集器")?;
+            recorder.start().context("无法启动持续屏幕采集器")?;
+            self.recorder = Some(RecorderState {
+                monitor_id,
+                recorder,
+                frames,
+                last: None,
+            });
+        }
+        let (origin_x, origin_y) = self
+            .origin(monitor_id)
+            .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
+        let state = self
+            .recorder
+            .as_mut()
+            .ok_or_else(|| anyhow!("持续屏幕采集器未初始化"))?;
+        match state.frames.try_recv() {
+            Ok(frame) => {
+                state.last = Some(Arc::new(
+                    RgbaImage::from_raw(frame.width, frame.height, frame.raw)
+                        .ok_or_else(|| anyhow!("持续屏幕采集帧尺寸无效"))?,
+                ));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) if state.last.is_some() => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let frame = state
+                    .frames
+                    .recv_timeout(Duration::from_millis(500))
+                    .context("持续屏幕采集首帧超时")?;
+                state.last = Some(Arc::new(
+                    RgbaImage::from_raw(frame.width, frame.height, frame.raw)
+                        .ok_or_else(|| anyhow!("持续屏幕采集帧尺寸无效"))?,
+                ));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(anyhow!("持续屏幕采集器已停止"));
+            }
+        }
+        let pixels = state
+            .last
+            .clone()
+            .ok_or_else(|| anyhow!("持续屏幕采集没有可用帧"))?;
+        if overlay_cursor {
+            let mut overlaid = (*pixels).clone();
+            crate::cursor::overlay(&mut overlaid, origin_x, origin_y);
+            Ok(Arc::new(overlaid))
+        } else {
+            Ok(pixels)
+        }
+    }
+
+    #[cfg(windows)]
+    fn stop_recorder(&mut self) {
+        if let Some(state) = self.recorder.take() {
+            let _ = state.recorder.stop();
+        }
     }
 
     pub fn origin(&self, monitor_id: u32) -> Option<(i32, i32)> {
@@ -177,6 +298,8 @@ impl CaptureCache {
     }
 
     fn refresh(&mut self) -> Result<()> {
+        #[cfg(windows)]
+        self.stop_recorder();
         self.monitors = Monitor::all()
             .context("无法重新枚举显示器")?
             .into_iter()
@@ -228,7 +351,7 @@ impl SharedCapture {
             return Ok((sample.clone(), cursor));
         }
         let timestamp_ms = aurora_proto::now_ms();
-        let pixels = Arc::new(source.capture_rgba_with_cursor(monitor_id, overlay_cursor)?);
+        let pixels = source.capture_shared(monitor_id, overlay_cursor)?;
         let sample = Arc::new(CapturedPixels {
             pixels,
             timestamp_ms,
@@ -705,6 +828,29 @@ mod tests {
             region_ms / rounds,
             encode_ms / rounds,
             dirty_ms / rounds
+        );
+    }
+
+    #[test]
+    #[ignore = "manual benchmark; captures the real desktop"]
+    fn benchmark_persistent_capture() {
+        use std::time::Instant;
+
+        let mut cache = CaptureCache::new().unwrap();
+        let monitor_id = cache.monitors.first().expect("monitor").id;
+        let mut samples = Vec::new();
+        for _ in 0..30 {
+            let started = Instant::now();
+            let image = cache.capture_rgba_with_cursor(monitor_id, false).unwrap();
+            assert!(!image.is_empty());
+            samples.push(started.elapsed().as_millis());
+        }
+        samples.sort_unstable();
+        println!(
+            "persistent_capture p50_ms={} p90_ms={} max_ms={}",
+            samples[samples.len() / 2],
+            samples[samples.len() * 9 / 10],
+            samples.last().unwrap()
         );
     }
 

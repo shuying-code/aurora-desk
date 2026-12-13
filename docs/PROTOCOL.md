@@ -275,7 +275,8 @@ sequenceDiagram
 | `Bye` | 无 | 正常结束 |
 
 `QualityUpdate` 默认值为质量 92、最大宽度 3840、目标 60 fps、未指定显示器。
-host 忽略控制端下发的质量与分辨率（全链路固定原画），目标帧率钳制到 30–120。
+host 把控制端下发的质量与分辨率视为原画偏好上限，目标帧率钳制到 30–120；
+整帧写包或编码耗时超出帧预算时可在宿主内部逐级降分辨率、质量和帧率（最低 15 fps），恢复后回升到偏好值。
 坐标必须限制在 `0.0..=1.0`；host 会根据 `monitor_id` 找到显示器，把归一化坐标映射到 DPI 缩放后的逻辑桌面坐标再注入。当前 Windows `enigo` 注入路径不是物理像素坐标。
 
 ### 5.2 host 消息：host -> controller
@@ -353,7 +354,7 @@ FrameRect {
 
 - `frame_width × frame_height` 是控制器保留画布的尺寸；JPEG payload 解码结果尺寸必须恰为 `width × height`，且 `x + width ≤ frame_width`、`y + height ≤ frame_height`，越界立即拒绝。
 - `keyframe` 恒为 `false`；整帧重同步使用 `FrameChunk`，不做覆盖整幅画布的 `FrameRect`。
-- host 的检测网格为 64×64 瓦片（8 的倍数，与 JPEG 宏块对齐），矩形为差异瓦片外接框；面积超过画布 65% 时改用整帧；每 24 个局部帧（或 P2P 路径切换、关键帧请求、分辨率变化）必须整帧重同步。
+- host 的检测网格为 64×64 瓦片（8 的倍数，与 JPEG 宏块对齐），矩形为差异瓦片外接框；面积超过画布 65% 时改用整帧；每 300 个局部帧（或 P2P 路径切换、关键帧请求、分辨率变化、对端检测到序号缺口）必须整帧重同步。
 - 帧序列跨 `FrameChunk`/`FrameRect` 共享同一 `seq` 空间与 `FrameGate` 判定；`FrameAssembler` 用 `rect` 元数据参与一致性校验。
 
 ### 5.4 文件传输
