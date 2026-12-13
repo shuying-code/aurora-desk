@@ -235,6 +235,9 @@ async fn run() -> Result<(), String> {
                     break;
                 }
             }
+            ControllerEvent::FrameDecodeFailed(error) => {
+                println!("frame decode failed: {error}");
+            }
             ControllerEvent::Notice(level, text) => {
                 println!("notice {level:?}: {text}");
             }

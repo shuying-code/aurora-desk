@@ -221,6 +221,7 @@ impl RemoteFrame {
 pub enum ControllerEvent {
     Status(ControllerStatus),
     Frame(RemoteFrame),
+    FrameDecodeFailed(String),
     Cursor(CursorState),
     CursorShape(CursorShapeInfo),
     PlainVideoEnabled,
@@ -2303,10 +2304,9 @@ async fn decode_job(
     {
         Ok(Ok(frame)) => DecodeOutcome::Frame(frame),
         Ok(Err(error)) => {
-            let _ = events.try_send(ControllerEvent::Notice(
-                NoticeLevel::Warning,
-                format!("画面解码失败，已丢弃该帧: {error}"),
-            ));
+            let _ = events.try_send(ControllerEvent::FrameDecodeFailed(format!(
+                "画面解码失败，正在重建关键帧: {error}"
+            )));
             DecodeOutcome::Skipped
         }
         Err(_) => DecodeOutcome::TaskFailed,

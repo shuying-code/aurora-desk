@@ -81,6 +81,9 @@ struct RemoteView {
     cursor_shape_req: Option<(u64, Instant)>,
     resync_requested_at: Option<Instant>,
     resync_due: bool,
+    /// A partial patch cannot restore pixels lost by a dropped/decode-failed
+    /// frame. Keep the retained canvas unchanged until the next full keyframe.
+    awaiting_keyframe: bool,
     /// 最近一次把合成画面同步给本机浏览器 UI 的时间。局部帧也同步，
     /// 但按节流上限合并，避免回环编码占用过多 CPU。
     last_browser_publish: Option<Instant>,
@@ -142,6 +145,7 @@ impl Default for RemoteView {
             cursor_shape_req: None,
             resync_requested_at: None,
             resync_due: false,
+            awaiting_keyframe: true,
             last_browser_publish: None,
         }
     }
@@ -206,6 +210,23 @@ fn select_batch_frames(
     }
     pending.extend(partials);
     pending
+}
+
+/// Whether a partial frame may be composited onto the retained canvas.
+///
+/// Sequence continuity alone is not enough: after an overflow or decode
+/// failure the client deliberately stops applying partials until a full
+/// keyframe rebuilds the baseline.
+fn partial_patch_can_apply(
+    last_seq: u64,
+    seq: u64,
+    has_canvas: bool,
+    awaiting_keyframe: bool,
+) -> bool {
+    has_canvas
+        && !awaiting_keyframe
+        && last_seq != 0
+        && crate::session::partial_frame_is_contiguous(last_seq, seq)
 }
 
 pub struct AuroraApp {
@@ -723,6 +744,12 @@ impl AuroraApp {
                         }
                     }
                 }
+                ControllerEvent::FrameDecodeFailed(error) => {
+                    self.remote.awaiting_keyframe = true;
+                    self.remote.resync_due = true;
+                    notices.push((error, theme::warning()));
+                    ctx.request_repaint();
+                }
                 ControllerEvent::Cursor(cursor) => {
                     self.remote.cursor = Some(cursor);
                     ctx.request_repaint();
@@ -881,94 +908,99 @@ impl AuroraApp {
                 let canvas_size = [frame.frame_width as usize, frame.frame_height as usize];
                 let needs_base = self.remote.canvas_size != Some(canvas_size);
                 if !full
-                    && (needs_base
-                        || !crate::session::partial_frame_is_contiguous(
-                            self.remote.last_seq,
-                            frame.seq,
-                        ))
+                    && !partial_patch_can_apply(
+                        self.remote.last_seq,
+                        frame.seq,
+                        !needs_base && self.remote.texture.is_some(),
+                        self.remote.awaiting_keyframe,
+                    )
                 {
                     // A missing partial leaves a stale region until a full
-                    // keyframe rebuilds the retained canvas.
+                    // keyframe rebuilds the retained canvas. Do not apply this
+                    // patch to the old canvas: doing so can leave a ghost of
+                    // the previous pixels that survives every later patch.
+                    self.remote.awaiting_keyframe = true;
                     self.remote.resync_due = true;
+                    self.remote.last_seq = frame.seq;
+                    self.remote.displayed_monitor = Some(frame.monitor_id);
+                    continue;
                 }
+                self.remote.awaiting_keyframe = false;
                 self.remote.last_seq = frame.seq;
                 self.remote.displayed_monitor = Some(frame.monitor_id);
                 self.remote.size = canvas_size;
                 self.remote.jpeg_bytes = frame.jpeg_bytes;
-                if full || !needs_base {
-                    if full || needs_base {
-                        // Take ownership of the freshly decoded buffer (pixels are
-                        // opaque, so premultiplied and unmultiplied are identical).
-                        // H.264 keeps the original for the web/background publish
-                        // below and copies into the retained canvas instead.
-                        if matches!(frame.codec, aurora_proto::Codec::H264) {
-                            self.remote.canvas.clone_from(&frame.rgba);
-                        } else {
-                            self.remote.canvas = std::mem::take(&mut frame.rgba);
-                        }
-                        self.remote.canvas_size = Some(canvas_size);
-                        let image = egui::ColorImage::from_rgba_premultiplied(
-                            canvas_size,
-                            &self.remote.canvas,
-                        );
-                        if let Some(texture) = self.remote.texture.as_mut() {
-                            texture.set(image, egui::TextureOptions::LINEAR);
-                        } else {
-                            self.remote.texture = Some(ctx.load_texture(
-                                "remote-frame",
-                                image,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                        }
-                    } else if let Some(texture) = self.remote.texture.as_mut() {
-                        let applied = blit_rgba(
-                            &mut self.remote.canvas,
-                            canvas_size,
-                            frame.x,
-                            frame.y,
-                            frame.width,
-                            frame.height,
+                if full {
+                    // Take ownership of the freshly decoded buffer (pixels are
+                    // opaque, so premultiplied and unmultiplied are identical).
+                    // H.264 keeps the original for the web/background publish
+                    // below and copies into the retained canvas instead.
+                    if matches!(frame.codec, aurora_proto::Codec::H264) {
+                        self.remote.canvas.clone_from(&frame.rgba);
+                    } else {
+                        self.remote.canvas = std::mem::take(&mut frame.rgba);
+                    }
+                    self.remote.canvas_size = Some(canvas_size);
+                    let image =
+                        egui::ColorImage::from_rgba_premultiplied(canvas_size, &self.remote.canvas);
+                    if let Some(texture) = self.remote.texture.as_mut() {
+                        texture.set(image, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.remote.texture = Some(ctx.load_texture(
+                            "remote-frame",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                } else if let Some(texture) = self.remote.texture.as_mut() {
+                    let applied = blit_rgba(
+                        &mut self.remote.canvas,
+                        canvas_size,
+                        frame.x,
+                        frame.y,
+                        frame.width,
+                        frame.height,
+                        &frame.rgba,
+                    );
+                    if !applied {
+                        // The patch does not fit the retained canvas:
+                        // baseline desync, ask the host to resync.
+                        self.remote.awaiting_keyframe = true;
+                        self.remote.resync_due = true;
+                    } else {
+                        let patch = egui::ColorImage::from_rgba_unmultiplied(
+                            [frame.width as usize, frame.height as usize],
                             &frame.rgba,
                         );
-                        if !applied {
-                            // The patch does not fit the retained canvas:
-                            // baseline desync, ask the host to resync.
-                            self.remote.resync_due = true;
-                        } else {
-                            let patch = egui::ColorImage::from_rgba_unmultiplied(
-                                [frame.width as usize, frame.height as usize],
-                                &frame.rgba,
-                            );
-                            texture.set_partial(
-                                [frame.x as usize, frame.y as usize],
-                                patch,
-                                egui::TextureOptions::LINEAR,
-                            );
-                            // The loopback browser UI paints whole frames only,
-                            // so sync the freshly composed canvas there too
-                            // (throttled: it is re-encoded per poll on demand).
-                            if self.background_config.web_ui_enabled {
-                                let now = Instant::now();
-                                let due = self
-                                    .remote
-                                    .last_browser_publish
-                                    .map(|at| now.duration_since(at) >= Duration::from_millis(40))
-                                    .unwrap_or(true)
-                                    // 同批里的"关键帧后局部帧"必须立即同步，
-                                    // 否则浏览器画面会停在关键帧那一刻。
-                                    || batch_index > 0;
-                                if due {
-                                    self.remote.last_browser_publish = Some(now);
-                                    self.background_runtime.publish_frame(FramePacket {
-                                        session_id: frame.session_id,
-                                        seq: frame.seq,
-                                        width: frame.frame_width,
-                                        height: frame.frame_height,
-                                        image: FrameImage::Rgba(std::sync::Arc::new(
-                                            self.remote.canvas.clone(),
-                                        )),
-                                    });
-                                }
+                        texture.set_partial(
+                            [frame.x as usize, frame.y as usize],
+                            patch,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        // The loopback browser UI paints whole frames only,
+                        // so sync the freshly composed canvas there too
+                        // (throttled: it is re-encoded per poll on demand).
+                        if self.background_config.web_ui_enabled {
+                            let now = Instant::now();
+                            let due = self
+                                .remote
+                                .last_browser_publish
+                                .map(|at| now.duration_since(at) >= Duration::from_millis(40))
+                                .unwrap_or(true)
+                                // 同批里的"关键帧后局部帧"必须立即同步，
+                                // 否则浏览器画面会停在关键帧那一刻。
+                                || batch_index > 0;
+                            if due {
+                                self.remote.last_browser_publish = Some(now);
+                                self.background_runtime.publish_frame(FramePacket {
+                                    session_id: frame.session_id,
+                                    seq: frame.seq,
+                                    width: frame.frame_width,
+                                    height: frame.frame_height,
+                                    image: FrameImage::Rgba(std::sync::Arc::new(
+                                        self.remote.canvas.clone(),
+                                    )),
+                                });
                             }
                         }
                     }
@@ -1018,6 +1050,7 @@ impl AuroraApp {
         {
             if self.command(ControllerCommand::RequestKeyframe) {
                 self.remote.resync_requested_at = Some(now);
+                self.remote.awaiting_keyframe = true;
                 self.remote.resync_due = false;
             }
         }
@@ -6175,5 +6208,14 @@ mod tests {
     #[test]
     fn batch_selection_empty_batch_is_empty() {
         assert!(select_batch_frames(None, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn partial_patches_wait_for_a_keyframe_after_a_gap_or_decode_failure() {
+        assert!(!partial_patch_can_apply(10, 12, true, false));
+        assert!(!partial_patch_can_apply(10, 11, false, false));
+        assert!(!partial_patch_can_apply(10, 11, true, true));
+        assert!(!partial_patch_can_apply(0, 1, true, false));
+        assert!(partial_patch_can_apply(10, 11, true, false));
     }
 }
