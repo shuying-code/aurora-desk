@@ -433,9 +433,19 @@ async fn run() -> Result<(), String> {
         // host's input-driven capture and, on recent hosts, the
         // partial-region frame path that only ships the dirty tiles.
         let monitor_id = frame.monitor_id;
-        let hold_deadline = Instant::now() + hold;
+        let hold_started = Instant::now();
+        let hold_deadline = hold_started + hold;
         let mut step = 0_f64;
         let mut observed = Vec::new();
+        let mut hold_bytes: u64 = 0;
+        let mut hold_p2p_frames: u64 = 0;
+        let mut hold_relay_frames: u64 = 0;
+        let mut hold_full_frames: u64 = 0;
+        let mut hold_partial_frames: u64 = 0;
+        let mut hold_intervals_ms: Vec<u64> = Vec::new();
+        let mut prev_at: Option<Instant> = None;
+        let mut last_codec = frame.codec;
+        let mut last_latency_ms: Option<u32> = None;
         while Instant::now() < hold_deadline {
             if !args.frames_only {
                 step += 1.0;
@@ -455,10 +465,35 @@ async fn run() -> Result<(), String> {
                     | ControllerEvent::Status(ControllerStatus::AuthFailed(reason)) => {
                         return Err(format!("hold 阶段会话终止: {reason}"));
                     }
+                    ControllerEvent::Transport(stats) => {
+                        transport = stats;
+                    }
+                    ControllerEvent::Latency(ms) => {
+                        last_latency_ms = Some(ms);
+                    }
+                    ControllerEvent::Notice(level, text) => {
+                        println!("hold notice {level:?}: {text}");
+                    }
                     ControllerEvent::Frame(remote) => {
-                        // Buffer instead of printing: console output would
-                        // repaint the shared screen and poison the
-                        // partial-region measurements with real dirt.
+                        let now = remote.received_at;
+                        if let Some(prev) = prev_at {
+                            hold_intervals_ms
+                                .push(now.saturating_duration_since(prev).as_millis() as u64);
+                        }
+                        prev_at = Some(now);
+                        hold_bytes = hold_bytes.saturating_add(remote.jpeg_bytes as u64);
+                        if remote.via_p2p {
+                            hold_p2p_frames += 1;
+                        } else {
+                            hold_relay_frames += 1;
+                        }
+                        let is_full = remote.is_full();
+                        if is_full {
+                            hold_full_frames += 1;
+                        } else {
+                            hold_partial_frames += 1;
+                        }
+                        last_codec = remote.codec;
                         observed.push((
                             remote.seq,
                             remote.frame_width,
@@ -467,21 +502,46 @@ async fn run() -> Result<(), String> {
                             remote.y,
                             remote.width,
                             remote.height,
-                            remote.is_full(),
+                            is_full,
                         ));
-                        let _ = remote;
                     }
                     _ => {}
                 }
             }
-            tokio::time::sleep(Duration::from_millis(160)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        for (seq, fw, fh, x, y, w, h, full) in observed {
+        let elapsed_secs = hold_started.elapsed().as_secs_f64().max(0.001);
+        let total = observed.len() as u64;
+        let avg_fps = total as f64 / elapsed_secs;
+        let avg_bitrate_mbps = (hold_bytes as f64 * 8.0) / elapsed_secs / 1_000_000.0;
+        let avg_frame_bytes = if total > 0 { hold_bytes / total } else { 0 };
+        hold_intervals_ms.sort_unstable();
+        let pct = |p: usize| -> u64 {
+            if hold_intervals_ms.is_empty() {
+                0
+            } else {
+                let idx = (hold_intervals_ms.len() - 1) * p / 100;
+                hold_intervals_ms[idx]
+            }
+        };
+        for (seq, fw, fh, x, y, w, h, full) in observed.iter().take(15) {
             println!(
                 "hold frame seq={seq} canvas={fw}x{fh} patch=({x},{y}) {w}x{h} {}",
-                if full { "full" } else { "partial" }
+                if *full { "full" } else { "partial" }
             );
         }
+        if observed.len() > 15 {
+            println!("hold ... ({} more frames)", observed.len() - 15);
+        }
+        println!(
+            "hold summary frames={total} (full={hold_full_frames} partial={hold_partial_frames}) \
+             p2p={hold_p2p_frames} relay={hold_relay_frames} avg_fps={avg_fps:.2} \
+             avg_bitrate_mbps={avg_bitrate_mbps:.2} avg_frame_bytes={avg_frame_bytes} \
+             total_bytes={hold_bytes} p50_interval_ms={} p95_interval_ms={} \
+             codec={last_codec:?} latency_ms={last_latency_ms:?}",
+            pct(50),
+            pct(95),
+        );
     }
 
     session.stop();

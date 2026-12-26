@@ -369,7 +369,7 @@ pub async fn connect_with_preference(
         bail!("中继 {} 解析不到任何地址", endpoint.host);
     }
     let dual_stack = !v6.is_empty() && !v4.is_empty();
-    let v6 = connect_family(config.clone(), request.clone(), v6, deadline);
+    let v6 = connect_family(config, request.clone(), v6, deadline);
     let v4 = connect_family(config, request, v4, deadline);
     tokio::pin!(v6, v4);
     let (first_family, first, pending) = tokio::select! {
@@ -437,7 +437,7 @@ async fn connect_family(
         } else {
             deadline
         };
-        let Some(mut ws) = connect_addr(request.clone(), config.clone(), addr, addr_deadline).await
+        let Some(mut ws) = connect_addr(request.clone(), config, addr, addr_deadline).await
         else {
             continue;
         };

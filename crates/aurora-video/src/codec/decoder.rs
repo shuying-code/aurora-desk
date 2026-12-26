@@ -1,0 +1,184 @@
+//! 低延迟 H.264 硬件解码器（降低 preroll 缓冲）。
+
+use std::{
+    path::Path,
+    sync::Arc,
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use aurora_proto::MAX_FRAME_BYTES;
+
+use crate::{
+    codec::{pipe::Pipe, raw_size},
+    config::{DEFAULT_DECODER_PREROLL, MAX_PIXELS},
+    model::Gpu,
+    service::{decoder_backends, ffmpeg, gpus, vaapi_device},
+};
+
+pub struct Decoder {
+    pipe: Pipe<Arc<Vec<u8>>>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Decoder {
+    pub fn open(
+        path: &Path,
+        width: u32,
+        height: u32,
+        first: Arc<Vec<u8>>,
+    ) -> Result<(Self, Vec<u8>)> {
+        let raw_bytes = raw_size(width, height)?;
+        let gpus = gpus();
+        let backends = decoder_backends(gpus);
+        let mut last_error = None;
+        for (accelerator, format) in backends {
+            match Self::start(path, width, height, raw_bytes, accelerator, format, gpus)
+                .and_then(|mut decoder| Ok((decoder.decode(first.clone())?, decoder)))
+            {
+                Ok((pixels, decoder)) => {
+                    log::info!("H.264 hardware decoder: {accelerator} {width}x{height}");
+                    return Ok((decoder, pixels));
+                }
+                Err(error) => {
+                    log::debug!("H.264 decoder {accelerator} unavailable: {error:#}");
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("no hardware decoder")))
+    }
+
+    fn start(
+        path: &Path,
+        width: u32,
+        height: u32,
+        raw_bytes: usize,
+        accelerator: &str,
+        format: &str,
+        gpus: &[Gpu],
+    ) -> Result<Self> {
+        let mut command = ffmpeg(path);
+        command.args([
+            "-nofind_stream_info",
+            "-fflags",
+            "+noparse+nofillin",
+            "-hwaccel",
+            accelerator,
+            "-hwaccel_output_format",
+            format,
+        ]);
+        if accelerator == "vaapi" {
+            command
+                .arg("-hwaccel_device")
+                .arg(vaapi_device(gpus).context("VAAPI render node unavailable")?);
+        }
+        let filter = format!("hwdownload,format=nv12,scale={width}:{height},format=rgba");
+        command.args([
+            "-f",
+            "avi",
+            "-threads",
+            "1",
+            "-flags",
+            "+low_delay",
+            "-max_pixels",
+            &MAX_PIXELS.to_string(),
+            "-i",
+            "pipe:0",
+            "-map",
+            "0:v:0",
+            "-an",
+            "-vf",
+            &filter,
+            "-pix_fmt",
+            "rgba",
+            "-threads",
+            "1",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]);
+        let mut header = Some(avi_header(width, height));
+        let pipe = Pipe::new(
+            &mut command,
+            move |input, packet: Arc<Vec<u8>>| {
+                if let Some(header) = header.take() {
+                    input.write_all(&header)?;
+                }
+                input.write_all(b"00dc")?;
+                input.write_all(&(packet.len() as u32).to_le_bytes())?;
+                input.write_all(&packet)?;
+                if packet.len() % 2 != 0 {
+                    input.write_all(&[0])?;
+                }
+                Ok(())
+            },
+            move |output| {
+                let mut pixels = vec![0; raw_bytes];
+                output.read_exact(&mut pixels)?;
+                Ok(pixels)
+            },
+        )?;
+        Ok(Self {
+            pipe,
+            width,
+            height,
+        })
+    }
+
+    pub fn decode(&mut self, packet: Arc<Vec<u8>>) -> Result<Vec<u8>> {
+        if packet.is_empty() || packet.len() > MAX_FRAME_BYTES {
+            bail!("invalid H.264 packet size");
+        }
+        self.pipe.process(packet, DEFAULT_DECODER_PREROLL)
+    }
+}
+
+/// 最小流式 RIFF AVI 头，为本地 FFmpeg 管道提供显式包边界。
+fn avi_header(width: u32, height: u32) -> Vec<u8> {
+    fn number(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(tag);
+        number(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+    let mut main = Vec::from(*b"hdrl");
+    let mut avi = Vec::new();
+    for value in [33_333, 0, 0, 0, 0, 0, 1, 0, width, height, 0, 0, 0, 0] {
+        number(&mut avi, value);
+    }
+    chunk(&mut main, b"avih", &avi);
+    let mut stream = Vec::from(*b"strl");
+    let mut video = Vec::from(*b"vidsH264");
+    for value in [0, 0, 0, 1, 30, 0, 0, 0, u32::MAX, 0, 0, 0] {
+        number(&mut video, value);
+    }
+    chunk(&mut stream, b"strh", &video);
+    let mut bitmap = Vec::new();
+    for value in [
+        40,
+        width,
+        height,
+        1 | 24 << 16,
+        u32::from_le_bytes(*b"H264"),
+        0,
+        0,
+        0,
+        0,
+        0,
+    ] {
+        number(&mut bitmap, value);
+    }
+    chunk(&mut stream, b"strf", &bitmap);
+    chunk(&mut main, b"LIST", &stream);
+    let mut header = Vec::from(*b"RIFF\xff\xff\xff\xffAVI ");
+    chunk(&mut header, b"LIST", &main);
+    header.extend_from_slice(b"LIST\xff\xff\xff\xffmovi");
+    header
+}

@@ -113,16 +113,7 @@ impl Default for ControllerConfig {
 
 impl ControllerConfig {
     pub fn p2p_endpoint(&self) -> Result<Option<SocketAddr>> {
-        let Some(server) = self.p2p_server.as_deref().map(str::trim) else {
-            return Ok(None);
-        };
-        if server.is_empty() {
-            return Ok(None);
-        }
-        server
-            .parse()
-            .map(Some)
-            .map_err(|_| anyhow!("P2P 服务地址必须是 IP:PORT"))
+        aurora_host::derive_p2p_endpoint(&self.relay_url, self.p2p_server.as_deref())
     }
 }
 

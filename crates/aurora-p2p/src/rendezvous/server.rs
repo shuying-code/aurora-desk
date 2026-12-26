@@ -12,15 +12,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use aurora_proto::{redact_code, Role};
 use tokio::net::UdpSocket;
 use tracing::{debug, warn};
 
-use crate::{Probe, Reply, PROBE_TTL_SECS};
-
-pub const DEFAULT_P2P_PORT: u16 = 8766;
-pub const DEFAULT_MAX_ROOMS: usize = 1024;
+use crate::{
+    config::ServerConfig,
+    model::{Probe, Reply, ServerStats},
+};
 // UDP payload can be up to 65,507 bytes. Keep a full-size receive buffer so a
 // single oversized datagram cannot make `recv_from` fail with WSAEMSGSIZE on
 // Windows and terminate the service.
@@ -37,57 +37,10 @@ const STUN_BINDING_SUCCESS: u16 = 0x0101;
 const STUN_MAGIC_COOKIE: u32 = 0x2112_a442;
 const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 
-/// Runtime knobs for the rendezvous service.
-#[derive(Debug, Clone)]
-pub struct ServerConfig {
-    pub max_rooms: usize,
-    pub room_ttl: Duration,
-    /// Token bucket burst per source IP. One desktop client probes a few times
-    /// per second; the default leaves room for several clients behind one NAT.
-    pub probe_burst: f64,
-    pub probe_rate_per_second: f64,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            max_rooms: DEFAULT_MAX_ROOMS,
-            room_ttl: Duration::from_secs(PROBE_TTL_SECS),
-            probe_burst: 40.0,
-            probe_rate_per_second: 20.0,
-        }
-    }
-}
-
-impl ServerConfig {
-    fn validate(&self) -> Result<()> {
-        if self.max_rooms == 0 {
-            bail!("p2p max_rooms must be greater than zero");
-        }
-        if self.room_ttl.is_zero() {
-            bail!("p2p room_ttl must be greater than zero");
-        }
-        if self.probe_burst < 1.0 || self.probe_rate_per_second <= 0.0 {
-            bail!("p2p probe rate limits must be positive");
-        }
-        Ok(())
-    }
-}
-
-/// Snapshot suitable for `/health` and tests.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ServerStats {
-    pub rooms: usize,
-    pub max_rooms: usize,
-    pub probes: u64,
-    pub rejected: u64,
-    pub rate_limited: u64,
-    pub expired_rooms: u64,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Endpoint {
     addr: SocketAddr,
+    local: Option<SocketAddr>,
     nonce: u64,
 }
 
@@ -234,19 +187,25 @@ impl ServerState {
             probe.role,
             Endpoint {
                 addr: from,
+                local: probe.local,
                 nonce: probe.nonce,
             },
         );
         room.last_seen = now;
 
-        let peer = room
+        let peer_endpoint = room
             .peer(probe.role)
-            .filter(|endpoint| endpoint.addr.is_ipv4() == from.is_ipv4())
-            .map(|endpoint| endpoint.addr.to_string());
+            .filter(|endpoint| endpoint.addr.is_ipv4() == from.is_ipv4());
+        let peer = peer_endpoint.map(|endpoint| endpoint.addr.to_string());
+        let peer_local = peer_endpoint
+            .and_then(|endpoint| endpoint.local)
+            .filter(|addr| addr.is_ipv4() == from.is_ipv4())
+            .map(|addr| addr.to_string());
         Some(Reply {
             observed: from.to_string(),
             role: probe.role.as_str().to_string(),
             peer,
+            peer_local,
             expires_in_secs: self.config.room_ttl.as_secs().max(1),
             nonce: probe.nonce,
         })
@@ -484,8 +443,8 @@ mod tests {
         let controller = RendezvousClient::bind(server_addr).await.unwrap();
         let timeout = Duration::from_secs(3);
         let (host_peer, controller_peer) = tokio::join!(
-            host.rendezvous("ABC-DEF-GHJ", Role::Host, timeout),
-            controller.rendezvous("ABC-DEF-GHJ", Role::Controller, timeout),
+            host.rendezvous("123-456-789", Role::Host, timeout),
+            controller.rendezvous("123-456-789", Role::Controller, timeout),
         );
         let host_peer = host_peer.unwrap();
         let controller_peer = controller_peer.unwrap();
@@ -518,19 +477,19 @@ mod tests {
         let host_addr: SocketAddr = "203.0.113.10:4000".parse().unwrap();
         let controller_addr: SocketAddr = "203.0.113.20:5000".parse().unwrap();
 
-        let host = Probe::new("ABC-DEF-GHJ", Role::Host, 1).unwrap();
+        let host = Probe::new("123-456-789", Role::Host, 1).unwrap();
         let reply = state.accept_probe(&host, host_addr, now).unwrap();
         assert_eq!(reply.peer, None);
         assert_eq!(reply.nonce, 1);
 
-        let controller = Probe::new("ABC-DEF-GHJ", Role::Controller, 2).unwrap();
+        let controller = Probe::new("123-456-789", Role::Controller, 2).unwrap();
         let reply = state
             .accept_probe(&controller, controller_addr, now)
             .unwrap();
         assert_eq!(reply.peer.as_deref(), Some(host_addr.to_string().as_str()));
         assert_eq!(state.rooms.len(), 1);
 
-        let new_host = Probe::new("ABC-DEF-GHJ", Role::Host, 3).unwrap();
+        let new_host = Probe::new("123-456-789", Role::Host, 3).unwrap();
         let reply = state.accept_probe(&new_host, host_addr, now).unwrap();
         assert_eq!(
             reply.peer, None,
@@ -544,7 +503,7 @@ mod tests {
         let config = test_config();
         let ttl = config.room_ttl;
         let mut state = ServerState::new(config);
-        let probe = Probe::new("ABC-DEF-GHJ", Role::Host, 1).unwrap();
+        let probe = Probe::new("123-456-789", Role::Host, 1).unwrap();
         state.accept_probe(&probe, "203.0.113.10:4000".parse().unwrap(), now);
         state.prune(now + ttl + Duration::from_secs(1));
         assert!(state.rooms.is_empty());
@@ -558,12 +517,12 @@ mod tests {
         config.max_rooms = 1;
         let mut state = ServerState::new(config);
         state.accept_probe(
-            &Probe::new("ABC-DEF-GHJ", Role::Host, 1).unwrap(),
+            &Probe::new("123-456-789", Role::Host, 1).unwrap(),
             "203.0.113.10:4000".parse().unwrap(),
             now,
         );
         let reply = state.accept_probe(
-            &Probe::new("ABC-DEF-GH2", Role::Host, 1).unwrap(),
+            &Probe::new("123-456-782", Role::Host, 1).unwrap(),
             "203.0.113.10:4001".parse().unwrap(),
             now,
         );
@@ -596,7 +555,7 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.send_to(b"not-a-probe", server_addr).await.unwrap();
 
-        let probe = Probe::new("ABC-DEF-GHJ", Role::Host, 9).unwrap().encode();
+        let probe = Probe::new("123-456-789", Role::Host, 9).unwrap().encode();
         socket.send_to(&probe, server_addr).await.unwrap();
         let mut buffer = [0_u8; 512];
         let (len, from) =
@@ -626,7 +585,7 @@ mod tests {
             .send_to(&vec![0x58_u8; 3000], server_addr)
             .await
             .unwrap();
-        let probe = Probe::new("ABC-DEF-GHJ", Role::Host, 11).unwrap().encode();
+        let probe = Probe::new("123-456-789", Role::Host, 11).unwrap().encode();
         socket.send_to(&probe, server_addr).await.unwrap();
         let mut buffer = [0_u8; 512];
         let (len, from) =
@@ -657,7 +616,7 @@ mod tests {
         socket.send_to(b"not-a-probe", server_addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let probe = Probe::new("ABC-DEF-GHJ", Role::Host, 13).unwrap().encode();
+        let probe = Probe::new("123-456-789", Role::Host, 13).unwrap().encode();
         socket.send_to(&probe, server_addr).await.unwrap();
         let mut buffer = [0_u8; 512];
         let reply =

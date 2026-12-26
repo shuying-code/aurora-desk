@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod config;
 pub(crate) mod cursor;
 pub(crate) mod dirty;
 #[cfg(windows)]
@@ -12,9 +13,10 @@ mod video;
 
 pub mod run;
 
+pub use config::{derive_p2p_endpoint, HostConfig, HostStatus};
+
 use std::{
     collections::HashMap,
-    fmt,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -40,11 +42,11 @@ use aurora_file::{
 use aurora_net::{connect_evaluated, latest, relay_preferences, RelayChoice, RelayEndpoint};
 use aurora_p2p::{accept_host, P2pDataStats, P2P_ACK_TIMEOUT, P2P_KEEPALIVE_INTERVAL};
 use aurora_proto::{
-    decode_control, derive_p2p_session_id, encode_host, generate_password, generate_session_code,
-    image_chunks, normalize_code, redact_code, ClipboardImageAssembler, Codec, ControlMessage,
-    FrameRectInfo, HostMessage, MessageWire, ProtoError, QualityUpdate, RelayClientMessage,
-    RelayError, RelayServerMessage, SecureSession, FILE_DIGEST_PENDING, MAX_FRAME_CHUNK,
-    MAX_ROOM_CLIENTS, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
+    decode_control, derive_p2p_session_id, encode_host, image_chunks, redact_code,
+    ClipboardImageAssembler, Codec, ControlMessage, FrameRectInfo, HostMessage, MessageWire,
+    ProtoError, QualityUpdate, RelayClientMessage, RelayError, RelayServerMessage, SecureSession,
+    FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_ROOM_CLIENTS, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION,
+    ROOM_LIFETIME_SECS,
 };
 use bytes::Bytes;
 use capture::{
@@ -116,143 +118,6 @@ const DELIVERY_SLOW_BUDGET: u64 = 1800;
 /// diff, and input nudges always diff immediately. This bounds the constant
 /// full-resolution idle scan instead of paying it on every tick.
 const IDLE_DIFF_EVERY_N: u32 = 3;
-
-#[derive(Clone)]
-pub struct HostConfig {
-    pub relay_url: String,
-    pub code: Option<String>,
-    pub password: Option<String>,
-    pub device_name: String,
-    pub monitor_id: Option<u32>,
-    pub quality: u8,
-    pub max_width: u32,
-    pub target_fps: u8,
-    pub allow_input: bool,
-    /// 允许被控端在程序启动时通过 Windows UAC 预启动提权输入助手，以便
-    /// 远程键鼠能操作任务管理器等管理员窗口。`--no-elevate-input` 可关闭。
-    pub elevate_input: bool,
-    pub allow_clipboard: bool,
-    /// Optional directory for local MJPEG session recording. JPEG codec
-    /// sessions record full frames and composite partial updates there.
-    pub record_dir: Option<PathBuf>,
-    /// Directory where controller-uploaded files are written. `None` disables
-    /// incoming file transfer.
-    pub file_receive_dir: Option<PathBuf>,
-    /// Directory whose top-level regular files are offered to the controller.
-    /// `None` disables outgoing file transfer.
-    pub file_share_dir: Option<PathBuf>,
-    /// Maximum total bytes of regular files allowed in `file_receive_dir`.
-    /// `None` disables the total quota (the free-space reserve still applies).
-    pub file_receive_quota_bytes: Option<u64>,
-    /// Optional UDP rendezvous address. Empty/None keeps the relay-only path.
-    pub p2p_server: Option<String>,
-}
-
-impl fmt::Debug for HostConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HostConfig")
-            .field("relay_url", &self.relay_url)
-            .field("code", &self.code)
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
-            .field("device_name", &self.device_name)
-            .field("monitor_id", &self.monitor_id)
-            .field("quality", &self.quality)
-            .field("max_width", &self.max_width)
-            .field("target_fps", &self.target_fps)
-            .field("allow_input", &self.allow_input)
-            .field("elevate_input", &self.elevate_input)
-            .field("allow_clipboard", &self.allow_clipboard)
-            .field("record_dir", &self.record_dir)
-            .field("file_receive_dir", &self.file_receive_dir)
-            .field("file_share_dir", &self.file_share_dir)
-            .field("file_receive_quota_bytes", &self.file_receive_quota_bytes)
-            .field("p2p_server", &self.p2p_server)
-            .finish()
-    }
-}
-
-impl Default for HostConfig {
-    fn default() -> Self {
-        Self {
-            relay_url: format!("ws://127.0.0.1:{}", aurora_proto::DEFAULT_PORT),
-            code: None,
-            password: None,
-            device_name: default_device_name(),
-            monitor_id: None,
-            quality: 92,
-            max_width: 3840,
-            target_fps: 60,
-            allow_input: true,
-            elevate_input: true,
-            allow_clipboard: false,
-            record_dir: None,
-            file_receive_dir: None,
-            file_share_dir: None,
-            file_receive_quota_bytes: Some(16 * 1024 * 1024 * 1024),
-            p2p_server: None,
-        }
-    }
-}
-
-impl HostConfig {
-    pub fn validate(&self) -> Result<()> {
-        if self.relay_url.trim().is_empty() {
-            bail!("中继地址不能为空");
-        }
-        if let Some(code) = &self.code {
-            normalize_code(code).map_err(|_| anyhow!("会话码格式不正确"))?;
-        }
-        if let Some(password) = &self.password {
-            aurora_proto::validate_password(password)
-                .map_err(|_| anyhow!("密码至少 12 位，且不能全是数字或重复字符"))?;
-        }
-        if let Some(server) = self.p2p_server.as_deref().map(str::trim) {
-            if !server.is_empty() {
-                server
-                    .parse::<SocketAddr>()
-                    .map_err(|_| anyhow!("P2P 服务地址必须是 IP:PORT"))?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn p2p_endpoint(&self) -> Result<Option<SocketAddr>> {
-        let Some(server) = self.p2p_server.as_deref().map(str::trim) else {
-            return Ok(None);
-        };
-        if server.is_empty() {
-            return Ok(None);
-        }
-        server
-            .parse()
-            .map(Some)
-            .map_err(|_| anyhow!("P2P 服务地址必须是 IP:PORT"))
-    }
-
-    pub fn effective_code(&self) -> String {
-        self.code
-            .as_deref()
-            .and_then(|code| normalize_code(code).ok())
-            .unwrap_or_else(generate_session_code)
-    }
-
-    pub fn effective_password(&self) -> String {
-        self.password
-            .clone()
-            .filter(|password| aurora_proto::validate_password(password).is_ok())
-            .unwrap_or_else(generate_password)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum HostStatus {
-    Starting,
-    WaitingPeer { code: String },
-    Connected { peer: String },
-    Locked { remaining_secs: u64 },
-    Error(String),
-    Stopped,
-}
 
 pub struct HostSession {
     code: String,
@@ -826,6 +691,8 @@ struct CapturedFrame {
     delivery_permit: Option<OwnedSemaphorePermit>,
     /// Winlogon frames must never use the negotiated plaintext video path.
     sensitive: bool,
+    /// True when this frame is a self-contained keyframe (IDR for H.264, full frame for JPEG).
+    is_keyframe: bool,
 }
 
 /// A captured frame handed from the capture stage to the encode stage.
@@ -841,6 +708,7 @@ struct PendingEncode {
     rect: Option<FrameRectInfo>,
     produce_probe: bool,
     delivery_permit: Option<OwnedSemaphorePermit>,
+    force_keyframe: bool,
 }
 
 enum P2pHostEvent {
@@ -1026,14 +894,14 @@ struct SecureConnection {
 
 fn spawn_secure_connection(rect: ScreenRect, fps: u8) -> mpsc::Receiver<Result<SecureConnection>> {
     let (result_tx, result_rx) = mpsc::channel(1);
-    let _ = tokio::task::spawn_blocking(move || {
+    drop(tokio::task::spawn_blocking(move || {
         let (event_tx, event_rx) = mpsc::channel(4);
         let result = SecureBridge::connect(rect, fps, event_tx).map(|bridge| SecureConnection {
             bridge,
             events: event_rx,
         });
         let _ = result_tx.blocking_send(result);
-    });
+    }));
     result_rx
 }
 
@@ -1424,6 +1292,7 @@ async fn stream_loop(
                             rect: None,
                             delivery_permit: None,
                             sensitive: true,
+                            is_keyframe: true,
                         };
                         let _ = send_frame(link, &force_tx, &mut p2p, seq, frame).await?;
                     }
@@ -2531,6 +2400,7 @@ fn capture_stage(
             rect,
             produce_probe,
             delivery_permit,
+            force_keyframe: keyframe_requested || canvas_changed,
         });
         prev_raw = Some(sample);
         deferred_full = false;
@@ -2618,7 +2488,7 @@ fn encode_job(
     let rect = job.rect;
     let mut recovery_attempted = false;
     let mut hardware = if job.codec == Codec::H264 && *selected.borrow() == Codec::H264 {
-        match gpu.encode(job.pixels.clone(), job.quality.quality) {
+        match gpu.encode(job.pixels.clone(), job.quality.quality, job.force_keyframe) {
             Ok(hardware) => Some(hardware),
             Err(error) => {
                 tracing::warn!(%error, "hardware encoding unavailable; switching to JPEG");
@@ -2634,7 +2504,7 @@ fn encode_job(
         recovery_attempted = true;
         // 自愈探测：编码故障降级到 JPEG 后，用整帧重试同一硬件槽位
         //（槽位自带 15 秒重试间隔）。成功即切回 H.264，失败继续 JPEG。
-        match gpu.encode(job.pixels.clone(), job.quality.quality) {
+        match gpu.encode(job.pixels.clone(), job.quality.quality, true) {
             Ok(hardware) => Some(hardware),
             Err(_) => None,
         }
@@ -2653,12 +2523,20 @@ fn encode_job(
         }
         select_codec(selected, Codec::H264);
     }
-    let steady_state = hardware.as_ref().is_none_or(|(_, _, _, fresh)| !fresh);
-    let (codec, width, height, data) = match hardware {
-        Some((width, height, data, _)) => (Codec::H264, width, height, data),
+    let steady_state = hardware.as_ref().is_none_or(|(_, _, _, fresh, _)| !fresh);
+    let (codec, width, height, data, is_keyframe) = match hardware {
+        Some((width, height, data, _, is_keyframe)) => {
+            (Codec::H264, width, height, data, is_keyframe)
+        }
         None => {
             let data = Arc::new(encode_raw_jpeg(&job.pixels, job.quality.quality)?);
-            (Codec::Jpeg, job.pixels.width(), job.pixels.height(), data)
+            (
+                Codec::Jpeg,
+                job.pixels.width(),
+                job.pixels.height(),
+                data,
+                rect.is_none(),
+            )
         }
     };
     Ok(CapturedFrame {
@@ -2678,6 +2556,7 @@ fn encode_job(
         rect,
         delivery_permit: job.delivery_permit,
         sensitive: false,
+        is_keyframe,
     })
 }
 
@@ -2785,7 +2664,7 @@ fn frame_chunks(seq: u64, generation: u32, frame: &CapturedFrame) -> Result<Vec<
                 width: frame.width,
                 height: frame.height,
                 timestamp_ms: frame.timestamp_ms,
-                keyframe: true,
+                keyframe: frame.is_keyframe,
                 total_len: total,
                 offset: offset as u32,
                 data,
@@ -3311,12 +3190,6 @@ fn set_status(sender: &watch::Sender<HostStatus>, status: HostStatus) {
     let _ = sender.send(status);
 }
 
-fn default_device_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "Aurora Host".into())
-}
-
 fn key_event_log_fields(event: &aurora_proto::KeyEvent) -> (&'static str, usize) {
     match event {
         aurora_proto::KeyEvent::Text { text } => ("text", text.chars().count()),
@@ -3364,7 +3237,7 @@ mod tests {
         let config = HostConfig::default();
         let code = config.effective_code();
         let password = config.effective_password();
-        assert!(normalize_code(&code).is_ok());
+        assert!(aurora_proto::normalize_code(&code).is_ok());
         assert!(aurora_proto::validate_password(&password).is_ok());
         assert_eq!(code.len(), aurora_proto::SESSION_CODE_LEN);
     }
@@ -3407,6 +3280,7 @@ mod tests {
             rect: None,
             delivery_permit: None,
             sensitive: false,
+            is_keyframe: true,
         };
         let chunks = frame_chunks(42, 0, &frame).unwrap();
         assert_eq!(chunks.len(), 3);
@@ -3446,6 +3320,7 @@ mod tests {
             rect: Some(rect),
             delivery_permit: None,
             sensitive: false,
+            is_keyframe: false,
         };
         let chunks = frame_chunks(9, 2, &frame).unwrap();
         assert_eq!(chunks.len(), 2);

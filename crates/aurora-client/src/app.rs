@@ -981,7 +981,10 @@ impl AuroraApp {
                     // opaque, so premultiplied and unmultiplied are identical).
                     // H.264 keeps the original for the web/background publish
                     // below and copies into the retained canvas instead.
-                    if matches!(frame.codec, aurora_proto::Codec::H264) {
+                    // 仅在启用本地 Web UI 时保留 H.264 整帧副本，避免 4K 每帧无谓深拷贝 33MB。
+                    if matches!(frame.codec, aurora_proto::Codec::H264)
+                        && self.background_config.web_ui_enabled
+                    {
                         self.remote.canvas.clone_from(&frame.rgba);
                     } else {
                         self.remote.canvas = std::mem::take(&mut frame.rgba);

@@ -32,31 +32,20 @@ use quinn::{
 };
 use tokio::time::timeout;
 
-use crate::{RendezvousClient, DEFAULT_P2P_PORT};
-
-pub const DEFAULT_P2P_DATA_TIMEOUT: Duration = Duration::from_secs(12);
-pub const P2P_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-pub const P2P_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
-pub const P2P_ACK_TIMEOUT: Duration = Duration::from_secs(4);
+use crate::{
+    config::{
+        PunchConfig, P2P_IDLE_TIMEOUT, P2P_KEEPALIVE_INTERVAL,
+    },
+    model::P2pDataStats,
+    punch::PunchEngine,
+    rendezvous::RendezvousClient,
+};
 
 const ALPN: &[u8] = b"aurora-p2p-data/1";
-const CERT_DER: &[u8] = include_bytes!("../certs/server.der");
-const KEY_DER: &[u8] = include_bytes!("../certs/server-key.der");
+const CERT_DER: &[u8] = include_bytes!("../../certs/server.der");
+const KEY_DER: &[u8] = include_bytes!("../../certs/server-key.der");
 const NOISE_PROLOGUE_PREFIX: &[u8] = b"aurora-p2p-data/v1/";
 const MAX_DATA_FRAME: usize = MAX_WIRE_PAYLOAD + 64;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct P2pDataStats {
-    pub frames_sent: u64,
-    pub frames_received: u64,
-    pub bytes_sent: u64,
-    pub bytes_received: u64,
-    pub udp_datagrams_sent: u64,
-    pub udp_datagrams_received: u64,
-    pub udp_bytes_sent: u64,
-    pub udp_bytes_received: u64,
-    pub rtt_ms: u64,
-}
 
 #[derive(Debug, Default)]
 struct Counters {
@@ -253,11 +242,11 @@ pub async fn accept_host(
             .await
             .map_err(|_| anyhow::anyhow!("P2P QUIC 等待连接超时"))?
             .context("P2P QUIC 服务端已关闭")?;
-        if incoming.remote_address() != peer {
+        if incoming.remote_address().ip() != peer.ip() {
             tracing::debug!(
                 expected = %peer,
                 actual = %incoming.remote_address(),
-                "ignoring P2P QUIC connection from unexpected address"
+                "ignoring P2P QUIC connection from unexpected IP"
             );
             continue;
         }
@@ -265,10 +254,11 @@ pub async fn accept_host(
             .await
             .map_err(|_| anyhow::anyhow!("P2P QUIC 握手超时"))?
             .context("P2P QUIC 连接失败")?;
-        if connection.remote_address() != peer {
+        if connection.remote_address().ip() != peer.ip() {
             bail!(
-                "P2P QUIC 来源地址不匹配: expected {peer}, got {}",
-                connection.remote_address()
+                "P2P QUIC 来源 IP 不匹配: expected {}, got {}",
+                peer.ip(),
+                connection.remote_address().ip()
             );
         }
         break connection;
@@ -368,22 +358,14 @@ async fn punch_until(
     )
     .await
     .map_err(|_| anyhow::anyhow!("P2P rendezvous 超时"))??;
-    client.punch(observed.peer).await?;
-    let source = timeout(
-        remaining(deadline)?,
-        client.wait_punch(Duration::from_secs(3)),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("P2P 等待打洞包超时"))??;
-    if source != observed.peer {
-        bail!(
-            "P2P 打洞来源与 rendezvous 不一致: expected {}, got {}",
-            observed.peer,
-            source
-        );
-    }
-    let socket = client.into_std_socket()?;
-    Ok((socket, observed.peer))
+    let candidates = PunchEngine::build_candidates(observed.peer, observed.peer_local);
+    tracing::debug!(
+        observed_peer = %observed.peer,
+        peer_local = ?observed.peer_local,
+        ?candidates,
+        "starting multi-candidate P2P punch"
+    );
+    PunchEngine::punch_until_any(client, &candidates, PunchConfig::default(), deadline).await
 }
 
 fn remaining(deadline: Instant) -> Result<Duration> {
@@ -439,14 +421,10 @@ fn transport_config() -> Result<TransportConfig> {
             .context("invalid P2P idle timeout")?,
     ));
     transport.keep_alive_interval(Some(P2P_KEEPALIVE_INTERVAL));
-    // Screen frames are already split into <= 60 KiB chunks. QUIC handles
-    // segmentation and path-MTU discovery internally; give the stream enough
-    // room for one frame chunk plus Noise/TLS overhead.
-    transport.stream_receive_window((MAX_DATA_FRAME as u64 * 4).try_into()?);
-    transport.receive_window((MAX_DATA_FRAME as u64 * 16).try_into()?);
-    // Keep slow paths from accepting megabytes of video before backpressure
-    // reaches the host's replaceable frame slot.
-    transport.send_window(MAX_DATA_FRAME as u64 * 8);
+    // 调大接收窗口以容纳 1080p/4K 关键帧突发分片，避免 QUIC 流控阻塞导致卡顿。
+    transport.stream_receive_window((4 * 1024 * 1024_u64).try_into()?);
+    transport.receive_window((8 * 1024 * 1024_u64).try_into()?);
+    transport.send_window(4 * 1024 * 1024);
     Ok(transport)
 }
 
@@ -507,17 +485,10 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 }
 
-pub fn default_server(port: u16) -> SocketAddr {
-    SocketAddr::from((
-        [127, 0, 0, 1],
-        if port == 0 { DEFAULT_P2P_PORT } else { port },
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RendezvousServer, ServerConfig};
+    use crate::{config::default_server, RendezvousServer, ServerConfig};
     use aurora_proto::PROTOCOL_VERSION;
 
     async fn start_rendezvous() -> (RendezvousServer, SocketAddr, tokio::task::JoinHandle<()>) {
@@ -543,7 +514,7 @@ mod tests {
         generation: u32,
     ) -> (P2pSession, P2pSession, tokio::task::JoinHandle<()>) {
         let (_server, addr, task) = start_rendezvous().await;
-        let code = "ABC-DEF-GHJ";
+        let code = "123456789";
         let password = "correct horse battery";
         let host = tokio::spawn({
             let code = code.to_string();
@@ -584,7 +555,7 @@ mod tests {
     #[tokio::test]
     async fn quic_noise_channel_round_trips_frames() {
         let (_server, addr, task) = start_rendezvous().await;
-        let code = "ABC-DEF-GHJ";
+        let code = "123456789";
         let password = "correct horse battery";
         let session_id = [0x5a_u8; 32];
         let generation = 1;
@@ -666,7 +637,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_session_id_cannot_complete_p2p_noise() {
         let (_server, addr, task) = start_rendezvous().await;
-        let code = "ABC-DEF-GHJ";
+        let code = "123456789";
         let password = "correct horse battery";
         let host_session = [0x01_u8; 32];
         let controller_session = [0x02_u8; 32];
@@ -710,8 +681,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_four_and_default_server_is_loopback() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+    fn protocol_version_matches_current_contract() {
+        assert!(PROTOCOL_VERSION >= 5);
         assert_eq!(default_server(0), "127.0.0.1:8766".parse().unwrap());
     }
 

@@ -514,7 +514,7 @@ fn self_test_vector() -> Result<Value, String> {
     let params: snow::params::NoiseParams = NOISE_PARAMS
         .parse()
         .map_err(|error: snow::Error| error.to_string())?;
-    let psk = derive_psk("aurora-web-vector-password-2026", "ABC-DEF-GHJ")
+    let psk = derive_psk("aurora-web-vector-password-2026", "123456789")
         .map_err(|error| error.to_string())?;
     let initiator_static = [0x11_u8; 32];
     let initiator_ephemeral = [0x21_u8; 32];
@@ -710,7 +710,7 @@ mod tests {
     #[test]
     fn web_core_handshake_and_transport_are_wire_compatible() {
         let password = "correct horse battery staple";
-        let code = "ABC-DEF-GHJ";
+        let code = "123456789";
         let start = call_with_strings(aurora_new_session, password, code);
         assert_eq!(start["ok"], true);
         let msg1 = decode_b64(start["msg1"].as_str().unwrap()).unwrap();
@@ -911,11 +911,11 @@ mod tests {
         assert_eq!(value["msg3_len"], 64);
         assert_eq!(
             value["hash"].as_str().unwrap(),
-            "f63f7294e9257cbc98f317d01322ecf5342a4544c81b90466a6dc3cc36e1dc92"
+            "9cfbd4cbb7739e476617a3ddab2334c6dd048946a184ec0a0b2e70ee0e1449c7"
         );
         assert_eq!(
             value["ciphertext"].as_str().unwrap(),
-            "2402efa4f8f3028c82ea320652be5fb7a095389aef4d5c7d1a9962f4b10dc4d909275ceb"
+            "9448c82e071191f3b185047e6d565cc721fe15ca163d93095c6eb2739fa50bd7daee71d2"
         );
     }
 

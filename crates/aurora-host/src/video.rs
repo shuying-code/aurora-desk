@@ -28,12 +28,17 @@ pub(crate) struct GpuEncoders {
     slots: Mutex<HashMap<EncodeProfile, Arc<Mutex<EncoderSlot>>>>,
 }
 
+const KEYFRAME_RESET_COOLDOWN: Duration = Duration::from_secs(2);
+
 struct EncoderSlot {
     touched: Instant,
     encoder: Option<Encoder<EncoderPixels>>,
     last: Option<(Weak<RgbaImage>, HardwareFrame)>,
     retry_at: Option<Instant>,
+    last_reset: Option<Instant>,
 }
+
+pub(crate) type EncodedGpuFrame = (u32, u32, Arc<Vec<u8>>, bool, bool);
 
 impl GpuEncoders {
     pub(crate) fn new() -> Self {
@@ -51,7 +56,8 @@ impl GpuEncoders {
         &self,
         pixels: Arc<RgbaImage>,
         quality: u8,
-    ) -> anyhow::Result<(u32, u32, Arc<Vec<u8>>, bool)> {
+        force_keyframe: bool,
+    ) -> anyhow::Result<EncodedGpuFrame> {
         let path = self
             .ffmpeg
             .as_deref()
@@ -63,18 +69,20 @@ impl GpuEncoders {
         let slot = {
             let mut slots = self.slots.lock();
             let key = (width, height, quality);
-            if !slots.contains_key(&key) && slots.len() >= aurora_proto::MAX_ROOM_CLIENTS {
-                let oldest = slots
+            if !slots.contains_key(&key) {
+                // 主动释放闲置的旧分辨率硬件编码器槽位，避免 GPU（如 RX 580）
+                // 因并行编码会话数耗尽而退回到慢速 h264_mf 或 JPEG。
+                let idle_keys: Vec<EncodeProfile> = slots
                     .iter()
-                    .filter(|(_, slot)| Arc::strong_count(slot) == 1)
-                    .map(|(key, slot)| (*key, slot.lock().touched))
-                    .min_by_key(|(_, touched)| *touched)
-                    .map(|(key, _)| key);
-                if let Some(key) = oldest {
-                    slots.remove(&key);
-                } else {
-                    anyhow::bail!("all hardware encoders are busy");
+                    .filter(|(k, s)| **k != key && Arc::strong_count(s) == 1)
+                    .map(|(k, _)| *k)
+                    .collect();
+                for idle_key in idle_keys {
+                    slots.remove(&idle_key);
                 }
+            }
+            if !slots.contains_key(&key) && slots.len() >= aurora_proto::MAX_ROOM_CLIENTS {
+                anyhow::bail!("all hardware encoders are busy");
             }
             slots
                 .entry(key)
@@ -84,18 +92,33 @@ impl GpuEncoders {
                         encoder: None,
                         last: None,
                         retry_at: None,
+                        last_reset: None,
                     }))
                 })
                 .clone()
         };
         let mut slot = slot.lock();
         slot.touched = Instant::now();
-        if let Some((previous, frame)) = &slot.last {
-            if previous
-                .upgrade()
-                .is_some_and(|previous| Arc::ptr_eq(&previous, &pixels))
-            {
-                return Ok((frame.0, frame.1, frame.2.clone(), false));
+        let mut reset_applied = false;
+        if force_keyframe
+            && slot.encoder.is_some()
+            && slot
+                .last_reset
+                .is_none_or(|at| at.elapsed() >= KEYFRAME_RESET_COOLDOWN)
+        {
+            // 长 GOP（P 帧）模式下，关键帧请求触发编码器重置；加 2 秒冷却防止连续重启 FFmpeg 进程。
+            slot.encoder = None;
+            slot.last = None;
+            reset_applied = true;
+        }
+        if !reset_applied {
+            if let Some((previous, frame)) = &slot.last {
+                if previous
+                    .upgrade()
+                    .is_some_and(|previous| Arc::ptr_eq(&previous, &pixels))
+                {
+                    return Ok((frame.0, frame.1, frame.2.clone(), false, false));
+                }
             }
         }
         if slot.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -105,19 +128,34 @@ impl GpuEncoders {
         let fresh = slot.encoder.is_none();
         let encoded = if let Some(encoder) = &mut slot.encoder {
             encoder
-                .encode(raw)
-                .map(|data| (encoder.width, encoder.height, Arc::new(data)))
+                .encode_packet(raw)
+                .map(|packet| (encoder.width, encoder.height, Arc::new(packet.data), packet.is_keyframe))
         } else {
-            Encoder::open(path, width, height, quality, raw).map(|(encoder, data)| {
-                let result = (encoder.width, encoder.height, Arc::new(data));
+            Encoder::open_with_config(
+                path,
+                width,
+                height,
+                quality,
+                aurora_video::VideoEncoderConfig::default(),
+                raw,
+            )
+            .map(|(encoder, packet)| {
+                let result = (
+                    encoder.width,
+                    encoder.height,
+                    Arc::new(packet.data),
+                    packet.is_keyframe,
+                );
                 slot.encoder = Some(encoder);
+                slot.last_reset = Some(Instant::now());
                 result
             })
         };
         match encoded {
-            Ok(frame) => {
+            Ok((w, h, data, is_keyframe)) => {
+                let frame = (w, h, data);
                 slot.last = Some((Arc::downgrade(&pixels), frame.clone()));
-                Ok((frame.0, frame.1, frame.2, fresh))
+                Ok((frame.0, frame.1, frame.2, fresh, is_keyframe))
             }
             Err(error) => {
                 slot.encoder = None;
@@ -129,14 +167,13 @@ impl GpuEncoders {
     }
 }
 
-const PRESSURE_WINDOW: Duration = Duration::from_secs(1);
+const PRESSURE_WINDOW: Duration = Duration::from_secs(2);
 /// Two congested bandwidth reports within this window confirm that the link
 /// itself drains frames slower than the current settings demand.
 const BANDWIDTH_WINDOW: Duration = Duration::from_secs(2);
-/// Any adaptation step is spaced by this minimum interval so the send-pressure
-/// produce-pressure and bandwidth paths cannot double-escalate at the same
-/// moment.
-const CHANGE_STEP: Duration = Duration::from_millis(500);
+/// Any adaptation step is spaced by this minimum interval so resolution
+/// changes cannot cycle faster than hardware encoder startup.
+const CHANGE_STEP: Duration = Duration::from_millis(1500);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 /// A resolution recovery must be backed by a sustained run of fast encodes,
 /// not a single quiet sample between two expensive frames.
@@ -207,8 +244,12 @@ impl AdaptiveVideo {
             }
         }
         if slow_encode {
-            self.last_slow = Some(now);
-            changed |= self.level_down(now);
+            // 与 replaced / slow_delivery 一致：要求窗口内连续 2 次慢编码再降档，
+            // 避免单帧偶发抖动直接把 4K 硬件编码器推入降档重建风暴。
+            let previous = self.last_slow.replace(now);
+            if previous.is_some_and(|at| now.duration_since(at) <= PRESSURE_WINDOW) {
+                changed |= self.level_down(now);
+            }
         }
         if slow_delivery {
             let previous = self.last_congested.replace(now);
@@ -285,15 +326,15 @@ mod tests {
             target_fps: 60,
             monitor_id: Some(2),
         };
-        assert!(!video.observe_pressure(true, false, false, start + Duration::from_secs(1)));
-        assert!(video.observe_pressure(true, false, false, start + Duration::from_millis(1100)));
+        assert!(!video.observe_pressure(true, false, false, start + Duration::from_secs(2)));
+        assert!(video.observe_pressure(true, false, false, start + Duration::from_millis(2100)));
         let reduced = video.settings(&preferred);
         assert!(reduced.max_width < preferred.max_width);
         assert!(reduced.quality < preferred.quality);
         assert!(reduced.target_fps < preferred.target_fps);
         assert_eq!(reduced.monitor_id, preferred.monitor_id);
-        assert!(!video.observe_pressure(false, false, false, start + Duration::from_millis(5500)));
-        let mut now = start + Duration::from_secs(7);
+        assert!(!video.observe_pressure(false, false, false, start + Duration::from_millis(6500)));
+        let mut now = start + Duration::from_secs(8);
         let mut recovered = false;
         for _ in 0..PRODUCE_FAST_FRAMES {
             recovered |= video.recover(true, now);
@@ -304,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn one_slow_produce_tick_reduces_video_and_sustained_fast_produce_recovers() {
+    fn repeated_slow_produce_ticks_reduce_video_and_sustained_fast_produce_recovers() {
         let start = Instant::now();
         let mut video = AdaptiveVideo::new(start);
         let preferred = QualityUpdate {
@@ -313,12 +354,14 @@ mod tests {
             target_fps: 60,
             monitor_id: Some(2),
         };
-        assert!(video.observe_pressure(false, true, false, start + Duration::from_secs(1)));
+        // 单次慢帧抖动不误降档，窗口内第 2 次确认才降档。
+        assert!(!video.observe_pressure(false, true, false, start + Duration::from_secs(2)));
+        assert!(video.observe_pressure(false, true, false, start + Duration::from_millis(2500)));
         let reduced = video.settings(&preferred);
         assert!(reduced.max_width < preferred.max_width);
         assert!(reduced.quality < preferred.quality);
         assert!(reduced.target_fps < preferred.target_fps);
-        let mut now = start + Duration::from_secs(7);
+        let mut now = start + Duration::from_secs(8);
         for _ in 1..PRODUCE_FAST_FRAMES {
             assert!(!video.recover(true, now));
             now += Duration::from_millis(20);
@@ -332,13 +375,14 @@ mod tests {
         let start = Instant::now();
         let mut video = AdaptiveVideo::new(start);
         let preferred = QualityUpdate::default();
-        assert!(video.observe_pressure(false, true, false, start + Duration::from_secs(1)));
+        assert!(!video.observe_pressure(false, true, false, start + Duration::from_secs(2)));
+        assert!(video.observe_pressure(false, true, false, start + Duration::from_millis(2500)));
         let reduced = video.settings(&preferred);
         assert!(reduced.max_width < preferred.max_width);
-        assert!(!video.observe_pressure(false, false, false, start + Duration::from_secs(8)));
-        assert!(!video.recover(false, start + Duration::from_secs(8)));
+        assert!(!video.observe_pressure(false, false, false, start + Duration::from_secs(9)));
+        assert!(!video.recover(false, start + Duration::from_secs(9)));
         assert_eq!(video.settings(&preferred).max_width, reduced.max_width);
-        let mut now = start + Duration::from_secs(9);
+        let mut now = start + Duration::from_secs(10);
         for _ in 1..PRODUCE_FAST_FRAMES {
             assert!(!video.recover(true, now));
             now += Duration::from_millis(20);
@@ -352,11 +396,12 @@ mod tests {
         let start = Instant::now();
         let mut video = AdaptiveVideo::new(start);
         let preferred = QualityUpdate::default();
-        assert!(video.observe_pressure(false, true, false, start + Duration::from_secs(1)));
+        assert!(!video.observe_pressure(false, true, false, start + Duration::from_secs(2)));
+        assert!(video.observe_pressure(false, true, false, start + Duration::from_millis(2500)));
         let reduced = video.settings(&preferred);
         assert!(reduced.max_width < preferred.max_width);
 
-        let mut now = start + Duration::from_secs(8);
+        let mut now = start + Duration::from_secs(9);
         for _ in 1..PRODUCE_FAST_FRAMES {
             assert!(!video.recover(true, now));
             now += Duration::from_millis(20);
@@ -436,8 +481,8 @@ mod tests {
             target_fps: 60,
             monitor_id: None,
         };
-        assert!(!video.observe_pressure(true, false, false, start + Duration::from_secs(1)));
-        assert!(video.observe_pressure(true, false, false, start + Duration::from_millis(1100)));
+        assert!(!video.observe_pressure(true, false, false, start + Duration::from_secs(2)));
+        assert!(video.observe_pressure(true, false, false, start + Duration::from_millis(2100)));
         let reduced = video.settings(&preferred);
         assert!(reduced.max_width < preferred.max_width);
         assert!(reduced.quality < preferred.quality);
@@ -471,13 +516,12 @@ mod tests {
             target_fps: 30,
             monitor_id: None,
         };
-        for step in 0..MAX_LEVEL {
-            assert!(video.observe_pressure(
-                false,
-                true,
-                false,
-                start + Duration::from_millis(500 + u64::from(step) * 600)
-            ));
+        // 初始预热需要至少 1 次确认 + 间隔 CHANGE_STEP(1.5s) 后逐级降档。
+        let mut t = start + Duration::from_millis(1600);
+        assert!(!video.observe_pressure(false, true, false, t));
+        for _ in 0..MAX_LEVEL {
+            t += Duration::from_millis(1600);
+            assert!(video.observe_pressure(false, true, false, t));
         }
         let reduced = video.settings(&preferred);
         assert_eq!(reduced.max_width, 1228);

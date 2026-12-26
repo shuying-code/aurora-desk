@@ -1056,16 +1056,17 @@ impl FrameAssembler {
             ),
             _ => return Err(ProtoError::Protocol("not a frame payload".into())),
         };
+        // V2 支持 H.264 长 GOP P 帧（keyframe=false）与 IDR 关键帧（keyframe=true），
+        // 仍严格禁止局部矩形并要求偶数宽高。
         if codec == Codec::H264
             && (rect.is_some()
-                || !keyframe
                 || width % 2 != 0
                 || height % 2 != 0
                 || !(2..=3840).contains(&width)
                 || !(2..=4320).contains(&height))
         {
             return Err(ProtoError::Protocol(
-                "invalid H.264 keyframe metadata".into(),
+                "invalid H.264 frame metadata".into(),
             ));
         }
         if let Some(rect) = rect {
@@ -1609,10 +1610,10 @@ mod tests {
 
     #[test]
     fn password_derivation_is_stable_and_salt_bound() {
-        let first = derive_psk("correct horse battery", "ABC-DEF-GHJ").unwrap();
-        let second = derive_psk("correct horse battery", "ABC-DEF-GHJ").unwrap();
-        let other = derive_psk("correct horse battery!", "ABC-DEF-GHJ").unwrap();
-        let other_room = derive_psk("correct horse battery", "ABC-DEF-GHK").unwrap();
+        let first = derive_psk("correct horse battery", "123456789").unwrap();
+        let second = derive_psk("correct horse battery", "123456789").unwrap();
+        let other = derive_psk("correct horse battery!", "123456789").unwrap();
+        let other_room = derive_psk("correct horse battery", "123456780").unwrap();
         assert_eq!(first.as_ref(), second.as_ref());
         assert_ne!(first.as_ref(), other.as_ref());
         assert_ne!(first.as_ref(), other_room.as_ref());
@@ -1697,9 +1698,9 @@ mod tests {
 
     #[test]
     fn code_room_ids_are_stable_and_distinct() {
-        let a = room_id_for_code("ABC-DEF-GHJ").unwrap();
-        let b = room_id_for_code("abc def ghj").unwrap();
-        let c = room_id_for_code("ABC-DEF-GHK").unwrap();
+        let a = room_id_for_code("123456789").unwrap();
+        let b = room_id_for_code("123 456 789").unwrap();
+        let c = room_id_for_code("123456780").unwrap();
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
@@ -1774,8 +1775,8 @@ mod tests {
         let mut controller = MemoryWire { tx: a_tx, rx: b_rx };
         let mut host = MemoryWire { tx: b_tx, rx: a_rx };
         let (controller_session, host_session) = tokio::join!(
-            handshake_initiator("correct horse battery", "ABC-DEF-GHJ", &mut controller),
-            handshake_responder("correct horse battery", "ABC-DEF-GHJ", &mut host)
+            handshake_initiator("correct horse battery", "123456789", &mut controller),
+            handshake_responder("correct horse battery", "123456789", &mut host)
         );
         let mut controller_session = controller_session.unwrap();
         let mut host_session = host_session.unwrap();
@@ -1791,8 +1792,8 @@ mod tests {
         let mut controller = MemoryWire { tx: a_tx, rx: b_rx };
         let mut host = MemoryWire { tx: b_tx, rx: a_rx };
         let (controller_result, host_result) = tokio::join!(
-            handshake_initiator("wrong password", "ABC-DEF-GHJ", &mut controller),
-            handshake_responder("correct horse battery", "ABC-DEF-GHJ", &mut host)
+            handshake_initiator("wrong password", "123456789", &mut controller),
+            handshake_responder("correct horse battery", "123456789", &mut host)
         );
         assert!(controller_result.is_err() || host_result.is_err());
     }
@@ -1806,8 +1807,8 @@ mod tests {
         // The initiator half of XXpsk3 does not contain a PSK-bound payload,
         // so a wrong password is only observable by the responder.
         let (_, host_result) = tokio::join!(
-            handshake_initiator("wrong password", "ABC-DEF-GHJ", &mut controller),
-            handshake_responder("correct horse battery", "ABC-DEF-GHJ", &mut host)
+            handshake_initiator("wrong password", "123456789", &mut controller),
+            handshake_responder("correct horse battery", "123456789", &mut host)
         );
         assert!(matches!(host_result, Err(ProtoError::AuthFailed)));
     }
@@ -2144,24 +2145,24 @@ mod tests {
     fn p2p_session_id_binds_both_tokens_and_code() {
         let client = [0x11_u8; 32];
         let host = [0x22_u8; 32];
-        let first = derive_p2p_session_id("ABC-DEF-GHJ", &client, &host).unwrap();
-        let second = derive_p2p_session_id("abc def ghj", &client, &host).unwrap();
+        let first = derive_p2p_session_id("123456789", &client, &host).unwrap();
+        let second = derive_p2p_session_id("123 456 789", &client, &host).unwrap();
         assert_eq!(first, second);
         assert_ne!(
             first,
-            derive_p2p_session_id("ABC-DEF-GHK", &client, &host).unwrap()
+            derive_p2p_session_id("123456780", &client, &host).unwrap()
         );
         let mut other_client = client;
         other_client[0] ^= 1;
         assert_ne!(
             first,
-            derive_p2p_session_id("ABC-DEF-GHJ", &other_client, &host).unwrap()
+            derive_p2p_session_id("123456789", &other_client, &host).unwrap()
         );
         let mut other_host = host;
         other_host[0] ^= 1;
         assert_ne!(
             first,
-            derive_p2p_session_id("ABC-DEF-GHJ", &client, &other_host).unwrap()
+            derive_p2p_session_id("123456789", &client, &other_host).unwrap()
         );
     }
 

@@ -538,7 +538,7 @@ fn broker_loop() -> Result<()> {
             CreateNamedPipeW(
                 name.as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                0 | 8,
+                8,
                 1,
                 64 * 1024,
                 64 * 1024,
@@ -1286,7 +1286,7 @@ fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<(
         CreateNamedPipeW(
             name.as_ptr(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            0 | 8,
+            8,
             1,
             8 * 1024 * 1024,
             64 * 1024,

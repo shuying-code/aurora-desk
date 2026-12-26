@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    io,
     net::IpAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -68,6 +67,7 @@ pub(crate) enum ChangePasswordError {
 }
 
 impl AdminAuth {
+    #[cfg(test)]
     pub(crate) fn disabled() -> Self {
         Self {
             credentials: None,
@@ -251,7 +251,8 @@ impl AdminAuth {
 }
 
 /// Persist a password hash to the config file.
-pub(crate) fn save_password_hash(path: &PathBuf, hash: &[u8; 32]) -> io::Result<()> {
+#[cfg(test)]
+pub(crate) fn save_password_hash(path: &PathBuf, hash: &[u8; 32]) -> std::io::Result<()> {
     let encoded = URL_SAFE_NO_PAD.encode(hash);
     fs::write(path, format!("{encoded}\n"))
 }
