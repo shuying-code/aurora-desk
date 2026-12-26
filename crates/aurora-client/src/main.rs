@@ -3,13 +3,20 @@
 
 #[cfg(not(target_os = "android"))]
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 合并后的单文件客户端同时承担 Windows 安全桌面 LocalSystem 服务与 Winlogon 助手。
+    // 必须在挂接控制台或初始化 GUI 之前直接转交服务调度器。
+    #[cfg(windows)]
+    if args.first().map(String::as_str) == Some(aurora_host::secure::SECURE_SERVICE_FLAG) {
+        std::process::exit(aurora_host::secure::service_cli_with_args(&args[1..]));
+    }
+
     // GUI 子系统进程默认没有控制台；`host` / `probe` 子命令从终端启动时先挂回
     // 父控制台，会话码、错误提示等输出照常可见（双击启动时父进程没有控制台，
     // 挂接失败，进程保持无窗口）。
     #[cfg(windows)]
     attach_parent_console();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     // 被控端在普通权限下按需提权的输入助手进程。
     #[cfg(windows)]
     if let Some((port, token, user_sid)) = input_helper_request(&args) {

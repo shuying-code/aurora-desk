@@ -95,6 +95,17 @@ impl AppState {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("probe") {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "aurora_p2p=warn".into()),
+            )
+            .init();
+        return run_probe_cli(&args[1..]).await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -148,6 +159,85 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeAction {
+    Help,
+    Run {
+        server: SocketAddr,
+        code: String,
+        role: aurora_proto::Role,
+        timeout: Duration,
+    },
+}
+
+fn parse_probe_args(args: &[String]) -> anyhow::Result<ProbeAction> {
+    let mut server = None;
+    let mut code = None;
+    let mut role = None;
+    let mut timeout = Duration::from_secs(15);
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let mut next_value = |name: &str| {
+            iter.next()
+                .map(String::as_str)
+                .ok_or_else(|| anyhow::anyhow!("{name} 缺少参数值"))
+        };
+        match arg.as_str() {
+            "--server" => server = Some(next_value("--server")?.to_string()),
+            "--code" => code = Some(next_value("--code")?.to_string()),
+            "--role" => {
+                role = Some(match next_value("--role")? {
+                    "host" => aurora_proto::Role::Host,
+                    "controller" => aurora_proto::Role::Controller,
+                    other => anyhow::bail!("未知角色: {other}"),
+                })
+            }
+            "--timeout" => {
+                timeout = Duration::from_secs(
+                    next_value("--timeout")?
+                        .parse::<u64>()
+                        .map_err(|_| anyhow::anyhow!("--timeout 必须是秒数"))?
+                        .max(1),
+                )
+            }
+            "-h" | "--help" => return Ok(ProbeAction::Help),
+            other => anyhow::bail!("未知参数: {other}"),
+        }
+    }
+    let server: SocketAddr = server
+        .ok_or_else(|| anyhow::anyhow!("缺少 --server"))?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("--server 必须为 IP:PORT"))?;
+    let code = code.ok_or_else(|| anyhow::anyhow!("缺少 --code"))?;
+    let role = role.ok_or_else(|| anyhow::anyhow!("缺少 --role"))?;
+    Ok(ProbeAction::Run {
+        server,
+        code,
+        role,
+        timeout,
+    })
+}
+
+async fn run_probe_cli(args: &[String]) -> anyhow::Result<()> {
+    match parse_probe_args(args)? {
+        ProbeAction::Help => {
+            println!(
+                "aurora-relay probe --server IP:PORT --code CODE --role host|controller \
+                 [--timeout SECS]"
+            );
+            Ok(())
+        }
+        ProbeAction::Run {
+            server,
+            code,
+            role,
+            timeout,
+        } => aurora_p2p::run_probe(server, code, role, timeout)
+            .await
+            .map_err(|err| anyhow::anyhow!("aurora-relay probe failed: {err}")),
+    }
 }
 
 async fn start_p2p() -> anyhow::Result<Option<RendezvousServer>> {
@@ -353,6 +443,61 @@ mod test_shims {
 
 #[cfg(test)]
 use test_shims::*;
+
+#[cfg(test)]
+mod probe_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parse_probe_args_supports_help_and_valid_flags() {
+        assert_eq!(
+            parse_probe_args(&["--help".into()]).unwrap(),
+            ProbeAction::Help
+        );
+        assert_eq!(
+            parse_probe_args(&[
+                "--server".into(),
+                "127.0.0.1:8765".into(),
+                "--code".into(),
+                "123456789".into(),
+                "--role".into(),
+                "host".into(),
+                "--timeout".into(),
+                "10".into(),
+            ])
+            .unwrap(),
+            ProbeAction::Run {
+                server: "127.0.0.1:8765".parse().unwrap(),
+                code: "123456789".into(),
+                role: aurora_proto::Role::Host,
+                timeout: Duration::from_secs(10),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_probe_args_rejects_invalid_inputs() {
+        assert!(parse_probe_args(&[]).is_err());
+        assert!(parse_probe_args(&[
+            "--server".into(),
+            "not-an-addr".into(),
+            "--code".into(),
+            "123456789".into(),
+            "--role".into(),
+            "host".into(),
+        ])
+        .is_err());
+        assert!(parse_probe_args(&[
+            "--server".into(),
+            "127.0.0.1:8765".into(),
+            "--code".into(),
+            "123456789".into(),
+            "--role".into(),
+            "invalid".into(),
+        ])
+        .is_err());
+    }
+}
 
 #[cfg(test)]
 include!("main_tests.rs");

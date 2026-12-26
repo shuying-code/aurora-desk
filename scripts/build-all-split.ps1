@@ -21,8 +21,8 @@ Push-Location $repoRoot
 try {
     $offlineArgs = @()
     if ($Offline) { $offlineArgs = @('--offline') }
-    Write-Host "==> cargo build --workspace --release"
-    cargo build --workspace --release @offlineArgs
+    Write-Host "==> cargo build --release (aurora-client, aurora-relay)"
+    cargo build --release -p aurora-client --bin aurora-client -p aurora-relay --bin aurora-relay @offlineArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
@@ -37,17 +37,17 @@ try {
         }
     }
 
-    # server: relay (embeds web console / browser client) + standalone P2P rendezvous
+    # server: single unified binary (embeds web console, browser client, P2P rendezvous and probe subcommand)
     $serverPackage = @{
         Dir = Join-Path $repoRoot "dist\aurora-server-windows-x64"
         Zip = Join-Path $repoRoot "dist\aurora-server-windows-x64.zip"
         Bins = @("aurora-relay.exe")
     }
-    # client: single unified binary (host / probe are subcommands)
+    # client: single unified binary (GUI, host, probe, and Windows secure desktop service)
     $clientPackage = @{
         Dir = Join-Path $repoRoot "dist\aurora-client-windows-x64"
         Zip = Join-Path $repoRoot "dist\aurora-client-windows-x64.zip"
-        Bins = @("aurora-client.exe", "aurora-secure-service.exe")
+        Bins = @("aurora-client.exe")
     }
 
     $release = Join-Path $TargetDir "release"

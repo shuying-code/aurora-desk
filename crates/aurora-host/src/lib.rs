@@ -10,6 +10,8 @@ pub mod permissions;
 mod platform;
 mod record;
 mod video;
+#[cfg(windows)]
+mod wgc_capture;
 
 pub mod run;
 
@@ -20,7 +22,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -709,6 +711,7 @@ struct PendingEncode {
     produce_probe: bool,
     delivery_permit: Option<OwnedSemaphorePermit>,
     force_keyframe: bool,
+    bypass_cache: bool,
 }
 
 enum P2pHostEvent {
@@ -955,6 +958,7 @@ async fn stream_loop(
     let (force_tx, force_rx) = watch::channel(());
     let (codec_tx, codec_rx) = watch::channel(initial_codec);
     let jpeg_requested = Arc::new(AtomicBool::new(false));
+    let h264_in_flight = Arc::new(AtomicUsize::new(0));
     // When a recorder is active the session keeps burning the cursor into
     // pixels so the saved MJPEG looks the same as legacy sessions, and skips
     // the separate cursor metadata channel to avoid a double cursor.
@@ -970,6 +974,7 @@ async fn stream_loop(
     let encode_tx = capture_tx.clone();
     let capture_shapes = shapes.clone();
     let capture_delivery_gate = delivery_gate.clone();
+    let capture_in_flight = h264_in_flight.clone();
     let capture_task = tokio::task::spawn_blocking(move || {
         capture_stage(
             capture_initial,
@@ -985,11 +990,13 @@ async fn stream_loop(
             overlay_cursor,
             cursor_meta_active,
             capture_shapes,
+            capture_in_flight,
         );
     });
     let encoder_codec = codec_tx.clone();
     let encoder_gpu = gpu.clone();
     let encode_no_jpeg = jpeg_requested.clone();
+    let encode_in_flight = h264_in_flight.clone();
     let encode_task = tokio::task::spawn_blocking(move || {
         encode_stage(
             pending_rx,
@@ -998,6 +1005,7 @@ async fn stream_loop(
             &encoder_gpu,
             client_h264,
             &encode_no_jpeg,
+            &encode_in_flight,
         );
     });
     let mut video = AdaptiveVideo::new(Instant::now());
@@ -1008,6 +1016,7 @@ async fn stream_loop(
     // Throttles full-resync pokes so a congested link cannot livelock the
     // capture/encode pipeline into producing keyframes at full capture rate.
     let mut last_force_full: Option<Instant> = None;
+    let mut pending_resync = false;
     let mut last_control = Instant::now();
     let mut liveness = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1083,6 +1092,9 @@ async fn stream_loop(
     loop {
         tokio::select! {
             _ = lock_tick.tick() => {
+                if !secure_active && pending_resync {
+                    maybe_force_full(&force_tx, &mut last_force_full);
+                }
                 let Some(active) = platform::secure_desktop_active() else {
                     continue;
                 };
@@ -1335,6 +1347,7 @@ async fn stream_loop(
                         let capture_ms = frame.capture_ms;
                         let encode_ms = frame.encode_ms;
                         let frame_rect = frame.rect;
+                        let frame_is_full_keyframe = frame.rect.is_none() && frame.is_keyframe;
                         if let Some(recorder) = recorder.as_mut() {
                             recorder.push(
                                 frame.codec,
@@ -1360,11 +1373,11 @@ async fn stream_loop(
                                 );
                             }
                         }
-                        if replaced && frame_rect.is_some() {
-                            // A lost partial patch can leave a stale region on
-                            // the controller canvas. Full-frame replacements
-                            // are self-contained (H.264 is all-IDR), so forcing
-                            // another 4K keyframe there only amplifies load.
+                        if update_resync_state(&mut pending_resync, replaced, frame_is_full_keyframe)
+                        {
+                            // 无论是局部补丁、JPEG 整帧还是 H.264 帧被发送队列丢弃，
+                            // capture_stage 的 prev_raw 均已推进；必须要求重发关键帧，
+                            // 否则桌面转入静止后控制端会永久停在旧画面。
                             maybe_force_full(&force_tx, &mut last_force_full);
                         }
                         // Sparse partial updates are normal on a quiet desktop.
@@ -2150,6 +2163,7 @@ fn capture_stage(
     overlay_cursor: bool,
     cursor_meta: bool,
     shapes: Arc<parking_lot::Mutex<HashMap<u64, crate::cursor::CursorShapeData>>>,
+    h264_in_flight: Arc<AtomicUsize>,
 ) {
     let mut source = match CaptureCache::new() {
         Ok(source) => source,
@@ -2169,6 +2183,7 @@ fn capture_stage(
     let mut partials_since_full: u32 = 0;
     let mut idle_ticks: u32 = 0;
     let mut deferred_full = false;
+    let mut h264_flush_left: usize = 0;
     let mut next_slot = Some(tokio::time::Instant::now());
     let mut next_cursor = cursor_meta.then(|| tokio::time::Instant::now() + CURSOR_SAMPLE_INTERVAL);
     loop {
@@ -2207,6 +2222,9 @@ fn capture_stage(
         }
         let codec = *codec.borrow_and_update();
         let codec_changed = last_codec.replace(codec) != Some(codec);
+        if codec != Codec::H264 {
+            h264_flush_left = 0;
+        }
         let quality = settings.borrow_and_update().clone();
         let requested = quality.monitor_id.unwrap_or(initial_monitor_id);
         if requested != monitor_id {
@@ -2215,6 +2233,7 @@ fn capture_stage(
             prev_delivery_size = None;
             partials_since_full = 0;
             idle_ticks = 0;
+            h264_flush_left = 0;
             last_shape_hash = None;
             last_cursor = None;
         }
@@ -2284,8 +2303,13 @@ fn capture_stage(
         let pixels_unchanged = prev_raw
             .as_ref()
             .is_some_and(|previous| Arc::ptr_eq(&previous.pixels, &sample.pixels));
+        let mut h264_flush = false;
         if codec == Codec::H264 && pixels_unchanged && !keyframe_requested && !canvas_changed {
-            continue;
+            if h264_flush_left > 0 {
+                h264_flush = true;
+            } else {
+                continue;
+            }
         }
         // Idle-screen cadence: once a tick produced no change, re-diff only
         // every IDLE_DIFF_EVERY_N-th timer tick. The previous reference is
@@ -2300,7 +2324,7 @@ fn capture_stage(
         // tile differs the frame is skipped before any downscale. When only a
         // small region changed, only that region is downscaled and encoded, so
         // cursor and typing updates no longer pay for a full-canvas resize.
-        let full_dirty = if skip_diff {
+        let full_dirty = if skip_diff || h264_flush {
             None
         } else {
             match previous.as_ref() {
@@ -2314,14 +2338,20 @@ fn capture_stage(
         // need a new full IDR for an unchanged desktop. WGC may hand over a
         // fresh Arc even when every pixel is identical, so the pointer check
         // above is not enough; use the same tile diff as the JPEG path as an
-        // idle gate. A real change still sends one full frame.
+        // idle gate. When the encoder pipeline has `in_flight` primed frames,
+        // push duplicate tail frames to flush the newest picture out before
+        // going idle.
         if codec == Codec::H264
             && previous.is_some()
             && !keyframe_requested
             && !canvas_changed
             && full_dirty.is_none()
         {
-            continue;
+            if h264_flush_left > 0 {
+                h264_flush = true;
+            } else {
+                continue;
+            }
         }
         if full_dirty.is_some() || !matches!(wake, CaptureWake::Timer) {
             idle_ticks = 0;
@@ -2398,10 +2428,18 @@ fn capture_stage(
             quality: quality.clone(),
             capture_ms,
             rect,
-            produce_probe,
+            produce_probe: produce_probe && !h264_flush,
             delivery_permit,
-            force_keyframe: keyframe_requested || canvas_changed,
+            force_keyframe: !h264_flush && (keyframe_requested || canvas_changed),
+            bypass_cache: h264_flush,
         });
+        if codec == Codec::H264 {
+            if h264_flush {
+                h264_flush_left = h264_flush_left.saturating_sub(1);
+            } else {
+                h264_flush_left = h264_in_flight.load(Ordering::Relaxed);
+            }
+        }
         prev_raw = Some(sample);
         deferred_full = false;
         prev_delivery_size = Some((delivery_width, delivery_height));
@@ -2462,10 +2500,11 @@ fn encode_stage(
     gpu: &video::GpuEncoders,
     client_h264: bool,
     jpeg_requested: &AtomicBool,
+    h264_in_flight: &AtomicUsize,
 ) {
     let runtime = tokio::runtime::Handle::current();
     while let Some(job) = runtime.block_on(pending.recv()) {
-        let outcome = encode_job(job, codec, gpu, client_h264, jpeg_requested)
+        let outcome = encode_job(job, codec, gpu, client_h264, jpeg_requested, h264_in_flight)
             .map_err(|error| error.to_string());
         match runtime.block_on(events.reserve()) {
             Ok(permit) => match outcome {
@@ -2483,15 +2522,22 @@ fn encode_job(
     gpu: &video::GpuEncoders,
     client_h264: bool,
     jpeg_requested: &AtomicBool,
+    h264_in_flight: &AtomicUsize,
 ) -> Result<CapturedFrame> {
     let started = Instant::now();
     let rect = job.rect;
     let mut recovery_attempted = false;
     let mut hardware = if job.codec == Codec::H264 && *selected.borrow() == Codec::H264 {
-        match gpu.encode(job.pixels.clone(), job.quality.quality, job.force_keyframe) {
+        match gpu.encode(
+            job.pixels.clone(),
+            job.quality.quality,
+            job.force_keyframe,
+            job.bypass_cache,
+        ) {
             Ok(hardware) => Some(hardware),
             Err(error) => {
                 tracing::warn!(%error, "hardware encoding unavailable; switching to JPEG");
+                h264_in_flight.store(0, Ordering::Relaxed);
                 select_codec(selected, Codec::Jpeg);
                 None
             }
@@ -2504,7 +2550,7 @@ fn encode_job(
         recovery_attempted = true;
         // 自愈探测：编码故障降级到 JPEG 后，用整帧重试同一硬件槽位
         //（槽位自带 15 秒重试间隔）。成功即切回 H.264，失败继续 JPEG。
-        match gpu.encode(job.pixels.clone(), job.quality.quality, true) {
+        match gpu.encode(job.pixels.clone(), job.quality.quality, true, true) {
             Ok(hardware) => Some(hardware),
             Err(_) => None,
         }
@@ -2516,18 +2562,20 @@ fn encode_job(
     // so discard the hardware result and keep the codec selection at JPEG.
     if hardware.is_some() && jpeg_requested.load(Ordering::Relaxed) {
         hardware = None;
+        h264_in_flight.store(0, Ordering::Relaxed);
         select_codec(selected, Codec::Jpeg);
-    } else if hardware.is_some() {
+    } else if let Some(hw) = hardware.as_ref() {
+        h264_in_flight.store(hw.in_flight, Ordering::Relaxed);
         if recovery_attempted {
             tracing::info!("hardware encoder recovered; returning to H.264");
         }
         select_codec(selected, Codec::H264);
+    } else {
+        h264_in_flight.store(0, Ordering::Relaxed);
     }
-    let steady_state = hardware.as_ref().is_none_or(|(_, _, _, fresh, _)| !fresh);
+    let steady_state = hardware.as_ref().is_none_or(|hw| !hw.fresh);
     let (codec, width, height, data, is_keyframe) = match hardware {
-        Some((width, height, data, _, is_keyframe)) => {
-            (Codec::H264, width, height, data, is_keyframe)
-        }
+        Some(hw) => (Codec::H264, hw.width, hw.height, hw.data, hw.is_keyframe),
         None => {
             let data = Arc::new(encode_raw_jpeg(&job.pixels, job.quality.quality)?);
             (
@@ -2630,6 +2678,19 @@ async fn send_frame(
         .rect_frames_sent
         .saturating_add(u64::from(is_rect && !replaced));
     Ok(replaced)
+}
+
+/// 更新丢帧重同步标志，返回本次是否需要立即触发 `maybe_force_full`。
+fn update_resync_state(pending_resync: &mut bool, replaced: bool, full_keyframe: bool) -> bool {
+    if replaced {
+        *pending_resync = true;
+        true
+    } else {
+        if full_keyframe {
+            *pending_resync = false;
+        }
+        false
+    }
 }
 
 /// Pokes the capture stage for a full keyframe resync, throttled so a
@@ -3381,5 +3442,22 @@ mod tests {
         assert!(!p2p_ack_expired(Some(fresh), now));
         assert!(p2p_ack_expired(Some(stale), now));
         assert!(p2p_ack_expired(None, now));
+    }
+
+    #[test]
+    fn dropped_full_frame_requests_resync_until_keyframe_is_queued() {
+        let mut pending_resync = false;
+        // 整帧或局部帧被队列丢弃时都必须触发重同步。
+        assert!(update_resync_state(&mut pending_resync, true, true));
+        assert!(pending_resync);
+        // 后续局部帧或非关键帧成功入队不能清除重同步标记。
+        assert!(!update_resync_state(&mut pending_resync, false, false));
+        assert!(pending_resync);
+        // 完整关键帧成功入队后才清除重同步标记。
+        assert!(!update_resync_state(&mut pending_resync, false, true));
+        assert!(!pending_resync);
+        // 局部帧被丢弃同样触发重同步。
+        assert!(update_resync_state(&mut pending_resync, true, false));
+        assert!(pending_resync);
     }
 }

@@ -249,6 +249,10 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
         })
     }
 
+    pub fn in_flight(&self) -> usize {
+        self.pipe.in_flight()
+    }
+
     /// 兼容旧签名：编码一帧并返回字节流。
     pub fn encode(&mut self, rgba: Arc<T>) -> Result<Vec<u8>> {
         Ok(self.encode_packet(rgba)?.data)

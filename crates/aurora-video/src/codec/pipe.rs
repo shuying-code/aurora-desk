@@ -68,6 +68,10 @@ impl<I: Clone + Send + 'static> Pipe<I> {
         Ok(pipe)
     }
 
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
     /// 流式编码通道（绝不丢弃任何输出包，避免长 GOP P 帧 `frame_num` 断层）。
     ///
     /// 当硬件编码器（如 4K 下的 `h264_amf`）因单帧耗时超过 FFmpeg `QueryOutput` 轮询窗口

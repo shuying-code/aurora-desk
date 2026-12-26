@@ -1090,14 +1090,19 @@ impl AuroraApp {
         // Loss self-healing: patch the retained canvas with a fresh keyframe
         // request (rate-limited), and fetch unknown cursor glyphs.
         let now = Instant::now();
-        if self.remote.resync_due
-            && self
-                .remote
-                .resync_requested_at
-                .map(|at| now.duration_since(at) >= Duration::from_secs(1))
-                .unwrap_or(true)
-        {
-            if self.command(ControllerCommand::RequestKeyframe) {
+        if self.status.is_live() && !self.remote.secure_desktop {
+            let need_initial = self.remote.resync_due
+                && self
+                    .remote
+                    .resync_requested_at
+                    .map(|at| now.duration_since(at) >= Duration::from_secs(1))
+                    .unwrap_or(true);
+            let need_retry = self.remote.awaiting_keyframe
+                && self
+                    .remote
+                    .resync_requested_at
+                    .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(2));
+            if (need_initial || need_retry) && self.command(ControllerCommand::RequestKeyframe) {
                 self.remote.resync_requested_at = Some(now);
                 self.remote.awaiting_keyframe = true;
                 self.remote.resync_due = false;

@@ -38,7 +38,14 @@ struct EncoderSlot {
     last_reset: Option<Instant>,
 }
 
-pub(crate) type EncodedGpuFrame = (u32, u32, Arc<Vec<u8>>, bool, bool);
+pub(crate) struct EncodedGpuFrame {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) data: Arc<Vec<u8>>,
+    pub(crate) fresh: bool,
+    pub(crate) is_keyframe: bool,
+    pub(crate) in_flight: usize,
+}
 
 impl GpuEncoders {
     pub(crate) fn new() -> Self {
@@ -57,6 +64,7 @@ impl GpuEncoders {
         pixels: Arc<RgbaImage>,
         quality: u8,
         force_keyframe: bool,
+        bypass_cache: bool,
     ) -> anyhow::Result<EncodedGpuFrame> {
         let path = self
             .ffmpeg
@@ -111,13 +119,21 @@ impl GpuEncoders {
             slot.last = None;
             reset_applied = true;
         }
-        if !reset_applied {
+        if !reset_applied && !bypass_cache {
             if let Some((previous, frame)) = &slot.last {
                 if previous
                     .upgrade()
                     .is_some_and(|previous| Arc::ptr_eq(&previous, &pixels))
                 {
-                    return Ok((frame.0, frame.1, frame.2.clone(), false, false));
+                    let in_flight = slot.encoder.as_ref().map_or(0, Encoder::in_flight);
+                    return Ok(EncodedGpuFrame {
+                        width: frame.0,
+                        height: frame.1,
+                        data: frame.2.clone(),
+                        fresh: false,
+                        is_keyframe: false,
+                        in_flight,
+                    });
                 }
             }
         }
@@ -127,9 +143,15 @@ impl GpuEncoders {
         let raw = Arc::new(EncoderPixels(pixels.clone()));
         let fresh = slot.encoder.is_none();
         let encoded = if let Some(encoder) = &mut slot.encoder {
-            encoder
-                .encode_packet(raw)
-                .map(|packet| (encoder.width, encoder.height, Arc::new(packet.data), packet.is_keyframe))
+            encoder.encode_packet(raw).map(|packet| {
+                (
+                    encoder.width,
+                    encoder.height,
+                    Arc::new(packet.data),
+                    packet.is_keyframe,
+                    encoder.in_flight(),
+                )
+            })
         } else {
             Encoder::open_with_config(
                 path,
@@ -145,6 +167,7 @@ impl GpuEncoders {
                     encoder.height,
                     Arc::new(packet.data),
                     packet.is_keyframe,
+                    encoder.in_flight(),
                 );
                 slot.encoder = Some(encoder);
                 slot.last_reset = Some(Instant::now());
@@ -152,10 +175,17 @@ impl GpuEncoders {
             })
         };
         match encoded {
-            Ok((w, h, data, is_keyframe)) => {
+            Ok((w, h, data, is_keyframe, in_flight)) => {
                 let frame = (w, h, data);
                 slot.last = Some((Arc::downgrade(&pixels), frame.clone()));
-                Ok((frame.0, frame.1, frame.2, fresh, is_keyframe))
+                Ok(EncodedGpuFrame {
+                    width: frame.0,
+                    height: frame.1,
+                    data: frame.2,
+                    fresh,
+                    is_keyframe,
+                    in_flight,
+                })
             }
             Err(error) => {
                 slot.encoder = None;

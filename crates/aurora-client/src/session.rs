@@ -1053,6 +1053,7 @@ async fn connected_loop(
         NativeDecoder {
             ffmpeg,
             h264: None,
+            last_h264_seq: None,
             fallback: Some(fallback_tx),
             h264_retry_at: None,
         },
@@ -2361,6 +2362,7 @@ async fn run_frame_decoder(
 struct NativeDecoder {
     ffmpeg: Option<std::path::PathBuf>,
     h264: Option<aurora_video::Decoder>,
+    last_h264_seq: Option<u64>,
     fallback: Option<tokio::sync::oneshot::Sender<()>>,
     h264_retry_at: Option<Instant>,
 }
@@ -2380,6 +2382,7 @@ impl NativeDecoder {
         let (rgba, width, height) = match frame.codec {
             Codec::Jpeg => {
                 self.h264.take();
+                self.last_h264_seq = None;
                 decode_jpeg_rgba(&frame.data)?
             }
             Codec::H264 => {
@@ -2390,15 +2393,31 @@ impl NativeDecoder {
                         return Err("H.264 解码重试冷却中".into());
                     }
                 }
-                let packet = Arc::new(std::mem::take(&mut frame.data));
                 let (width, height) = (frame.width, frame.height);
+                let decoder_ready = self
+                    .h264
+                    .as_ref()
+                    .is_some_and(|decoder| (decoder.width, decoder.height) == (width, height));
+                let seq_gap = self
+                    .last_h264_seq
+                    .is_some_and(|prev| frame.seq != prev.saturating_add(1));
+                if !frame.keyframe && (!decoder_ready || seq_gap) {
+                    // 未初始化、分辨率变化或断帧后收到 P 帧：丢弃旧状态并请求 IDR 关键帧，
+                    // 不消耗 JPEG 回退通道，也不触发 10 秒冷却。
+                    self.h264.take();
+                    self.last_h264_seq = None;
+                    return Err("等待 H.264 关键帧".into());
+                }
+                let packet = Arc::new(std::mem::take(&mut frame.data));
                 match self.decode_h264(width, height, packet) {
                     Ok(rgba) => {
                         self.h264_retry_at = None;
+                        self.last_h264_seq = Some(frame.seq);
                         (rgba, width, height)
                     }
                     Err(error) => {
                         self.h264.take();
+                        self.last_h264_seq = None;
                         self.h264_retry_at = Some(Instant::now() + Duration::from_secs(10));
                         if let Some(fallback) = self.fallback.take() {
                             let _ = fallback.send(());
@@ -2718,5 +2737,59 @@ mod tests {
         let output = format!("{config:?}");
         assert!(!output.contains("correct horse battery"));
         assert!(output.contains("<redacted>"));
+    }
+
+    #[test]
+    fn h264_p_frame_without_keyframe_waits_without_fallback_or_cooldown() {
+        let (fallback_tx, mut fallback_rx) = tokio::sync::oneshot::channel();
+        let mut decoder = NativeDecoder {
+            ffmpeg: None,
+            h264: None,
+            last_h264_seq: None,
+            fallback: Some(fallback_tx),
+            h264_retry_at: None,
+        };
+        let p_frame = FrameDecodeJob {
+            frame: AssembledFrame {
+                seq: 5,
+                monitor_id: 1,
+                codec: Codec::H264,
+                width: 1280,
+                height: 720,
+                timestamp_ms: 100,
+                keyframe: false,
+                data: vec![0, 0, 0, 1, 0x41, 0x9a],
+                rect: None,
+            },
+            via_p2p: false,
+            received_at: Instant::now(),
+        };
+        let err = decoder.decode(p_frame, 1).unwrap_err();
+        assert_eq!(err, "等待 H.264 关键帧");
+        assert!(decoder.fallback.is_some());
+        assert!(decoder.h264_retry_at.is_none());
+        assert!(fallback_rx.try_recv().is_err());
+
+        // 模拟已有 H.264 历史序列号但发生断帧后的 P 帧，同样不能触发回退或冷却。
+        decoder.last_h264_seq = Some(10);
+        let gapped_p = FrameDecodeJob {
+            frame: AssembledFrame {
+                seq: 12,
+                monitor_id: 1,
+                codec: Codec::H264,
+                width: 1280,
+                height: 720,
+                timestamp_ms: 120,
+                keyframe: false,
+                data: vec![0, 0, 0, 1, 0x41, 0x9a],
+                rect: None,
+            },
+            via_p2p: false,
+            received_at: Instant::now(),
+        };
+        assert_eq!(decoder.decode(gapped_p, 1).unwrap_err(), "等待 H.264 关键帧");
+        assert!(decoder.last_h264_seq.is_none());
+        assert!(decoder.fallback.is_some());
+        assert!(decoder.h264_retry_at.is_none());
     }
 }

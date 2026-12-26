@@ -3,8 +3,8 @@
 # （同样适用于 qemu 模拟的 arm64 / armv7 容器）。用法：
 #   bash scripts/ci-build-linux.sh [平台后缀]
 # 平台后缀默认取 uname -m，例如 linux-x64 / linux-arm64。产物：
-#   dist/aurora-server-<平台>.tar.gz   relay + p2p-server（ARM 另附 p2p-probe）
-#   dist/aurora-client-<平台>.tar.gz   client（host / probe 为子命令；ARM 默认不产出）
+#   dist/aurora-server-<平台>.tar.gz   aurora-relay（内嵌 Web/P2P rendezvous/probe 子命令）
+#   dist/aurora-client-<平台>.tar.gz   aurora-client（host / probe 为子命令；ARM 默认不产出）
 set -euo pipefail
 
 base="${1:-linux-$(uname -m)}"
@@ -64,18 +64,12 @@ if [ "$skip_client" = "0" ]; then
     -p aurora-client --bin aurora-client
 else
   cargo build --release \
-    -p aurora-relay --bin aurora-relay \
-    -p aurora-p2p --bin aurora-p2p-probe
+    -p aurora-relay --bin aurora-relay
 fi
 
-# 服务端包：relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous）。
-# ARM 无客户端包，p2p-probe 一并放进服务端包，
-# 便于在无头设备上诊断 NAT 打洞连通性。
+# 服务端包：单个 aurora-relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous/probe 子命令）。
 mkdir -p "dist/$server_pkg"
 cp target/release/aurora-relay "dist/$server_pkg/"
-if [ "$skip_client" = "1" ]; then
-  cp target/release/aurora-p2p-probe "dist/$server_pkg/"
-fi
 chmod +x "dist/$server_pkg"/*
 cp README.md "dist/$server_pkg/"
 cp -R docs "dist/$server_pkg/docs"

@@ -4,11 +4,7 @@
 #   bash scripts/ci-cross-build-linux.sh <target> <包名>
 #   <target> = aarch64-unknown-linux-gnu | armv7-unknown-linux-gnueabihf
 #
-# 产物为服务端包（同 ci-build-linux.sh 的 ARM 约定）：aurora-relay +
-# aurora-p2p-server + aurora-p2p-probe（纯 Rust + 内嵌 C 的 ring，可干净地
-# 交叉编译）。aurora-host 依赖 xcap/enigo（X11/Wayland/pipewire 等系统库），
-# 交叉编译这些库成本高且易碎；而 ARM 设备（NAS/电视盒子/服务器）本来就以
-# 无头 relay 常驻为主，被控端 host 由 Windows/macOS/Linux x64 承担。
+# 产物为服务端单程序包：aurora-relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous/probe 子命令）。
 # 包名建议传入 aurora-server-linux-arm64 / aurora-server-linux-armv7。
 set -euo pipefail
 
@@ -62,14 +58,12 @@ rustup target add wasm32-unknown-unknown
 cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
 cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
 
-# 单次 cargo build 编译所有二进制，避免逐个 -p 编译时共享依赖被重复编译
+# 编译单个服务端二进制 aurora-relay（已内嵌 P2P rendezvous 与 probe 子命令）
 cargo build --release --target "$target" \
-  -p aurora-relay --bin aurora-relay \
-  -p aurora-p2p --bin aurora-p2p-probe
+  -p aurora-relay --bin aurora-relay
 
 mkdir -p "dist/$pkg"
 cp "target/$target/release/aurora-relay" "dist/$pkg/"
-cp "target/$target/release/aurora-p2p-probe" "dist/$pkg/"
 chmod +x "dist/$pkg"/*
 cp README.md "dist/$pkg/"
 cp -R docs "dist/$pkg/docs"

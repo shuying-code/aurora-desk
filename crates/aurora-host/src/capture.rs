@@ -1,9 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -114,10 +111,7 @@ struct CachedMonitor {
 #[cfg(windows)]
 struct RecorderState {
     monitor_id: u32,
-    recorder: xcap::VideoRecorder,
-    latest: Arc<Mutex<Option<xcap::Frame>>>,
-    alive: Arc<AtomicBool>,
-    pump: Option<std::thread::JoinHandle<()>>,
+    recorder: crate::wgc_capture::WgcMonitorRecorder,
     last: Option<Arc<RgbaImage>>,
 }
 
@@ -225,39 +219,10 @@ impl CaptureCache {
             .is_none_or(|state| state.monitor_id != monitor_id)
         {
             self.stop_recorder();
-            let monitor = self
-                .find(monitor_id)
-                .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?
-                .monitor
-                .clone();
-            let (recorder, frames) = monitor
-                .video_recorder_with_options(
-                    xcap::VideoRecorderOptions::default()
-                        .fps(60)
-                        .captures_cursor(false),
-                )
-                .context("无法创建持续屏幕采集器")?;
-            recorder.start().context("无法启动持续屏幕采集器")?;
-            let latest = Arc::new(Mutex::new(None));
-            let pump_latest = latest.clone();
-            let alive = Arc::new(AtomicBool::new(true));
-            let pump_alive = alive.clone();
-            let pump = std::thread::spawn(move || {
-                // xcap's WGC recorder uses an unbuffered channel. If the
-                // capture stage stops receiving while encode/network is busy,
-                // the WinRT callback blocks and the desktop itself stops being
-                // sampled. Drain continuously and keep only the newest frame.
-                while let Ok(frame) = frames.recv() {
-                    *pump_latest.lock() = Some(frame);
-                }
-                pump_alive.store(false, Ordering::Release);
-            });
+            let recorder = crate::wgc_capture::WgcMonitorRecorder::start(monitor_id)?;
             self.recorder = Some(RecorderState {
                 monitor_id,
                 recorder,
-                latest,
-                alive,
-                pump: Some(pump),
                 last: None,
             });
         }
@@ -268,37 +233,23 @@ impl CaptureCache {
             .recorder
             .as_mut()
             .ok_or_else(|| anyhow!("持续屏幕采集器未初始化"))?;
-        let newest = state.latest.lock().take();
-        match newest {
-            Some(frame) => {
-                state.last = Some(Arc::new(
-                    RgbaImage::from_raw(frame.width, frame.height, frame.raw)
-                        .ok_or_else(|| anyhow!("持续屏幕采集帧尺寸无效"))?,
-                ));
+        match state.recorder.try_take_latest()? {
+            Some(image) => {
+                state.last = Some(image);
             }
-            None if state.last.is_some() => {
-                if !state.alive.load(Ordering::Acquire) {
-                    return Err(anyhow!("持续屏幕采集器已停止"));
-                }
-            }
+            None if state.last.is_some() => {}
             None => {
-                if !state.alive.load(Ordering::Acquire) {
-                    return Err(anyhow!("持续屏幕采集器已停止"));
-                }
                 let deadline = Instant::now() + Duration::from_millis(500);
-                let frame = loop {
-                    if let Some(frame) = state.latest.lock().take() {
-                        break frame;
+                let image = loop {
+                    if let Some(image) = state.recorder.try_take_latest()? {
+                        break image;
                     }
                     if Instant::now() >= deadline {
                         return Err(anyhow!("持续屏幕采集首帧超时"));
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 };
-                state.last = Some(Arc::new(
-                    RgbaImage::from_raw(frame.width, frame.height, frame.raw)
-                        .ok_or_else(|| anyhow!("持续屏幕采集帧尺寸无效"))?,
-                ));
+                state.last = Some(image);
             }
         }
         let pixels = state
@@ -316,21 +267,7 @@ impl CaptureCache {
 
     #[cfg(windows)]
     fn stop_recorder(&mut self) {
-        if let Some(state) = self.recorder.take() {
-            let RecorderState {
-                recorder,
-                pump,
-                latest,
-                alive: _,
-                ..
-            } = state;
-            let _ = recorder.stop();
-            drop(recorder);
-            *latest.lock() = None;
-            if let Some(pump) = pump {
-                let _ = pump.join();
-            }
-        }
+        let _ = self.recorder.take();
     }
 
     pub fn origin(&self, monitor_id: u32) -> Option<(i32, i32)> {

@@ -90,6 +90,7 @@ use windows_sys::Win32::{
 };
 
 const SECURE_PROTOCOL_VERSION: u16 = 1;
+pub const SECURE_SERVICE_FLAG: &str = "--secure-service";
 const SERVICE_NAME: &str = "AuroraDeskSecure";
 const SERVICE_DISPLAY_NAME: &str = "Aurora Desk Secure Desktop";
 const BROKER_PIPE: &str = r"\\.\pipe\aurora-desk-secure-broker-v1";
@@ -381,16 +382,37 @@ pub(crate) fn install_if_missing_for(extra_user_sid: Option<&str>) -> Result<()>
         }
         return Ok(());
     }
-    let current = std::env::current_exe().context("读取当前程序路径失败")?;
-    let source = current
-        .parent()
-        .ok_or_else(|| anyhow!("当前程序没有父目录"))?
-        .join("aurora-secure-service.exe");
+    let source = resolve_service_source()?;
     install_service(&source, extra_user_sid)
+}
+
+fn resolve_service_source() -> Result<PathBuf> {
+    let current = std::env::current_exe().context("读取当前程序路径失败")?;
+    if let Some(sibling) = current
+        .parent()
+        .map(|parent| parent.join("aurora-secure-service.exe"))
+        .filter(|path| path.is_file())
+    {
+        return Ok(sibling);
+    }
+    Ok(current)
+}
+
+fn service_command_line(destination: &Path) -> String {
+    format!("\"{}\" {SECURE_SERVICE_FLAG}", destination.display())
 }
 
 pub fn service_cli() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    service_cli_with_args(&args)
+}
+
+pub fn service_cli_with_args(args: &[String]) -> i32 {
+    let args = if args.first().map(String::as_str) == Some(SECURE_SERVICE_FLAG) {
+        &args[1..]
+    } else {
+        args
+    };
     let result = match args.first().map(String::as_str) {
         None => run_service_dispatcher(),
         Some("--install") => install_if_missing(),
@@ -706,7 +728,7 @@ fn launch_session_helper(pipe: &str, token: &str) -> Result<(u32, HANDLE)> {
     }
     let executable = std::env::current_exe().context("读取安全桌面服务路径失败")?;
     let command = format!(
-        "\"{}\" --session-helper --pipe \"{}\" --token {} --parent {}",
+        "\"{}\" {SECURE_SERVICE_FLAG} --session-helper --pipe \"{}\" --token {} --parent {}",
         executable.display(),
         pipe,
         token,
@@ -951,7 +973,7 @@ fn create_or_update_service(destination: &Path) -> Result<()> {
     if manager.is_null() {
         bail!("无法打开服务管理器: {}", unsafe { GetLastError() });
     }
-    let binary = format!("\"{}\"", destination.display());
+    let binary = service_command_line(destination);
     let binary: Vec<u16> = binary.encode_utf16().chain(std::iter::once(0)).collect();
     let name = wide(SERVICE_NAME);
     let display = wide(SERVICE_DISPLAY_NAME);
@@ -1100,16 +1122,12 @@ fn uninstall_service() -> Result<()> {
 }
 
 fn service_is_current() -> bool {
-    let Some(source) = std::env::current_exe()
-        .ok()
-        .and_then(|path| {
-            path.parent()
-                .map(|parent| parent.join("aurora-secure-service.exe"))
-        })
-        .filter(|path| path.is_file())
-    else {
+    let Ok(source) = resolve_service_source() else {
         return false;
     };
+    if !source.is_file() {
+        return false;
+    }
     let Ok(hash) = sha256_file(&source) else {
         return false;
     };
@@ -1238,9 +1256,20 @@ fn service_account_is_system(account: &str) -> bool {
 }
 
 fn service_binary_matches(actual: &str, expected: &Path) -> bool {
-    let actual = actual.trim().trim_matches('"');
+    let trimmed = actual.trim();
+    let (exe, rest) = if let Some(after_open) = trimmed.strip_prefix('"') {
+        let Some((exe, tail)) = after_open.split_once('"') else {
+            return false;
+        };
+        (exe, tail.trim())
+    } else {
+        let Some((exe, tail)) = trimmed.rsplit_once(char::is_whitespace) else {
+            return false;
+        };
+        (exe.trim(), tail.trim())
+    };
     let expected = expected.to_string_lossy();
-    actual.eq_ignore_ascii_case(&expected)
+    exe.eq_ignore_ascii_case(&expected) && rest == SECURE_SERVICE_FLAG
 }
 
 fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<()> {
@@ -2396,15 +2425,28 @@ mod tests {
     fn service_binary_match_handles_quotes_and_case() {
         let expected = Path::new(r"C:\Program Files\Aurora Desk\aurora-secure-service.exe");
         assert!(service_binary_matches(
-            r#""C:\Program Files\Aurora Desk\aurora-secure-service.exe""#,
+            r#""C:\Program Files\Aurora Desk\aurora-secure-service.exe" --secure-service"#,
             expected
         ));
         assert!(service_binary_matches(
-            r"c:\program files\aurora desk\AURORA-SECURE-SERVICE.EXE",
+            r#"c:\program files\aurora desk\AURORA-SECURE-SERVICE.EXE --secure-service"#,
+            expected
+        ));
+        assert!(service_binary_matches(
+            r#""c:\program files\aurora desk\AURORA-SECURE-SERVICE.EXE" --secure-service"#,
+            expected
+        ));
+        // 旧版未带 --secure-service 参数的已安装服务需被识别为过期并自动升级。
+        assert!(!service_binary_matches(
+            r#""C:\Program Files\Aurora Desk\aurora-secure-service.exe""#,
             expected
         ));
         assert!(!service_binary_matches(
-            r"C:\Temp\aurora-secure-service.exe",
+            r#""C:\Temp\aurora-secure-service.exe" --secure-service"#,
+            expected
+        ));
+        assert!(!service_binary_matches(
+            r#""C:\Program Files\Aurora Desk\aurora-secure-service.exe" --secure-service --extra"#,
             expected
         ));
     }
