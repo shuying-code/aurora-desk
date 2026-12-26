@@ -188,12 +188,18 @@ jobs:
           if-no-files-found: ignore
 
   macos:
-    runs-on: macos-latest
+    # 切换至 macos-15-intel 避开拥堵的 GitHub macOS ARM64 池（macos-latest），
+    # 仍可同时编译 x86_64 + aarch64 通用二进制；并设为不阻塞发布，避免 runner
+    # 排队 15 分钟被取消时导致整个 Release 被跳过。
+    runs-on: macos-15-intel
     timeout-minutes: 60
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
       - name: Build universal binaries
         run: |
           set -euo pipefail
@@ -254,10 +260,12 @@ jobs:
         with:
           name: aurora-server-macos
           path: dist/aurora-server-macos-universal.tar.gz
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: aurora-client-macos
           path: dist/aurora-client-macos-universal.tar.gz
+          if-no-files-found: ignore
 
   linux-x64:
     runs-on: ubuntu-latest
@@ -677,9 +685,19 @@ jobs:
         web,
         docker,
       ]
+    if: >-
+      ${{ !cancelled()
+        && needs.version.result == 'success'
+        && needs.windows.result == 'success'
+        && needs.linux-x64.result == 'success'
+        && needs.web.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Warn if macOS build did not succeed
+        if: needs.macos.result != 'success'
+        run: |
+          echo "::warning::macOS 构建未成功（状态: ${{ needs.macos.result }}），本次 Release 暂不含 macOS 产物"
       - uses: actions/download-artifact@v4
         with:
           path: assets
