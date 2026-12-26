@@ -1,9 +1,10 @@
 //! Windows secure-desktop bridge.
 //!
 //! A LocalSystem service starts a short-lived helper on `winsta0\Winlogon`.
-//! The helper captures the lock/UAC desktop with GDI and injects input with
-//! `SendInput`; the normal user process never needs Winlogon access. IPC uses
-//! a per-install token, and the helper refuses to start outside Winlogon.
+//! The helper captures the lock desktop with GDI and injects input with
+//! `SendInput`; the normal user process never needs secure-desktop access. IPC
+//! uses a per-install token, and the helper refuses to start unless the WTS
+//! session is locked; it follows the current input desktop (Default/Winlogon).
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
@@ -29,8 +30,8 @@ use windows_sys::Win32::{
     Foundation::{
         CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_ACCESS_DENIED,
         ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, INVALID_HANDLE_VALUE,
-        WAIT_TIMEOUT,
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_ALL, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     },
     Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDCW, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
@@ -67,8 +68,7 @@ use windows_sys::Win32::{
         },
         StationsAndDesktops::{
             CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop,
-            SetThreadDesktop, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS,
-            HDESK, UOI_NAME,
+            SetThreadDesktop, HDESK, UOI_NAME,
         },
         Threading::{
             CreateProcessAsUserW, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
@@ -482,6 +482,7 @@ pub fn service_cli_with_args(args: &[String]) -> i32 {
             log_service(&format!("service current={installed}"));
             Ok(())
         }
+        Some("--probe-lock") => run_lock_probe(&args[1..]),
         Some("--session-helper") => match parse_helper_args(&args[1..]) {
             Ok((pipe, input_pipe, token, parent)) => {
                 run_session_helper(&pipe, &input_pipe, &token, parent)
@@ -524,6 +525,168 @@ fn parse_helper_args(args: &[String]) -> Result<(String, String, String, u32)> {
         token.ok_or_else(|| anyhow!("缺少 --token"))?,
         parent.ok_or_else(|| anyhow!("缺少 --parent"))?,
     ))
+}
+
+fn run_lock_probe(args: &[String]) -> Result<()> {
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+
+    let mut out_dir: Option<PathBuf> = None;
+    let mut seconds: u64 = 20;
+    let mut index = 0;
+    while index < args.len() {
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| anyhow!("参数 {} 缺少值", args[index]))?;
+        match args[index].as_str() {
+            "--out" => out_dir = Some(PathBuf::from(value)),
+            "--seconds" => seconds = value.parse::<u64>().context("无效 --seconds")?,
+            other => bail!("未知探针参数 {other}"),
+        }
+        index += 2;
+    }
+    let out_dir = out_dir.ok_or_else(|| anyhow!("缺少 --out"))?;
+    std::fs::create_dir_all(&out_dir).context("创建探针输出目录失败")?;
+    let log_file = out_dir.join("probe.log");
+    let plog = |msg: &str| {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_file) {
+            let _ = writeln!(file, "[{}] {msg}", now_ms());
+            let _ = file.flush();
+        }
+    };
+
+    crate::platform::become_dpi_aware();
+    plog(&format!("probe started seconds={seconds} pid={}", std::process::id()));
+
+    let wait_start = Instant::now();
+    let mut last_state: Option<(Option<bool>, Option<bool>)> = None;
+    loop {
+        let active = crate::platform::secure_desktop_active();
+        let locked = crate::platform::session_is_locked();
+        let state = (active, locked);
+        if last_state != Some(state) {
+            plog(&format!("state active={active:?} locked={locked:?}"));
+            last_state = Some(state);
+        }
+        if active == Some(true) && locked == Some(true) {
+            break;
+        }
+        if wait_start.elapsed() >= Duration::from_secs(60) {
+            plog("timeout waiting for active=Some(true) and locked=Some(true)");
+            bail!("等待锁屏状态超时");
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    thread::sleep(Duration::from_millis(1500));
+
+    let rect = ScreenRect {
+        left: 0,
+        top: 0,
+        width: unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(0) as u32,
+        height: unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(0) as u32,
+    };
+    plog(&format!(
+        "rect left={} top={} width={} height={}",
+        rect.left, rect.top, rect.width, rect.height
+    ));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SecureEvent>(4);
+    let connect_start = Instant::now();
+    let bridge = match SecureBridge::connect(rect, 20, tx) {
+        Ok(bridge) => {
+            plog(&format!("connect OK after {}ms", connect_start.elapsed().as_millis()));
+            bridge
+        }
+        Err(error) => {
+            plog(&format!(
+                "connect FAILED after {}ms: {error:#}",
+                connect_start.elapsed().as_millis()
+            ));
+            return Err(error);
+        }
+    };
+
+    let run_start = Instant::now();
+    let duration = Duration::from_secs(seconds);
+    let mut frames: u64 = 0;
+    let mut cursors: u64 = 0;
+    let mut action_ptr1 = false;
+    let mut action_space = false;
+    let mut action_ptr2 = false;
+
+    while run_start.elapsed() < duration {
+        let elapsed = run_start.elapsed();
+        if !action_ptr1 && elapsed >= Duration::from_secs(3) {
+            action_ptr1 = true;
+            let x = rect.width as i32 / 2;
+            let y = rect.height as i32 / 2;
+            let ok = bridge.pointer(x, y);
+            plog(&format!("action +3s pointer({x},{y}) -> {ok}"));
+        }
+        if !action_space && elapsed >= Duration::from_secs(4) {
+            action_space = true;
+            let down = bridge.key(&KeyEvent::Down {
+                key: "Space".into(),
+            });
+            let up = bridge.key(&KeyEvent::Up {
+                key: "Space".into(),
+            });
+            plog(&format!("action +4s key Space down={down} up={up}"));
+        }
+        if !action_ptr2 && elapsed >= Duration::from_secs(8) {
+            action_ptr2 = true;
+            let x = rect.width as i32 / 3;
+            let y = rect.height as i32 / 3;
+            let ok = bridge.pointer(x, y);
+            plog(&format!("action +8s pointer({x},{y}) -> {ok}"));
+        }
+
+        match rx.try_recv() {
+            Ok(SecureEvent::Frame {
+                width,
+                height,
+                jpeg,
+                ..
+            }) => {
+                frames += 1;
+                if frames == 1 {
+                    let _ = std::fs::write(out_dir.join("first.jpg"), &jpeg);
+                }
+                let _ = std::fs::write(out_dir.join("last.jpg"), &jpeg);
+                if frames <= 5 || frames % 20 == 0 {
+                    plog(&format!(
+                        "frame #{frames} {width}x{height} bytes={} elapsed={}ms",
+                        jpeg.len(),
+                        run_start.elapsed().as_millis()
+                    ));
+                }
+            }
+            Ok(SecureEvent::Cursor { x, y, visible }) => {
+                cursors += 1;
+                if cursors <= 30 {
+                    plog(&format!("cursor #{cursors} ({x},{y}) visible={visible}"));
+                }
+            }
+            Ok(SecureEvent::Error(message)) => {
+                plog(&format!("EVENT ERROR: {message}"));
+                break;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                plog("EVENT CHANNEL DISCONNECTED");
+                break;
+            }
+        }
+    }
+
+    plog(&format!("summary frames={frames} cursors={cursors}"));
+    drop(bridge);
+    thread::sleep(Duration::from_millis(500));
+    plog("probe done");
+    Ok(())
 }
 
 fn run_service_dispatcher() -> Result<()> {
@@ -1369,10 +1532,11 @@ fn run_session_helper(
     if locked != Some(true) {
         bail!("当前不是 Windows 锁屏状态；UAC 安全桌面拒绝远程输入");
     }
-    let desktop = attach_to_input_desktop().context("安全桌面助手无法访问 Winlogon")?;
-    if !desktop.eq_ignore_ascii_case("Winlogon") {
-        bail!("当前不是 Windows 安全桌面，拒绝启动远程输入助手");
-    }
+    let desktop =
+        attach_to_input_desktop().context("安全桌面助手无法附加到当前输入桌面")?;
+    log_service(&format!(
+        "secure helper attached to input desktop {desktop}"
+    ));
     let service_down = Arc::new(AtomicBool::new(false));
     let parent = unsafe { OpenProcess(SYNCHRONIZE, 0, parent_pid) };
     if parent.is_null() {
@@ -1529,12 +1693,18 @@ fn run_session_helper(
                 Ok(Some(request)) => request,
                 Ok(None) | Err(_) => break,
             };
-        // The desktop name stays "Winlogon" after the user unlocks because
-        // this thread remains attached to that desktop. Re-check the WTS lock
-        // state before every injection so a stale helper can never keep
-        // typing into a hidden secure desktop.
+        // The thread desktop stays attached to the previous desktop after a
+        // lock-screen switch (LockApp on Default <-> LogonUI on Winlogon).
+        // Re-check the WTS lock state before every injection so a stale helper
+        // can never keep typing after unlock, and follow the active input
+        // desktop while locked.
         if crate::platform::session_is_locked() != Some(true) {
             break;
+        }
+        if let Ok(Some(name)) = sync_input_desktop() {
+            log_service(&format!(
+                "secure helper input thread switched to desktop {name}"
+            ));
         }
         match request {
             HelperRequest::Pointer { x, y } => {
@@ -1652,7 +1822,7 @@ fn capture_loop(
     wake: Arc<(StdMutex<bool>, std::sync::Condvar)>,
 ) {
     if let Err(error) = attach_to_input_desktop() {
-        let _ = send_helper_error(&writer, &format!("采集线程无法进入 Winlogon: {error}"));
+        let _ = send_helper_error(&writer, &format!("采集线程无法附加到输入桌面: {error}"));
         return;
     }
     let interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
@@ -1670,15 +1840,21 @@ fn capture_loop(
             }
             last_lock_check = Instant::now();
         }
-        match desktop_short_name() {
-            Ok(name) if name.eq_ignore_ascii_case("Winlogon") => {}
-            _ => {
-                if !stop.load(Ordering::Acquire) {
-                    let _ =
-                        send_helper_error(&writer, "安全桌面已切换到其他桌面，锁屏采集通道结束");
+        match sync_input_desktop() {
+            Ok(Some(name)) => {
+                log_service(&format!("secure capture switched to desktop {name}"));
+                previous = None;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= 20 {
+                    let _ = send_helper_error(&writer, &format!("安全桌面切换失败: {error}"));
+                    stop.store(true, Ordering::Release);
+                    break;
                 }
-                stop.store(true, Ordering::Release);
-                break;
+                thread::sleep(Duration::from_millis(200));
+                continue;
             }
         }
         let rgba = match capture_rect(rect) {
@@ -2184,11 +2360,7 @@ fn key_code(code: &str) -> Result<(u16, bool)> {
 
 fn attach_to_input_desktop() -> Result<String> {
     unsafe {
-        let desktop = OpenInputDesktop(
-            0,
-            0,
-            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP,
-        );
+        let desktop = OpenInputDesktop(0, 0, GENERIC_ALL);
         if desktop.is_null() {
             bail!("OpenInputDesktop 失败: {}", GetLastError());
         }
@@ -2200,6 +2372,35 @@ fn attach_to_input_desktop() -> Result<String> {
         }
         CloseDesktop(desktop);
         Ok(name)
+    }
+}
+
+/// Re-attaches the calling thread when the input desktop changed (LockApp on
+/// Default <-> LogonUI on Winlogon). Returns the new name after a switch.
+fn sync_input_desktop() -> Result<Option<String>> {
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, GENERIC_ALL);
+        if desktop.is_null() {
+            bail!("OpenInputDesktop 失败: {}", GetLastError());
+        }
+        let input_name = match desktop_name(desktop) {
+            Ok(name) => name,
+            Err(error) => {
+                CloseDesktop(desktop);
+                return Err(error);
+            }
+        };
+        let current = desktop_short_name().unwrap_or_default();
+        if current.eq_ignore_ascii_case(&input_name) {
+            CloseDesktop(desktop);
+            return Ok(None);
+        }
+        if SetThreadDesktop(desktop) == 0 {
+            let error = GetLastError();
+            CloseDesktop(desktop);
+            bail!("SetThreadDesktop 失败: {error}");
+        }
+        Ok(Some(input_name)) // keep the handle open: it is now the thread desktop
     }
 }
 
