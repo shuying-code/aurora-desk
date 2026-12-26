@@ -4,6 +4,8 @@ param(
     [switch]$SkipWebCore,
     # build offline using only the local dependency cache
     [switch]$Offline,
+    # build and package only the single unified client bundle (skip server and WASM)
+    [switch]$ClientOnly,
     [string]$TargetDir = $env:CARGO_TARGET_DIR
 )
 
@@ -21,19 +23,28 @@ Push-Location $repoRoot
 try {
     $offlineArgs = @()
     if ($Offline) { $offlineArgs = @('--offline') }
-    Write-Host "==> cargo build --release (aurora-client, aurora-relay)"
-    cargo build --release -p aurora-client --bin aurora-client -p aurora-relay --bin aurora-relay @offlineArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build failed with exit code $LASTEXITCODE"
-    }
-
-    if (-not $SkipWebCore) {
-        Write-Host "==> build-web-core.ps1"
-        & (Join-Path $PSScriptRoot "build-web-core.ps1") -TargetDir $TargetDir -Offline:$Offline
-        Write-Host "==> rebuild aurora-relay to embed the new WASM"
-        cargo build -p aurora-relay --release @offlineArgs
+    if ($ClientOnly) {
+        Write-Host "==> cargo build --release (aurora-client only)"
+        cargo build --release -p aurora-client --bin aurora-client @offlineArgs
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build (relay) failed with exit code $LASTEXITCODE"
+            throw "cargo build failed with exit code $LASTEXITCODE"
+        }
+    }
+    else {
+        Write-Host "==> cargo build --release (aurora-client, aurora-relay)"
+        cargo build --release -p aurora-client --bin aurora-client -p aurora-relay --bin aurora-relay @offlineArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE"
+        }
+
+        if (-not $SkipWebCore) {
+            Write-Host "==> build-web-core.ps1"
+            & (Join-Path $PSScriptRoot "build-web-core.ps1") -TargetDir $TargetDir -Offline:$Offline
+            Write-Host "==> rebuild aurora-relay to embed the new WASM"
+            cargo build -p aurora-relay --release @offlineArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build (relay) failed with exit code $LASTEXITCODE"
+            }
         }
     }
 
@@ -50,8 +61,9 @@ try {
         Bins = @("aurora-client.exe")
     }
 
+    $packagesToBuild = if ($ClientOnly) { @($clientPackage) } else { @($serverPackage, $clientPackage) }
     $release = Join-Path $TargetDir "release"
-    foreach ($package in @($serverPackage, $clientPackage)) {
+    foreach ($package in $packagesToBuild) {
         if (Test-Path $package.Dir) {
             Remove-Item -LiteralPath $package.Dir -Recurse -Force
         }
