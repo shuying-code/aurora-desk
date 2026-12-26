@@ -4649,7 +4649,12 @@ impl AuroraApp {
             let scale = if immersive { fit } else { fit.min(1.0) };
             let display = size * scale;
             let rect = Rect::from_center_size(canvas.center(), display);
-            ui.put(rect, egui::Image::new(texture).fit_to_exact_size(display));
+            ui.painter().image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
             rect
         } else {
             let center = canvas.center();
@@ -4746,8 +4751,9 @@ impl AuroraApp {
             blocked_rects.push(hud_center);
         }
         blocked_rects.push(dock);
-        let pointer_pos = ctx.input(|input| input.pointer.hover_pos());
-        let in_active_picture = response.hovered()
+        let pointer_pos =
+            ctx.input(|input| input.pointer.hover_pos().or_else(|| input.pointer.interact_pos()));
+        let in_active_picture = (response.hovered() || response.dragged())
             && self.remote.texture.is_some()
             && !ctx.memory(|memory| memory.any_popup_open())
             && pointer_pos.is_some_and(|pos| {
@@ -5221,7 +5227,12 @@ impl AuroraApp {
                 .min(1.0);
             let display = size * scale;
             let rect = Rect::from_center_size(canvas.center(), display);
-            ui.put(rect, egui::Image::new(texture).fit_to_exact_size(display));
+            ui.painter().image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
             rect
         } else {
             let center = canvas.center();
@@ -5236,8 +5247,9 @@ impl AuroraApp {
             );
             canvas
         };
-        let pointer_pos = ctx.input(|input| input.pointer.hover_pos());
-        let in_active_picture = response.hovered()
+        let pointer_pos =
+            ctx.input(|input| input.pointer.hover_pos().or_else(|| input.pointer.interact_pos()));
+        let in_active_picture = (response.hovered() || response.dragged())
             && self.remote.texture.is_some()
             && !ctx.memory(|memory| memory.any_popup_open())
             && pointer_pos.is_some_and(|pos| image_rect.contains(pos));
@@ -6679,6 +6691,81 @@ mod tests {
         assert!(!should_hide_local_cursor(true, false, true, false, false));
         assert!(!should_hide_local_cursor(true, true, false, false, false));
         assert!(!should_hide_local_cursor(true, true, true, true, false));
+    }
+
+    #[test]
+    fn remote_canvas_hides_local_cursor_inside_active_picture() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "test-remote",
+            egui::ColorImage::example(),
+            egui::TextureOptions::LINEAR,
+        );
+        let run_frame = |pos: Option<egui::Pos2>| -> (egui::CursorIcon, Rect, Rect) {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    Vec2::new(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            if let Some(pos) = pos {
+                input.events.push(egui::Event::PointerMoved(pos));
+            }
+            let mut image_rect = Rect::NOTHING;
+            let mut blocked = Rect::NOTHING;
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let (canvas, response) =
+                            ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+                        image_rect =
+                            Rect::from_center_size(canvas.center(), Vec2::new(600.0, 400.0));
+                        blocked = Rect::from_min_size(
+                            image_rect.left_top() + Vec2::new(10.0, 10.0),
+                            Vec2::new(120.0, 40.0),
+                        );
+                        ui.painter().image(
+                            texture.id(),
+                            image_rect,
+                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        let pointer_pos = ctx.input(|input| {
+                            input
+                                .pointer
+                                .hover_pos()
+                                .or_else(|| input.pointer.interact_pos())
+                        });
+                        let in_active_picture = (response.hovered() || response.dragged())
+                            && !ctx.memory(|memory| memory.any_popup_open())
+                            && pointer_pos.is_some_and(|p| {
+                                image_rect.contains(p) && !blocked.contains(p)
+                            });
+                        let hide_local_cursor =
+                            should_hide_local_cursor(true, true, in_active_picture, false, false);
+                        if hide_local_cursor {
+                            ctx.set_cursor_icon(egui::CursorIcon::None);
+                        } else if response.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Default);
+                        }
+                    });
+            });
+            (output.platform_output.cursor_icon, image_rect, blocked)
+        };
+
+        let (_, image_rect, blocked) = run_frame(None);
+        let (inside_icon, _, _) = run_frame(Some(image_rect.center()));
+        assert_eq!(inside_icon, egui::CursorIcon::None);
+
+        let (blocked_icon, _, _) = run_frame(Some(blocked.center()));
+        assert_eq!(blocked_icon, egui::CursorIcon::Default);
+
+        let outside = egui::pos2(10.0, 10.0);
+        assert!(!image_rect.contains(outside));
+        let (outside_icon, _, _) = run_frame(Some(outside));
+        assert_eq!(outside_icon, egui::CursorIcon::Default);
     }
 
     #[test]
