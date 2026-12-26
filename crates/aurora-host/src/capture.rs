@@ -270,6 +270,14 @@ impl CaptureCache {
         let _ = self.recorder.take();
     }
 
+    pub(crate) fn reset_recorder(&mut self) {
+        #[cfg(windows)]
+        {
+            self.stop_recorder();
+            self.recorder_retry_at = None;
+        }
+    }
+
     pub fn origin(&self, monitor_id: u32) -> Option<(i32, i32)> {
         self.find(monitor_id).map(|cached| (cached.x, cached.y))
     }
@@ -348,6 +356,10 @@ impl SharedCapture {
         });
         *latest = Some(sample.clone());
         Ok((sample, cursor))
+    }
+
+    pub(crate) fn clear(&self) {
+        self.monitors.lock().clear();
     }
 }
 

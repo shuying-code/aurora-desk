@@ -16,6 +16,11 @@ pub(crate) enum SecureEvent {
         height: u32,
         jpeg: Vec<u8>,
     },
+    Cursor {
+        x: i32,
+        y: i32,
+        visible: bool,
+    },
     Error(String),
 }
 

@@ -1442,13 +1442,18 @@ async fn connected_loop(
                         visible,
                         hash,
                     } => {
-                        let _ = events.try_send(ControllerEvent::Cursor(CursorState {
-                            monitor_id,
-                            x,
-                            y,
-                            visible,
-                            hash,
-                        }));
+                        if events
+                            .try_send(ControllerEvent::Cursor(CursorState {
+                                monitor_id,
+                                x,
+                                y,
+                                visible,
+                                hash,
+                            }))
+                            .is_ok()
+                        {
+                            (frames.repaint)();
+                        }
                     }
                     HostMessage::CursorShape {
                         hash,
@@ -1458,14 +1463,19 @@ async fn connected_loop(
                         hotspot_y,
                         png,
                     } => {
-                        let _ = events.try_send(ControllerEvent::CursorShape(CursorShapeInfo {
-                            hash,
-                            width,
-                            height,
-                            hotspot_x,
-                            hotspot_y,
-                            png,
-                        }));
+                        if events
+                            .try_send(ControllerEvent::CursorShape(CursorShapeInfo {
+                                hash,
+                                width,
+                                height,
+                                hotspot_x,
+                                hotspot_y,
+                                png,
+                            }))
+                            .is_ok()
+                        {
+                            (frames.repaint)();
+                        }
                     }
                     HostMessage::P2pAccept {
                         generation,
@@ -1554,11 +1564,16 @@ async fn connected_loop(
                         interactive,
                         reason,
                     } => {
-                        let _ = events.try_send(ControllerEvent::SecureDesktop {
-                            active,
-                            interactive,
-                            reason,
-                        });
+                        if events
+                            .try_send(ControllerEvent::SecureDesktop {
+                                active,
+                                interactive,
+                                reason,
+                            })
+                            .is_ok()
+                        {
+                            (frames.repaint)();
+                        }
                     }
                     HostMessage::ClipboardText { text } => {
                         if config.allow_clipboard && aurora_clipboard::is_syncable(&text) {
@@ -1920,10 +1935,17 @@ async fn connected_loop(
                         }
                     }
                     Some(P2pClientEvent::Cursor(cursor)) => {
-                        let _ = events.try_send(ControllerEvent::Cursor(cursor));
+                        if events.try_send(ControllerEvent::Cursor(cursor)).is_ok() {
+                            (frames.repaint)();
+                        }
                     }
                     Some(P2pClientEvent::CursorShape(shape)) => {
-                        let _ = events.try_send(ControllerEvent::CursorShape(shape));
+                        if events
+                            .try_send(ControllerEvent::CursorShape(shape))
+                            .is_ok()
+                        {
+                            (frames.repaint)();
+                        }
                     }
                     Some(P2pClientEvent::Heartbeat { generation, seq }) => {
                         if p2p.active && generation >= p2p.generation {
@@ -2787,7 +2809,10 @@ mod tests {
             via_p2p: false,
             received_at: Instant::now(),
         };
-        assert_eq!(decoder.decode(gapped_p, 1).unwrap_err(), "等待 H.264 关键帧");
+        assert_eq!(
+            decoder.decode(gapped_p, 1).unwrap_err(),
+            "等待 H.264 关键帧"
+        );
         assert!(decoder.last_h264_seq.is_none());
         assert!(decoder.fallback.is_some());
         assert!(decoder.h264_retry_at.is_none());

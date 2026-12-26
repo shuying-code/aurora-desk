@@ -93,8 +93,27 @@ pub(crate) fn sample(
     use std::ffi::c_void;
 
     use windows_sys::Win32::Graphics::Gdi::{GetObjectW, BITMAP, HGDIOBJ};
+    use windows_sys::Win32::UI::HiDpi::{
+        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CopyIcon, DestroyIcon, GetCursorInfo, GetIconInfo, CURSORINFO, ICONINFO,
+    };
+
+    struct DpiGuard {
+        previous: windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT,
+    }
+    impl Drop for DpiGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.previous);
+            }
+        }
+    }
+    let _guard = DpiGuard {
+        previous: unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        },
     };
 
     unsafe {

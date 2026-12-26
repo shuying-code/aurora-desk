@@ -294,6 +294,7 @@
       state.frameSession = frameSession;
       state.lastFrameSeq = 0;
       const canvas = $("screen");
+      canvas.classList.remove("remote-cursor-hidden");
       canvas.getContext("2d", { alpha: false }).clearRect(0, 0, canvas.width, canvas.height);
       $("canvas-empty").hidden = false;
       if (frameSession != null) frameLoop();
@@ -749,7 +750,16 @@
   function bindCanvas() {
     const canvas = $("screen");
 
-    canvas.addEventListener("pointermove", (event) => queuePointer(event));
+    canvas.addEventListener("pointerenter", () => {
+      if (isLive()) canvas.classList.add("remote-cursor-hidden");
+    });
+    canvas.addEventListener("pointerleave", () => {
+      canvas.classList.remove("remote-cursor-hidden");
+    });
+    canvas.addEventListener("pointermove", (event) => {
+      canvas.classList.toggle("remote-cursor-hidden", isLive());
+      queuePointer(event);
+    });
     canvas.addEventListener("pointerdown", (event) => {
       canvas.focus();
       canvas.setPointerCapture(event.pointerId);

@@ -512,7 +512,7 @@ button.secondary {
   height: auto;
   max-height: calc(100vh - 220px);
   object-fit: contain;
-  cursor: crosshair;
+  cursor: default;
   transform-origin: 0 0;
 }
 .canvas-empty {

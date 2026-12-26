@@ -643,6 +643,8 @@
     }
     connected = false;
     state.connected = false;
+    const screen = $("screen");
+    if (screen) screen.style.cursor = "";
     clearDisplayState();
     pendingPointer = null;
     pressedButtons.clear();
@@ -751,14 +753,9 @@
     return parseOutput(wasm.exports[name](value));
   }
 
-  function pointerCommand(clientX, clientY) {
-    const canvas = $("screen");
+  function imageContentRect(canvas) {
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    // `#screen` is a replaced element with `width: 100%` and
-    // `object-fit: contain`, so short or narrow windows letterbox the frame
-    // inside the element box. Normalize against the pixels the frame actually
-    // covers, otherwise the remote cursor drifts away from the local pointer.
     const frameWidth = canvas.width || rect.width;
     const frameHeight = canvas.height || rect.height;
     const scale = Math.min(rect.width / frameWidth, rect.height / frameHeight);
@@ -767,8 +764,15 @@
     if (!(displayWidth > 0) || !(displayHeight > 0)) return null;
     const left = rect.left + (rect.width - displayWidth) / 2;
     const top = rect.top + (rect.height - displayHeight) / 2;
-    const x = Math.min(1, Math.max(0, (clientX - left) / displayWidth));
-    const y = Math.min(1, Math.max(0, (clientY - top) / displayHeight));
+    return { left, top, width: displayWidth, height: displayHeight };
+  }
+
+  function pointerCommand(clientX, clientY) {
+    const canvas = $("screen");
+    const box = imageContentRect(canvas);
+    if (!box) return null;
+    const x = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
+    const y = Math.min(1, Math.max(0, (clientY - box.top) / box.height));
     return {
       type: "pointer_move",
       monitor_id: currentMonitorId,
@@ -820,7 +824,19 @@
     const canvas = $("screen");
     canvas.addEventListener("mousemove", (event) => {
       if (isSyntheticMouse(event)) return;
+      const box = connected ? imageContentRect(canvas) : null;
+      const inside = Boolean(
+        box &&
+          event.clientX >= box.left &&
+          event.clientX <= box.left + box.width &&
+          event.clientY >= box.top &&
+          event.clientY <= box.top + box.height,
+      );
+      canvas.style.cursor = inside ? "none" : "";
       queuePointerMove(event);
+    });
+    canvas.addEventListener("mouseleave", () => {
+      canvas.style.cursor = "";
     });
     canvas.addEventListener("mousedown", (event) => {
       if (!connected) return;

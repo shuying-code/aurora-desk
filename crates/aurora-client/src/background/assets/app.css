@@ -481,6 +481,7 @@ h1 { font-size: clamp(28px, 3vw, 38px); line-height: 1.18; letter-spacing: -.025
 }
 
 #screen { display: block; max-width: 100%; max-height: calc(100vh - 260px); cursor: default; outline: none; }
+#screen.remote-cursor-hidden { cursor: none; }
 
 .canvas-empty { position: absolute; display: flex; flex-direction: column; align-items: center; gap: 7px; color: var(--text-low); }
 .canvas-empty strong { color: var(--text-mid); font-size: 13px; font-weight: 500; }

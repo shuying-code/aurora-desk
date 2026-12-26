@@ -33,8 +33,8 @@ use windows_sys::Win32::{
         WAIT_TIMEOUT,
     },
     Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, CreateDCW, CreateDIBSection, DeleteDC, DeleteObject,
-        SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC,
+        BitBlt, CreateCompatibleDC, CreateDCW, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+        ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC,
     },
     Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -50,7 +50,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         CreateFileW, MoveFileExW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ,
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-        SYNCHRONIZE,
+        PIPE_ACCESS_INBOUND, SYNCHRONIZE,
     },
     System::{
         Pipes::{ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, WaitNamedPipeW},
@@ -72,16 +72,17 @@ use windows_sys::Win32::{
         },
         Threading::{
             CreateProcessAsUserW, GetCurrentProcess, GetCurrentThreadId, OpenProcess,
-            OpenProcessToken, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
-            PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+            OpenProcessToken, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+            CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
         },
     },
     UI::{
         Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-            KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+            MapVirtualKeyW, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+            MOUSEEVENTF_WHEEL,
         },
         WindowsAndMessaging::{
             DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, ICONINFO, SW_HIDE,
@@ -89,7 +90,7 @@ use windows_sys::Win32::{
     },
 };
 
-const SECURE_PROTOCOL_VERSION: u16 = 1;
+const SECURE_PROTOCOL_VERSION: u16 = 2;
 pub const SECURE_SERVICE_FLAG: &str = "--secure-service";
 const SERVICE_NAME: &str = "AuroraDeskSecure";
 const SERVICE_DISPLAY_NAME: &str = "Aurora Desk Secure Desktop";
@@ -119,6 +120,9 @@ const HELPER_MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// cadence so the host can distinguish "screen is idle" from "capture thread
 /// died" and keep the interactive input channel healthy.
 const SECURE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+const SECURE_MIN_WAKE_INTERVAL: Duration = Duration::from_millis(16);
+const SECURE_INPUT_QUEUE_CAPACITY: usize = 128;
+const MAPVK_VK_TO_VSC: u32 = 0;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ScreenRect {
@@ -142,6 +146,7 @@ enum BrokerRequest {
 enum BrokerResponse {
     Ready {
         pipe: String,
+        input_pipe: String,
         token: String,
         pid: u32,
     },
@@ -186,6 +191,11 @@ enum HelperResponse {
         height: u32,
         jpeg: Vec<u8>,
     },
+    Cursor {
+        x: i32,
+        y: i32,
+        visible: bool,
+    },
     Error {
         message: String,
     },
@@ -198,11 +208,16 @@ pub(crate) enum SecureEvent {
         height: u32,
         jpeg: Vec<u8>,
     },
+    Cursor {
+        x: i32,
+        y: i32,
+        visible: bool,
+    },
     Error(String),
 }
 
 pub(crate) struct SecureBridge {
-    input: std::sync::mpsc::Sender<HelperRequest>,
+    input: std::sync::mpsc::SyncSender<HelperRequest>,
     stop: Arc<AtomicBool>,
 }
 
@@ -225,13 +240,19 @@ impl SecureBridge {
             },
         )?;
         let response: BrokerResponse = read_message(&mut broker)?;
-        let (pipe, helper_token) = match response {
-            BrokerResponse::Ready { pipe, token, .. } => (pipe, token),
+        let (frames_pipe_name, input_pipe_name, helper_token) = match response {
+            BrokerResponse::Ready {
+                pipe,
+                input_pipe,
+                token,
+                ..
+            } => (pipe, input_pipe, token),
             BrokerResponse::Error { message } => bail!("{message}"),
         };
-        let mut pipe = open_pipe(&pipe, CONNECT_TIMEOUT).context("无法连接安全桌面助手")?;
+        let mut frames_pipe =
+            open_pipe(&frames_pipe_name, CONNECT_TIMEOUT).context("无法连接安全桌面画面管道")?;
         write_message(
-            &mut pipe,
+            &mut frames_pipe,
             &HelperRequest::Hello {
                 token: helper_token,
                 protocol: SECURE_PROTOCOL_VERSION,
@@ -239,21 +260,25 @@ impl SecureBridge {
                 fps,
             },
         )?;
-        match read_message::<HelperResponse>(&mut pipe)? {
+        match read_message::<HelperResponse>(&mut frames_pipe)? {
             HelperResponse::Ready { .. } => {}
             HelperResponse::Error { message } => bail!("{message}"),
-            HelperResponse::Frame { .. } => bail!("安全桌面助手握手顺序错误"),
+            HelperResponse::Frame { .. } | HelperResponse::Cursor { .. } => {
+                bail!("安全桌面助手握手顺序错误")
+            }
         }
+        // 使用独立的单向写入管道发送键鼠输入，避免与阻塞在 ReadFile 等帧的
+        // 同步画面管道句柄发生 Windows 内核串行化死锁。
+        let mut input_pipe = open_pipe_write(&input_pipe_name, CONNECT_TIMEOUT)
+            .context("无法连接安全桌面输入管道")?;
 
-        let mut reader = pipe.try_clone().context("复制安全桌面管道读取句柄失败")?;
-        let mut writer = pipe;
         let stop = Arc::new(AtomicBool::new(false));
         let reader_stop = stop.clone();
         thread::Builder::new()
             .name("aurora-secure-reader".into())
             .spawn(move || {
                 while !reader_stop.load(Ordering::Acquire) {
-                    let message = match read_message::<HelperResponse>(&mut reader) {
+                    let message = match read_message::<HelperResponse>(&mut frames_pipe) {
                         Ok(message) => message,
                         Err(error) => {
                             if !reader_stop.load(Ordering::Acquire) {
@@ -283,6 +308,9 @@ impl SecureBridge {
                                 return;
                             }
                         }
+                        HelperResponse::Cursor { x, y, visible } => {
+                            let _ = events.try_send(SecureEvent::Cursor { x, y, visible });
+                        }
                         HelperResponse::Error { message } => {
                             let _ = events.blocking_send(SecureEvent::Error(message));
                             return;
@@ -293,14 +321,34 @@ impl SecureBridge {
             })
             .context("创建安全桌面读取线程失败")?;
 
-        let (input_tx, input_rx) = std::sync::mpsc::channel::<HelperRequest>();
+        let (input_tx, input_rx) =
+            std::sync::mpsc::sync_channel::<HelperRequest>(SECURE_INPUT_QUEUE_CAPACITY);
         let writer_stop = stop.clone();
         thread::Builder::new()
             .name("aurora-secure-writer".into())
             .spawn(move || {
-                while let Ok(request) = input_rx.recv() {
+                let mut buffered: Option<HelperRequest> = None;
+                loop {
+                    let mut request = match buffered.take() {
+                        Some(request) => request,
+                        None => match input_rx.recv() {
+                            Ok(request) => request,
+                            Err(_) => break,
+                        },
+                    };
+                    // 合并队列中连续的 Pointer 移动，同时保持与按键/点击/滚轮/Stop 的顺序。
+                    if matches!(request, HelperRequest::Pointer { .. }) {
+                        while let Ok(next) = input_rx.try_recv() {
+                            if matches!(next, HelperRequest::Pointer { .. }) {
+                                request = next;
+                            } else {
+                                buffered = Some(next);
+                                break;
+                            }
+                        }
+                    }
                     let stopping = matches!(request, HelperRequest::Stop);
-                    if write_message(&mut writer, &request).is_err() || stopping {
+                    if write_message(&mut input_pipe, &request).is_err() || stopping {
                         break;
                     }
                 }
@@ -314,7 +362,7 @@ impl SecureBridge {
     }
 
     pub(crate) fn pointer(&self, x: i32, y: i32) -> bool {
-        self.send(HelperRequest::Pointer { x, y })
+        self.send_coalesced(HelperRequest::Pointer { x, y })
     }
 
     pub(crate) fn button(&self, button: MouseButton, action: MouseEventKind) -> bool {
@@ -332,14 +380,26 @@ impl SecureBridge {
         self.send(HelperRequest::Key(event.clone()))
     }
 
+    fn send_coalesced(&self, request: HelperRequest) -> bool {
+        match self.input.try_send(request) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+
     fn send(&self, request: HelperRequest) -> bool {
-        self.input.send(request).is_ok()
+        match self.input.try_send(request) {
+            Ok(()) => true,
+            Err(std::sync::mpsc::TrySendError::Full(request)) => self.input.send(request).is_ok(),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+        }
     }
 }
 
 impl Drop for SecureBridge {
     fn drop(&mut self) {
-        let _ = self.input.send(HelperRequest::Stop);
+        let _ = self.input.try_send(HelperRequest::Stop);
         self.stop.store(true, Ordering::Release);
     }
 }
@@ -423,7 +483,9 @@ pub fn service_cli_with_args(args: &[String]) -> i32 {
             Ok(())
         }
         Some("--session-helper") => match parse_helper_args(&args[1..]) {
-            Ok((pipe, token, parent)) => run_session_helper(&pipe, &token, parent),
+            Ok((pipe, input_pipe, token, parent)) => {
+                run_session_helper(&pipe, &input_pipe, &token, parent)
+            }
             Err(error) => Err(error),
         },
         Some(other) => Err(anyhow!("未知安全桌面服务参数: {other}")),
@@ -437,8 +499,9 @@ pub fn service_cli_with_args(args: &[String]) -> i32 {
     }
 }
 
-fn parse_helper_args(args: &[String]) -> Result<(String, String, u32)> {
+fn parse_helper_args(args: &[String]) -> Result<(String, String, String, u32)> {
     let mut pipe = None;
+    let mut input_pipe = None;
     let mut token = None;
     let mut parent = None;
     let mut index = 0;
@@ -448,6 +511,7 @@ fn parse_helper_args(args: &[String]) -> Result<(String, String, u32)> {
             .ok_or_else(|| anyhow!("参数 {} 缺少值", args[index]))?;
         match args[index].as_str() {
             "--pipe" => pipe = Some(value.clone()),
+            "--input-pipe" => input_pipe = Some(value.clone()),
             "--token" => token = Some(value.clone()),
             "--parent" => parent = Some(value.parse::<u32>().context("无效 parent PID")?),
             other => bail!("未知助手参数 {other}"),
@@ -456,6 +520,7 @@ fn parse_helper_args(args: &[String]) -> Result<(String, String, u32)> {
     }
     Ok((
         pipe.ok_or_else(|| anyhow!("缺少 --pipe"))?,
+        input_pipe.ok_or_else(|| anyhow!("缺少 --input-pipe"))?,
         token.ok_or_else(|| anyhow!("缺少 --token"))?,
         parent.ok_or_else(|| anyhow!("缺少 --parent"))?,
     ))
@@ -502,9 +567,16 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     thread::Builder::new()
         .name("aurora-secure-broker".into())
         .spawn(|| {
-            if let Err(error) = broker_loop() {
-                log_service(&format!("broker stopped: {error:#}"));
+            while !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                if let Err(error) = broker_loop() {
+                    log_service(&format!("broker stopped: {error:#}"));
+                    if SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
             }
+            SERVICE_STOP_REQUESTED.store(true, Ordering::Release);
         })
         .ok();
     while !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
@@ -637,42 +709,43 @@ fn handle_broker_client(pipe: &mut File, helper_process: &mut Option<HANDLE>) ->
         bail!("安全桌面尺寸无效");
     }
     if let Some(handle) = helper_process.take() {
-        let exited = unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT;
+        let mut exited = unsafe { WaitForSingleObject(handle, 300) } != WAIT_TIMEOUT;
         if !exited {
-            // Keep the live handle tracked; otherwise the next request could
-            // launch a second SYSTEM helper on the same Winlogon desktop.
-            *helper_process = Some(handle);
-            let _ = write_message(
-                pipe,
-                &BrokerResponse::Error {
-                    message: "已有安全桌面助手正在运行".into(),
-                },
-            );
-            bail!("已有安全桌面助手正在运行");
+            log_service("terminating stale secure helper before relaunch");
+            unsafe {
+                TerminateProcess(handle, 1);
+            }
+            exited = unsafe { WaitForSingleObject(handle, 1000) } != WAIT_TIMEOUT;
+            if !exited {
+                log_service("stale secure helper did not exit after TerminateProcess");
+            }
         }
         unsafe {
             CloseHandle(handle);
         }
     }
     let helper_token = random_token();
-    let pipe_name = format!(
-        r"\\.\pipe\aurora-desk-secure-helper-{}-{}",
-        std::process::id(),
-        &helper_token[..16]
-    );
-    let (pid, process) = launch_session_helper(&pipe_name, &helper_token)?;
+    let suffix = format!("{}-{}", std::process::id(), &helper_token[..16]);
+    let pipe_name = format!(r"\\.\pipe\aurora-desk-secure-frames-{suffix}");
+    let input_pipe_name = format!(r"\\.\pipe\aurora-desk-secure-input-{suffix}");
+    let (pid, process) = launch_session_helper(&pipe_name, &input_pipe_name, &helper_token)?;
+    log_service(&format!(
+        "launched secure helper pid={pid} rect={}x{}",
+        rect.width, rect.height
+    ));
     *helper_process = Some(process);
     write_message(
         pipe,
         &BrokerResponse::Ready {
             pipe: pipe_name,
+            input_pipe: input_pipe_name,
             token: helper_token,
             pid,
         },
     )
 }
 
-fn launch_session_helper(pipe: &str, token: &str) -> Result<(u32, HANDLE)> {
+fn launch_session_helper(pipe: &str, input_pipe: &str, token: &str) -> Result<(u32, HANDLE)> {
     let session = unsafe { WTSGetActiveConsoleSessionId() };
     if session == u32::MAX {
         bail!("没有活动控制台会话");
@@ -728,9 +801,10 @@ fn launch_session_helper(pipe: &str, token: &str) -> Result<(u32, HANDLE)> {
     }
     let executable = std::env::current_exe().context("读取安全桌面服务路径失败")?;
     let command = format!(
-        "\"{}\" {SECURE_SERVICE_FLAG} --session-helper --pipe \"{}\" --token {} --parent {}",
+        "\"{}\" {SECURE_SERVICE_FLAG} --session-helper --pipe \"{}\" --input-pipe \"{}\" --token {} --parent {}",
         executable.display(),
         pipe,
+        input_pipe,
         token,
         std::process::id()
     );
@@ -1272,12 +1346,27 @@ fn service_binary_matches(actual: &str, expected: &Path) -> bool {
     exe.eq_ignore_ascii_case(&expected) && rest == SECURE_SERVICE_FLAG
 }
 
-fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<()> {
+fn run_session_helper(
+    pipe_name: &str,
+    input_pipe_name: &str,
+    token: &str,
+    parent_pid: u32,
+) -> Result<()> {
     // The host maps normalized input against physical monitor pixels.
     // Without per-monitor awareness the helper receives scaled coordinates
     // and BitBlt reads a truncated rectangle on 125%/150% displays.
     crate::platform::become_dpi_aware();
-    if crate::platform::session_is_locked() != Some(true) {
+    let mut locked = crate::platform::session_is_locked();
+    if locked.is_none() {
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(100));
+            locked = crate::platform::session_is_locked();
+            if locked.is_some() {
+                break;
+            }
+        }
+    }
+    if locked != Some(true) {
         bail!("当前不是 Windows 锁屏状态；UAC 安全桌面拒绝远程输入");
     }
     let desktop = attach_to_input_desktop().context("安全桌面助手无法访问 Winlogon")?;
@@ -1310,10 +1399,12 @@ fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<(
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
     };
-    let name = wide(pipe_name);
-    let pipe = unsafe {
+    // 同时创建画面管道（握手后仅写入）与输入管道（仅读取），
+    // 彻底避免同步句柄上的读写串行化死锁。
+    let frames_name = wide(pipe_name);
+    let frames_pipe = unsafe {
         CreateNamedPipeW(
-            name.as_ptr(),
+            frames_name.as_ptr(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             8,
             1,
@@ -1323,16 +1414,48 @@ fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<(
             &attributes,
         )
     };
-    if pipe == INVALID_HANDLE_VALUE {
-        bail!("创建安全桌面助手管道失败: {}", unsafe {
+    if frames_pipe == INVALID_HANDLE_VALUE {
+        bail!("创建安全桌面画面管道失败: {}", unsafe {
             GetLastError()
         });
     }
-    if !wait_for_client(pipe, Duration::from_secs(15)) {
-        bail!("等待安全桌面客户端连接超时");
+    let input_name = wide(input_pipe_name);
+    let input_pipe = unsafe {
+        CreateNamedPipeW(
+            input_name.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            8,
+            1,
+            0,
+            256 * 1024,
+            0,
+            &attributes,
+        )
+    };
+    if input_pipe == INVALID_HANDLE_VALUE {
+        let error = unsafe { GetLastError() };
+        unsafe {
+            CloseHandle(frames_pipe);
+        }
+        bail!("创建安全桌面输入管道失败: {error}");
     }
-    let mut pipe = unsafe { File::from_raw_handle(pipe as RawHandle) };
-    let hello: HelperRequest = read_message_timeout(&mut pipe, HELPER_HANDSHAKE_TIMEOUT)?;
+    if !wait_for_client(frames_pipe, Duration::from_secs(15)) {
+        unsafe {
+            CloseHandle(input_pipe);
+        }
+        bail!("等待安全桌面画面客户端连接超时");
+    }
+    let mut frames_pipe = unsafe { File::from_raw_handle(frames_pipe as RawHandle) };
+    let hello: HelperRequest =
+        match read_message_timeout(&mut frames_pipe, HELPER_HANDSHAKE_TIMEOUT) {
+            Ok(hello) => hello,
+            Err(error) => {
+                unsafe {
+                    CloseHandle(input_pipe);
+                }
+                return Err(error);
+            }
+        };
     let HelperRequest::Hello {
         token: received_token,
         protocol,
@@ -1340,51 +1463,72 @@ fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<(
         fps: requested_fps,
     } = hello
     else {
+        unsafe {
+            CloseHandle(input_pipe);
+        }
         bail!("安全桌面助手握手消息无效");
     };
     if protocol != SECURE_PROTOCOL_VERSION {
         let _ = write_message(
-            &mut pipe,
+            &mut frames_pipe,
             &HelperResponse::Error {
                 message: format!("安全桌面助手协议不匹配: {protocol}"),
             },
         );
+        unsafe {
+            CloseHandle(input_pipe);
+        }
         bail!("安全桌面助手协议不匹配");
     }
     if !constant_time_equal(received_token.as_bytes(), token.as_bytes()) {
         let _ = write_message(
-            &mut pipe,
+            &mut frames_pipe,
             &HelperResponse::Error {
                 message: "安全桌面助手认证失败".into(),
             },
         );
+        unsafe {
+            CloseHandle(input_pipe);
+        }
         bail!("安全桌面助手 token 校验失败");
     }
     let rect = sanitize_rect(requested_rect);
     let fps = requested_fps.clamp(5, 30);
-    write_message(
-        &mut pipe,
+    if let Err(error) = write_message(
+        &mut frames_pipe,
         &HelperResponse::Ready {
             width: rect.width,
             height: rect.height,
         },
-    )?;
-    let writer = Arc::new(StdMutex::new(pipe.try_clone()?));
+    ) {
+        unsafe {
+            CloseHandle(input_pipe);
+        }
+        return Err(error);
+    }
+    if !wait_for_client(input_pipe, Duration::from_secs(15)) {
+        bail!("等待安全桌面输入客户端连接超时");
+    }
+    let mut input_pipe = unsafe { File::from_raw_handle(input_pipe as RawHandle) };
+    let writer = Arc::new(StdMutex::new(frames_pipe));
     let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new((StdMutex::new(false), std::sync::Condvar::new()));
     let capture_writer = writer.clone();
     let capture_stop = stop.clone();
+    let capture_wake = wake.clone();
     thread::Builder::new()
         .name("aurora-winlogon-capture".into())
-        .spawn(move || capture_loop(capture_writer, rect, fps, capture_stop))
+        .spawn(move || capture_loop(capture_writer, rect, fps, capture_stop, capture_wake))
         .context("创建 Winlogon 采集线程失败")?;
 
     let mut held_keys: Vec<String> = Vec::new();
     let mut held_buttons = [false; 3];
     loop {
-        let request = match read_message_while_locked::<HelperRequest>(&mut pipe, &service_down) {
-            Ok(Some(request)) => request,
-            Ok(None) | Err(_) => break,
-        };
+        let request =
+            match read_message_while_locked::<HelperRequest>(&mut input_pipe, &service_down) {
+                Ok(Some(request)) => request,
+                Ok(None) | Err(_) => break,
+            };
         // The desktop name stays "Winlogon" after the user unlocks because
         // this thread remains attached to that desktop. Re-check the WTS lock
         // state before every injection so a stale helper can never keep
@@ -1396,6 +1540,20 @@ fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<(
             HelperRequest::Pointer { x, y } => {
                 if let Err(error) = inject_pointer(x, y) {
                     let _ = send_helper_error(&writer, &error.to_string());
+                } else {
+                    if let Some((cx, cy, visible)) = sample_winlogon_cursor(rect) {
+                        if let Ok(mut pipe) = writer.lock() {
+                            let _ = write_message(
+                                &mut *pipe,
+                                &HelperResponse::Cursor {
+                                    x: cx,
+                                    y: cy,
+                                    visible,
+                                },
+                            );
+                        }
+                    }
+                    notify_capture_wake(&wake);
                 }
             }
             HelperRequest::Button { button, action } => {
@@ -1408,6 +1566,7 @@ fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<(
                         MouseButton::Middle => 2,
                     };
                     held_buttons[index] = matches!(action, MouseEventKind::Down);
+                    notify_capture_wake(&wake);
                 }
             }
             HelperRequest::Wheel {
@@ -1416,11 +1575,15 @@ fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<(
             } => {
                 if let Err(error) = inject_wheel(horizontal, vertical) {
                     let _ = send_helper_error(&writer, &error.to_string());
+                } else {
+                    notify_capture_wake(&wake);
                 }
             }
             HelperRequest::Key(event) => {
                 if let Err(error) = inject_key(&event) {
                     let _ = send_helper_error(&writer, &error.to_string());
+                } else {
+                    notify_capture_wake(&wake);
                 }
                 match event {
                     KeyEvent::Down { key } => {
@@ -1437,6 +1600,7 @@ fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<(
         }
     }
     stop.store(true, Ordering::Release);
+    notify_capture_wake(&wake);
     for key in held_keys {
         let _ = inject_key(&KeyEvent::Up { key });
     }
@@ -1449,6 +1613,14 @@ fn run_session_helper(pipe_name: &str, token: &str, parent_pid: u32) -> Result<(
         }
     }
     Ok(())
+}
+
+fn notify_capture_wake(wake: &(StdMutex<bool>, std::sync::Condvar)) {
+    let (lock, condvar) = wake;
+    if let Ok(mut pending) = lock.lock() {
+        *pending = true;
+        condvar.notify_one();
+    }
 }
 
 fn sanitize_rect(rect: ScreenRect) -> ScreenRect {
@@ -1472,17 +1644,32 @@ fn sanitize_rect(rect: ScreenRect) -> ScreenRect {
     }
 }
 
-fn capture_loop(writer: Arc<StdMutex<File>>, rect: ScreenRect, fps: u8, stop: Arc<AtomicBool>) {
+fn capture_loop(
+    writer: Arc<StdMutex<File>>,
+    rect: ScreenRect,
+    fps: u8,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(StdMutex<bool>, std::sync::Condvar)>,
+) {
     if let Err(error) = attach_to_input_desktop() {
         let _ = send_helper_error(&writer, &format!("采集线程无法进入 Winlogon: {error}"));
         return;
     }
     let interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
     let mut previous: Option<Vec<u8>> = None;
+    let mut last_cursor: Option<(i32, i32, bool)> = None;
     let mut last_sent: Option<Instant> = None;
+    let mut last_lock_check = Instant::now();
     let mut consecutive_failures = 0u32;
     while !stop.load(Ordering::Acquire) {
         let started = Instant::now();
+        if last_lock_check.elapsed() >= HELPER_IDLE_POLL {
+            if crate::platform::session_is_locked() != Some(true) {
+                stop.store(true, Ordering::Release);
+                break;
+            }
+            last_lock_check = Instant::now();
+        }
         match desktop_short_name() {
             Ok(name) if name.eq_ignore_ascii_case("Winlogon") => {}
             _ => {
@@ -1490,6 +1677,7 @@ fn capture_loop(writer: Arc<StdMutex<File>>, rect: ScreenRect, fps: u8, stop: Ar
                     let _ =
                         send_helper_error(&writer, "安全桌面已切换到其他桌面，锁屏采集通道结束");
                 }
+                stop.store(true, Ordering::Release);
                 break;
             }
         }
@@ -1503,13 +1691,35 @@ fn capture_loop(writer: Arc<StdMutex<File>>, rect: ScreenRect, fps: u8, stop: Ar
                 // A display power transition or a desktop switch can make
                 // BitBlt fail for a few frames. Keep the helper alive and
                 // retry; only surface a persistent failure to the host.
-                if consecutive_failures == 20 {
+                if consecutive_failures >= 20 {
                     let _ = send_helper_error(&writer, &format!("安全桌面采集持续失败: {error}"));
+                    stop.store(true, Ordering::Release);
+                    break;
                 }
                 thread::sleep(Duration::from_millis(200));
                 continue;
             }
         };
+        if let Some(cursor) = sample_winlogon_cursor(rect) {
+            if last_cursor != Some(cursor) {
+                last_cursor = Some(cursor);
+                if let Ok(mut pipe) = writer.lock() {
+                    if write_message(
+                        &mut *pipe,
+                        &HelperResponse::Cursor {
+                            x: cursor.0,
+                            y: cursor.1,
+                            visible: cursor.2,
+                        },
+                    )
+                    .is_err()
+                    {
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        }
         let changed = previous.as_deref() != Some(rgba.as_raw().as_slice());
         let keepalive_due = last_sent.is_none_or(|at| at.elapsed() >= SECURE_KEEPALIVE_INTERVAL);
         if changed || keepalive_due {
@@ -1526,12 +1736,14 @@ fn capture_loop(writer: Arc<StdMutex<File>>, rect: ScreenRect, fps: u8, stop: Ar
                         break;
                     };
                     if write_message(&mut *pipe, &message).is_err() {
+                        stop.store(true, Ordering::Release);
                         break;
                     }
                     last_sent = Some(Instant::now());
                 }
                 Err(error) => {
                     let _ = send_helper_error(&writer, &error.to_string());
+                    stop.store(true, Ordering::Release);
                     break;
                 }
             }
@@ -1541,8 +1753,41 @@ fn capture_loop(writer: Arc<StdMutex<File>>, rect: ScreenRect, fps: u8, stop: Ar
         }
         let elapsed = started.elapsed();
         if elapsed < interval {
-            thread::sleep(interval - elapsed);
+            let wait = interval - elapsed;
+            let (lock, condvar) = &*wake;
+            if let Ok(mut pending) = lock.lock() {
+                if !*pending {
+                    if let Ok((guard, _)) = condvar.wait_timeout(pending, wait) {
+                        pending = guard;
+                    } else {
+                        continue;
+                    }
+                }
+                *pending = false;
+            } else {
+                thread::sleep(wait);
+            }
+            let min_wait = SECURE_MIN_WAKE_INTERVAL.saturating_sub(started.elapsed());
+            if !min_wait.is_zero() {
+                thread::sleep(min_wait);
+            }
         }
+    }
+}
+
+fn sample_winlogon_cursor(rect: ScreenRect) -> Option<(i32, i32, bool)> {
+    unsafe {
+        let mut cursor: CURSORINFO = zeroed();
+        cursor.cbSize = size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut cursor) == 0 {
+            return None;
+        }
+        let visible = (cursor.flags & CURSOR_SHOWING) != 0 && !cursor.hCursor.is_null();
+        Some((
+            cursor.ptScreenPos.x - rect.left,
+            cursor.ptScreenPos.y - rect.top,
+            visible,
+        ))
     }
 }
 
@@ -1564,13 +1809,27 @@ fn capture_rect(rect: ScreenRect) -> Result<image::RgbaImage> {
     }
     let driver = wide("DISPLAY");
     unsafe {
-        let screen = CreateDCW(driver.as_ptr(), ptr::null(), ptr::null(), ptr::null());
-        if screen.is_null() {
-            bail!("无法创建安全桌面屏幕 DC");
-        }
+        // 优先使用当前 Winlogon 线程桌面 DC；不可用时回退 CreateDCW("DISPLAY")。
+        let window_dc = GetDC(ptr::null_mut());
+        let (screen, use_release_dc) = if !window_dc.is_null() {
+            (window_dc, true)
+        } else {
+            let created = CreateDCW(driver.as_ptr(), ptr::null(), ptr::null(), ptr::null());
+            if created.is_null() {
+                bail!("无法创建安全桌面屏幕 DC");
+            }
+            (created, false)
+        };
+        let release_screen = |dc: HDC| {
+            if use_release_dc {
+                ReleaseDC(ptr::null_mut(), dc);
+            } else {
+                DeleteDC(dc);
+            }
+        };
         let memory = CreateCompatibleDC(screen);
         if memory.is_null() {
-            DeleteDC(screen);
+            release_screen(screen);
             bail!("无法创建安全桌面内存 DC");
         }
         let mut info: BITMAPINFO = zeroed();
@@ -1591,7 +1850,7 @@ fn capture_rect(rect: ScreenRect) -> Result<image::RgbaImage> {
         let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
         if bitmap.is_null() || bits.is_null() {
             DeleteDC(memory);
-            DeleteDC(screen);
+            release_screen(screen);
             bail!("无法创建安全桌面位图");
         }
         let old = SelectObject(memory, bitmap);
@@ -1622,7 +1881,7 @@ fn capture_rect(rect: ScreenRect) -> Result<image::RgbaImage> {
         if copied == 0 {
             DeleteObject(bitmap);
             DeleteDC(memory);
-            DeleteDC(screen);
+            release_screen(screen);
             bail!("BitBlt 无法读取 Winlogon 安全桌面");
         }
         let len = rect.width as usize * rect.height as usize * 4;
@@ -1636,7 +1895,7 @@ fn capture_rect(rect: ScreenRect) -> Result<image::RgbaImage> {
         }
         DeleteObject(bitmap);
         DeleteDC(memory);
-        DeleteDC(screen);
+        release_screen(screen);
         image::RgbaImage::from_raw(rect.width, rect.height, rgba)
             .ok_or_else(|| anyhow!("安全桌面像素尺寸无效"))
     }
@@ -1676,15 +1935,32 @@ unsafe fn draw_cursor(dc: HDC, rect: ScreenRect) {
     );
 }
 
+fn normalize_virtual_desktop_point(
+    x: i32,
+    y: i32,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    let w = i64::from(width.max(1));
+    let h = i64::from(height.max(1));
+    let normalized_x = (((i64::from(x) - i64::from(left)) * 65_536) + (w / 2))
+        .div_euclid(w)
+        .clamp(0, 65_535) as i32;
+    let normalized_y = (((i64::from(y) - i64::from(top)) * 65_536) + (h / 2))
+        .div_euclid(h)
+        .clamp(0, 65_535) as i32;
+    (normalized_x, normalized_y)
+}
+
 fn inject_pointer(x: i32, y: i32) -> Result<()> {
     let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
     let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
-    let normalized_x = ((i64::from(x) - i64::from(left)) * 65_535 / i64::from((width - 1).max(1)))
-        .clamp(0, 65_535) as i32;
-    let normalized_y = ((i64::from(y) - i64::from(top)) * 65_535 / i64::from((height - 1).max(1)))
-        .clamp(0, 65_535) as i32;
+    let (normalized_x, normalized_y) =
+        normalize_virtual_desktop_point(x, y, left, top, width, height);
     let mut input: INPUT = unsafe { zeroed() };
     input.r#type = INPUT_MOUSE;
     input.Anonymous.mi = windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEINPUT {
@@ -1760,6 +2036,13 @@ fn inject_key(event: &KeyEvent) -> Result<()> {
             if text.len() > 4096 {
                 bail!("安全桌面文本输入过长");
             }
+            // Win10/11 LockApp 对真实 VK_SPACE 响应比 Unicode 空格更可靠。
+            if text == " " {
+                let scan = unsafe { MapVirtualKeyW(0x20, MAPVK_VK_TO_VSC) as u16 };
+                send_keyboard(0x20, scan, 0, "空格")?;
+                send_keyboard(0x20, scan, KEYEVENTF_KEYUP, "空格")?;
+                return Ok(());
+            }
             for unit in text.encode_utf16() {
                 send_keyboard(0, unit, KEYEVENTF_UNICODE, "Unicode 文本")?;
                 send_keyboard(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, "Unicode 文本")?;
@@ -1767,18 +2050,20 @@ fn inject_key(event: &KeyEvent) -> Result<()> {
         }
         KeyEvent::Down { key } => {
             let (vk, extended) = key_code(key)?;
+            let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 };
             send_keyboard(
                 vk,
-                0,
+                scan,
                 if extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
                 "按键",
             )?;
         }
         KeyEvent::Up { key } => {
             let (vk, extended) = key_code(key)?;
+            let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 };
             send_keyboard(
                 vk,
-                0,
+                scan,
                 KEYEVENTF_KEYUP | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 },
                 "按键",
             )?;
@@ -1957,14 +2242,26 @@ unsafe fn desktop_name(desktop: HDESK) -> Result<String> {
 }
 
 fn open_pipe(name: &str, timeout: Duration) -> Result<File> {
+    open_pipe_access(
+        name,
+        timeout,
+        windows_sys::Win32::Foundation::GENERIC_READ
+            | windows_sys::Win32::Foundation::GENERIC_WRITE,
+    )
+}
+
+fn open_pipe_write(name: &str, timeout: Duration) -> Result<File> {
+    open_pipe_access(name, timeout, windows_sys::Win32::Foundation::GENERIC_WRITE)
+}
+
+fn open_pipe_access(name: &str, timeout: Duration, access: u32) -> Result<File> {
     let name = wide(name);
     let deadline = Instant::now() + timeout;
     loop {
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                windows_sys::Win32::Foundation::GENERIC_READ
-                    | windows_sys::Win32::Foundation::GENERIC_WRITE,
+                access,
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -2455,7 +2752,59 @@ mod tests {
     fn version_marker_binds_protocol_version_and_binary_hash() {
         let marker = expected_version_marker("abc123");
         assert!(marker.starts_with(&format!("{SECURE_PROTOCOL_VERSION};")));
+        assert_eq!(SECURE_PROTOCOL_VERSION, 2);
         assert!(marker.contains(env!("CARGO_PKG_VERSION")));
         assert!(marker.ends_with(";abc123"));
+    }
+
+    #[test]
+    fn parse_helper_args_reads_dual_pipes() {
+        let args = vec![
+            "--pipe".into(),
+            r"\\.\pipe\frames".into(),
+            "--input-pipe".into(),
+            r"\\.\pipe\input".into(),
+            "--token".into(),
+            "deadbeef".into(),
+            "--parent".into(),
+            "4242".into(),
+        ];
+        let (frames, input, token, parent) = parse_helper_args(&args).unwrap();
+        assert_eq!(frames, r"\\.\pipe\frames");
+        assert_eq!(input, r"\\.\pipe\input");
+        assert_eq!(token, "deadbeef");
+        assert_eq!(parent, 4242);
+
+        let missing_input = vec![
+            "--pipe".into(),
+            r"\\.\pipe\frames".into(),
+            "--token".into(),
+            "deadbeef".into(),
+            "--parent".into(),
+            "4242".into(),
+        ];
+        assert!(parse_helper_args(&missing_input).is_err());
+    }
+
+    #[test]
+    fn virtual_desktop_normalization_handles_4k_and_negative_offsets() {
+        assert_eq!(
+            normalize_virtual_desktop_point(0, 0, 0, 0, 3840, 2160),
+            (0, 0)
+        );
+        assert_eq!(
+            normalize_virtual_desktop_point(3839, 2159, 0, 0, 3840, 2160),
+            (65_519, 65_506)
+        );
+        // 副屏负偏移：(-1920, 0) 左侧边缘映射到 0，(1919, 1079) 右下角接近 65535。
+        let (left_x, left_y) = normalize_virtual_desktop_point(-1920, 0, -1920, 0, 3840, 1080);
+        let (right_x, right_y) = normalize_virtual_desktop_point(1919, 1079, -1920, 0, 3840, 1080);
+        assert_eq!((left_x, left_y), (0, 0));
+        assert!(right_x > 65_500 && right_y > 65_470);
+        // 越界坐标会被钳制到 [0, 65535]。
+        assert_eq!(
+            normalize_virtual_desktop_point(-5000, 9999, 0, 0, 1920, 1080),
+            (0, 65_535)
+        );
     }
 }

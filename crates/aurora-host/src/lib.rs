@@ -95,7 +95,7 @@ const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(8);
 /// Cursor metadata is tiny and independent of screen encoding. Sampling it at
 /// display cadence keeps pointer motion smooth even when a busy relay lowers
 /// the effective video frame rate.
-const CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
+const CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(8);
 /// A full keyframe is emitted at least once every this many partial updates.
 /// Ordered delivery below keeps patches intact, so periodic resyncs only
 /// protect against decoder loss or a peer joining mid-stream. A low threshold
@@ -656,10 +656,13 @@ struct SharedState {
 enum CaptureEvent {
     Frame(CapturedFrame),
     Error(String),
+}
+
+enum CursorEvent {
     /// Cursor position/visibility changed; monitor-local physical pixels.
-    Cursor(CursorPosUpdate),
+    Pos(CursorPosUpdate),
     /// The cursor glyph changed and was rendered to PNG.
-    CursorShape(crate::cursor::CursorShapeData),
+    Shape(crate::cursor::CursorShapeData),
 }
 
 struct CursorPosUpdate {
@@ -953,6 +956,7 @@ async fn stream_loop(
     }
     let (secure_tx, secure_rx) = watch::channel(secure_active);
     let (capture_tx, mut capture_rx) = tokio::sync::mpsc::channel::<CaptureEvent>(1);
+    let (cursor_tx, mut cursor_rx) = tokio::sync::mpsc::channel::<CursorEvent>(32);
     let (settings_tx, settings_rx) = watch::channel(state.quality.clone());
     let (nudge_tx, nudge_rx) = watch::channel(());
     let (force_tx, force_rx) = watch::channel(());
@@ -975,16 +979,18 @@ async fn stream_loop(
     let capture_shapes = shapes.clone();
     let capture_delivery_gate = delivery_gate.clone();
     let capture_in_flight = h264_in_flight.clone();
+    let capture_shared = shared_capture.clone();
     let capture_task = tokio::task::spawn_blocking(move || {
         capture_stage(
             capture_initial,
-            shared_capture,
+            capture_shared,
             codec_rx,
             settings_rx,
             nudge_rx,
             force_rx,
             secure_rx,
             capture_tx,
+            cursor_tx,
             pending_tx,
             capture_delivery_gate,
             overlay_cursor,
@@ -1020,8 +1026,9 @@ async fn stream_loop(
     let mut last_control = Instant::now();
     let mut liveness = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut lock_tick = tokio::time::interval(Duration::from_millis(500));
+    let mut lock_tick = tokio::time::interval(Duration::from_millis(250));
     lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut inline_cursor_cache = crate::cursor::CursorGeometryCache::default();
     let mut p2p = HostP2p::default();
     let mut p2p_events: Option<mpsc::Receiver<P2pHostEvent>> = None;
     let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
@@ -1185,6 +1192,7 @@ async fn stream_loop(
                     }
                 } else {
                     secure_retry_at = None;
+                    shared_capture.clear();
                     link.send_host(HostMessage::SecureDesktop {
                         active: false,
                         interactive: false,
@@ -1192,7 +1200,8 @@ async fn stream_loop(
                     })
                     .await?;
                     video.note_resync();
-                    maybe_force_full(&force_tx, &mut last_force_full);
+                    let _ = force_tx.send_replace(());
+                    last_force_full = Some(Instant::now());
                 }
             }
             connection = async {
@@ -1307,6 +1316,17 @@ async fn stream_loop(
                             is_keyframe: true,
                         };
                         let _ = send_frame(link, &force_tx, &mut p2p, seq, frame).await?;
+                    }
+                    SecureEvent::Cursor { x, y, visible } => {
+                        if cursor_meta_active {
+                            let _ = link.queue_cursor(vec![HostMessage::CursorPos {
+                                monitor_id: state.secure_target.monitor.id,
+                                x,
+                                y,
+                                visible,
+                                hash: 0,
+                            }]);
+                        }
                     }
                     SecureEvent::Error(error) => {
                         warn!(%error, "Windows 安全桌面画面通道失败");
@@ -1446,37 +1466,38 @@ async fn stream_loop(
                             .await;
                         }
                     }
-                    Some(CaptureEvent::Cursor(cursor)) => {
-                        if cursor_meta_active {
-                            let replacement = link.queue_cursor(vec![HostMessage::CursorPos {
-                                monitor_id: cursor.monitor_id,
-                                x: cursor.x,
-                                y: cursor.y,
-                                visible: cursor.visible,
-                                hash: cursor.hash,
-                            }])?;
-                            debug!(replaced = replacement, "cursor position queued");
-                        }
-                    }
-                    Some(CaptureEvent::CursorShape(shape)) => {
-                        if cursor_meta_active {
-                            let _ = link
-                                .send_host(HostMessage::CursorShape {
-                                    hash: shape.hash,
-                                    width: shape.width,
-                                    height: shape.height,
-                                    hotspot_x: shape.hotspot_x,
-                                    hotspot_y: shape.hotspot_y,
-                                    png: shape.png,
-                                })
-                                .await;
-                        }
-                    }
                     None => {
                         capture_task.abort();
                         encode_task.abort();
                         return Err(anyhow!("屏幕采集线程已退出"));
                     }
+                }
+            }
+            cursor_event = cursor_rx.recv(), if cursor_meta_active => {
+                match cursor_event {
+                    Some(CursorEvent::Pos(cursor)) => {
+                        let replacement = link.queue_cursor(vec![HostMessage::CursorPos {
+                            monitor_id: cursor.monitor_id,
+                            x: cursor.x,
+                            y: cursor.y,
+                            visible: cursor.visible,
+                            hash: cursor.hash,
+                        }])?;
+                        debug!(replaced = replacement, "cursor position queued");
+                    }
+                    Some(CursorEvent::Shape(shape)) => {
+                        let _ = link
+                            .send_host(HostMessage::CursorShape {
+                                hash: shape.hash,
+                                width: shape.width,
+                                height: shape.height,
+                                hotspot_x: shape.hotspot_x,
+                                hotspot_y: shape.hotspot_y,
+                                png: shape.png,
+                            })
+                            .await;
+                    }
+                    None => {}
                 }
             }
             message = link.recv_control() => {
@@ -1593,10 +1614,14 @@ async fn stream_loop(
                         });
                     }
                     ControlMessage::PointerMove { monitor_id, x, y } => {
-                        let target = state
-                            .targets
-                            .iter()
-                            .find(|target| target.monitor.id == monitor_id);
+                        let target = if secure_active {
+                            Some(&state.secure_target)
+                        } else {
+                            state
+                                .targets
+                                .iter()
+                                .find(|target| target.monitor.id == monitor_id)
+                        };
                         if !x.is_finite() || !y.is_finite() {
                             warn!(monitor_id, "pointer rejected: non-finite coordinate");
                         } else if let Some(target) = target {
@@ -1618,6 +1643,22 @@ async fn stream_loop(
                                     warn!(error = %err, "pointer injection failed");
                                 } else {
                                     debug!(monitor_id, x, y, px, py, "pointer injected");
+                                    if cursor_meta_active {
+                                        if let Some(cursor) = crate::cursor::sample(
+                                            target.monitor.x,
+                                            target.monitor.y,
+                                            &mut inline_cursor_cache,
+                                        ) {
+                                            let hash = cursor.hash();
+                                            let _ = link.queue_cursor(vec![HostMessage::CursorPos {
+                                                monitor_id: target.monitor.id,
+                                                x: cursor.x,
+                                                y: cursor.y,
+                                                visible: cursor.visible,
+                                                hash,
+                                            }]);
+                                        }
+                                    }
                                     nudge_capture(&nudge_tx, &mut last_input_nudge);
                                 }
                             } else {
@@ -2158,6 +2199,7 @@ fn capture_stage(
     mut force_full: watch::Receiver<()>,
     mut secure: watch::Receiver<bool>,
     events: mpsc::Sender<CaptureEvent>,
+    cursor_events: mpsc::Sender<CursorEvent>,
     pending: mpsc::Sender<PendingEncode>,
     delivery_gate: Arc<Semaphore>,
     overlay_cursor: bool,
@@ -2183,6 +2225,7 @@ fn capture_stage(
     let mut partials_since_full: u32 = 0;
     let mut idle_ticks: u32 = 0;
     let mut deferred_full = false;
+    let mut was_secure = false;
     let mut h264_flush_left: usize = 0;
     let mut next_slot = Some(tokio::time::Instant::now());
     let mut next_cursor = cursor_meta.then(|| tokio::time::Instant::now() + CURSOR_SAMPLE_INTERVAL);
@@ -2216,9 +2259,30 @@ fn capture_stage(
         if *secure.borrow_and_update() {
             // The normal user-session capture path cannot read Winlogon.
             // stream_loop's LocalSystem helper owns frame and input delivery
-            // while this flag is set; keep the ordinary pipeline idle.
+            // while this flag is set; release WGC so unlocking rebuilds a
+            // fresh session cleanly instead of showing a frozen frame.
+            if !was_secure {
+                was_secure = true;
+                source.reset_recorder();
+            }
             next_slot = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+            if cursor_meta {
+                next_cursor = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+            }
             continue;
+        }
+        if was_secure {
+            was_secure = false;
+            source.reset_recorder();
+            shared_capture.clear();
+            prev_raw = None;
+            prev_delivery_size = None;
+            partials_since_full = 0;
+            idle_ticks = 0;
+            deferred_full = true;
+            h264_flush_left = 0;
+            last_shape_hash = None;
+            last_cursor = None;
         }
         let codec = *codec.borrow_and_update();
         let codec_changed = last_codec.replace(codec) != Some(codec);
@@ -2253,7 +2317,7 @@ fn capture_stage(
             if let Some((origin_x, origin_y)) = source.origin(monitor_id) {
                 if let Some(cursor) = crate::cursor::sample(origin_x, origin_y, &mut cursor_cache) {
                     emit_cursor_update(
-                        &events,
+                        &cursor_events,
                         &shapes,
                         monitor_id,
                         cursor,
@@ -2278,7 +2342,7 @@ fn capture_stage(
         if cursor_meta {
             if let Some(cursor) = cursor {
                 emit_cursor_update(
-                    &events,
+                    &cursor_events,
                     &shapes,
                     monitor_id,
                     cursor,
@@ -2458,7 +2522,7 @@ fn capture_stage(
 }
 
 fn emit_cursor_update(
-    events: &mpsc::Sender<CaptureEvent>,
+    events: &mpsc::Sender<CursorEvent>,
     shapes: &parking_lot::Mutex<HashMap<u64, crate::cursor::CursorShapeData>>,
     monitor_id: u32,
     cursor: crate::cursor::CursorSample,
@@ -2469,14 +2533,14 @@ fn emit_cursor_update(
     if *last_shape_hash != Some(hash) {
         if let Some(shape) = crate::cursor::render(&cursor) {
             shapes.lock().insert(shape.hash, shape.clone());
-            let _ = events.try_send(CaptureEvent::CursorShape(shape));
+            let _ = events.try_send(CursorEvent::Shape(shape));
         }
         *last_shape_hash = Some(hash);
     }
     let position = (cursor.x, cursor.y, cursor.visible, hash);
     if *last_cursor != Some(position)
         && events
-            .try_send(CaptureEvent::Cursor(CursorPosUpdate {
+            .try_send(CursorEvent::Pos(CursorPosUpdate {
                 monitor_id,
                 x: cursor.x,
                 y: cursor.y,
