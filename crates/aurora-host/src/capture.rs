@@ -93,6 +93,7 @@ pub fn capture_jpeg(
 /// present.
 pub struct CaptureCache {
     monitors: Vec<CachedMonitor>,
+    frame_notify: Option<Arc<tokio::sync::Notify>>,
     #[cfg(windows)]
     recorder: Option<RecorderState>,
     #[cfg(windows)]
@@ -119,6 +120,7 @@ impl CaptureCache {
     pub fn new() -> Result<Self> {
         let mut cache = Self {
             monitors: Vec::new(),
+            frame_notify: None,
             #[cfg(windows)]
             recorder: None,
             #[cfg(windows)]
@@ -126,6 +128,10 @@ impl CaptureCache {
         };
         cache.refresh()?;
         Ok(cache)
+    }
+
+    pub(crate) fn set_frame_notify(&mut self, notify: Arc<tokio::sync::Notify>) {
+        self.frame_notify = Some(notify);
     }
 
     pub fn capture_jpeg(
@@ -219,7 +225,10 @@ impl CaptureCache {
             .is_none_or(|state| state.monitor_id != monitor_id)
         {
             self.stop_recorder();
-            let recorder = crate::wgc_capture::WgcMonitorRecorder::start(monitor_id)?;
+            let recorder = crate::wgc_capture::WgcMonitorRecorder::start(
+                monitor_id,
+                self.frame_notify.clone(),
+            )?;
             self.recorder = Some(RecorderState {
                 monitor_id,
                 recorder,
@@ -342,7 +351,7 @@ impl SharedCapture {
         let mut latest = slot.lock();
         if let Some(sample) = latest
             .as_ref()
-            .filter(|sample| sample.captured_at.elapsed() < Duration::from_millis(8))
+            .filter(|sample| sample.captured_at.elapsed() < Duration::from_millis(2))
         {
             return Ok((sample.clone(), cursor));
         }
@@ -567,7 +576,7 @@ pub fn encode_raw_jpeg(pixels: &RgbaImage, quality: u8) -> Result<Vec<u8>> {
     encoder.set_optimize_coding(false);
     encoder.set_optimize_scans(false);
     encoder.set_size(width, height);
-    encoder.set_quality(f32::from(quality.clamp(1, 95)));
+    encoder.set_quality(f32::from(quality.clamp(1, 100)));
     let mut started = encoder
         .start_compress(&mut data)
         .map_err(|err| anyhow!("JPEG 编码失败: {err}"))?;

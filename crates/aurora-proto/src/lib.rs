@@ -21,17 +21,20 @@ pub const MAX_CONTROL_MESSAGE: usize = 62 * 1024;
 /// (~88 KiB). Keeping the WebSocket envelope at 256 KiB leaves ample room
 /// while preventing unauthenticated peers from making the relay buffer 2 MiB
 /// frames before validation.
-pub const MAX_WS_MESSAGE: usize = 256 * 1024;
+pub const MAX_WS_MESSAGE: usize = 32 * 1024 * 1024;
 /// Maximum Noise transport plaintext size: the 65,535-byte wire message
 /// limit minus the 16-byte AEAD tag.
 pub const MAX_WIRE_PAYLOAD: usize = 65_535 - 16;
 pub const MAX_FRAME_CHUNK: usize = 60 * 1024;
-pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Plaintext (unencrypted) video frames bypass the 65,535-byte Noise wire
+/// cap and can ship large single-shot chunks to minimize framing overhead.
+pub const MAX_PLAIN_FRAME_CHUNK: usize = 4 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_INFLIGHT_FRAMES: usize = 4;
 /// Upper bound for all partially reassembled frames of one session. A peer
 /// must not be able to reserve tens of megabytes by announcing several large
 /// frames that never complete.
-pub const MAX_INFLIGHT_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_INFLIGHT_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_FILE_CHUNK: usize = 60 * 1024;
 pub const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// Sentinel in `FileOffer.sha256` meaning the digest follows in a
@@ -200,8 +203,8 @@ impl Default for QualityUpdate {
     fn default() -> Self {
         Self {
             // 全链路固定原画质：最高 JPEG 质量 + 原始分辨率上限。
-            quality: 92,
-            max_width: 3840,
+            quality: 95,
+            max_width: 7680,
             target_fps: 60,
             monitor_id: None,
         }
@@ -1062,7 +1065,7 @@ impl FrameAssembler {
             && (rect.is_some()
                 || width % 2 != 0
                 || height % 2 != 0
-                || !(2..=3840).contains(&width)
+                || !(2..=7680).contains(&width)
                 || !(2..=4320).contains(&height))
         {
             return Err(ProtoError::Protocol(
@@ -1085,7 +1088,7 @@ impl FrameAssembler {
             }
         };
         let total_len = total_len as usize;
-        if total_len == 0 || total_len > MAX_FRAME_BYTES || data.len() > MAX_FRAME_CHUNK {
+        if total_len == 0 || total_len > MAX_FRAME_BYTES || data.len() > MAX_PLAIN_FRAME_CHUNK {
             return Err(ProtoError::TooLarge);
         }
         if data.is_empty() {
@@ -1936,6 +1939,28 @@ mod tests {
         assert_eq!(frame.data, b"abcdef");
         assert_eq!(frame.width, 1280);
         assert!(assembler.push(chunk(0, b"zzzzzzz"), 101).is_err());
+    }
+
+    #[test]
+    fn frame_assembler_accepts_large_single_chunk_plain_frame() {
+        let mut assembler = FrameAssembler::new();
+        let payload = vec![0x5Au8; 200 * 1024];
+        let message = HostMessage::FrameChunk {
+            seq: 1,
+            generation: 0,
+            monitor_id: 1,
+            codec: Codec::H264,
+            width: 3840,
+            height: 2160,
+            timestamp_ms: 42,
+            keyframe: true,
+            total_len: payload.len() as u32,
+            offset: 0,
+            data: payload.clone(),
+        };
+        let frame = assembler.push(message, 100).unwrap().unwrap();
+        assert_eq!(frame.data, payload);
+        assert!(frame.is_full_frame());
     }
 
     #[test]

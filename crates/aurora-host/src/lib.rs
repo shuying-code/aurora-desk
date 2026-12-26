@@ -47,8 +47,8 @@ use aurora_proto::{
     decode_control, derive_p2p_session_id, encode_host, image_chunks, redact_code,
     ClipboardImageAssembler, Codec, ControlMessage, FrameRectInfo, HostMessage, MessageWire,
     ProtoError, QualityUpdate, RelayClientMessage, RelayError, RelayServerMessage, SecureSession,
-    FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_ROOM_CLIENTS, MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION,
-    ROOM_LIFETIME_SECS,
+    FILE_DIGEST_PENDING, MAX_FRAME_CHUNK, MAX_PLAIN_FRAME_CHUNK, MAX_ROOM_CLIENTS,
+    MAX_TEXT_CLIPBOARD, PROTOCOL_VERSION, ROOM_LIFETIME_SECS,
 };
 use bytes::Bytes;
 use capture::{
@@ -66,7 +66,6 @@ use secure::{ScreenRect, SecureBridge, SecureEvent};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
-use video::AdaptiveVideo;
 use zeroize::Zeroizing;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -83,7 +82,7 @@ const HOST_CONTROL_QUEUE: usize = 32;
 /// Frames that may be encoded while earlier frames are still being written.
 /// A bounded FIFO (not the old single "latest" slot) keeps JPEG partial-frame
 /// ordering intact so the client's diff baseline never skips an update.
-const VIDEO_QUEUE_DEPTH: usize = 3;
+const VIDEO_QUEUE_DEPTH: usize = 2;
 /// The Winlogon helper resends an unchanged frame every two seconds. If the
 /// host sees no secure frame for this long, the capture thread is dead or the
 /// helper is wedged; tear down the input bridge instead of leaving a black,
@@ -91,35 +90,23 @@ const VIDEO_QUEUE_DEPTH: usize = 3;
 const SECURE_FRAME_STALE: Duration = Duration::from_secs(6);
 /// Lower bound between input-driven immediate captures. Busier streams are
 /// rate-limited to this cadence so a hundred-Hz mouse cannot pin a full core.
-const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(8);
+const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(2);
 /// Cursor metadata is tiny and independent of screen encoding. Sampling it at
-/// display cadence keeps pointer motion smooth even when a busy relay lowers
-/// the effective video frame rate.
-const CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(8);
+/// high cadence keeps pointer motion smooth.
+const CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(4);
 /// A full keyframe is emitted at least once every this many partial updates.
 /// Ordered delivery below keeps patches intact, so periodic resyncs only
 /// protect against decoder loss or a peer joining mid-stream. A low threshold
 /// forced 4K JPEG sessions to encode an expensive full frame every few
 /// hundred milliseconds.
 const KEYFRAME_MAX_PARTIALS: u32 = 300;
-/// A frame whose encode time reaches this share of the frame budget is slow
-/// enough to lower the adaptive level.
-const ENCODE_SLOW_BUDGET: u64 = 700;
-/// Recovery needs substantially more headroom than the downgrade threshold.
-/// Together with the consecutive-fast requirement this keeps a resolution
-/// change from recovering into a level that immediately falls back again.
-const ENCODE_FAST_BUDGET: u64 = 300;
 /// A complete frame batch that takes this share of the frame budget to write
 /// is evidence of a slow transport, not a quiet desktop. The writer runs
 /// asynchronously now, so one batch may legitimately occupy about a frame
 /// interval; frame replacement remains the primary congestion signal.
 const DELIVERY_SLOW_BUDGET: u64 = 1800;
-/// Once a tick produced no change, the idle screen is re-diffed only every
-/// Nth timer tick. The previous reference is not advanced on skipped ticks,
-/// so motion during a skipped tick is still caught by the next executed
-/// diff, and input nudges always diff immediately. This bounds the constant
-/// full-resolution idle scan instead of paying it on every tick.
-const IDLE_DIFF_EVERY_N: u32 = 3;
+/// Re-diff the idle screen on every timer tick so screen motion is caught immediately.
+const IDLE_DIFF_EVERY_N: u32 = 1;
 
 pub struct HostSession {
     code: String,
@@ -590,9 +577,9 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         target: selected,
         secure_target,
         quality: QualityUpdate {
-            quality: 92,
-            max_width: 3840,
-            target_fps: config.target_fps.clamp(30, 120),
+            quality: 95,
+            max_width: 7680,
+            target_fps: config.target_fps.clamp(30, 240),
             monitor_id: None,
         },
         secure_input: primary && config.allow_input && config.elevate_input,
@@ -680,11 +667,14 @@ struct CapturedFrame {
     height: u32,
     data: Arc<Vec<u8>>,
     codec: Codec,
+    #[allow(dead_code)]
     capture_ms: u64,
+    #[allow(dead_code)]
     encode_ms: u64,
     /// Whether this encode time represents steady-state work. Initial frames,
     /// keyframe resyncs and codec switches are one-off full-frame encodes and
     /// must not drive the adaptive controller.
+    #[allow(dead_code)]
     produce_probe: bool,
     /// `Some` marks a partial-region payload whose JPEG covers exactly the
     /// rectangle inside a `frame_width` x `frame_height` canvas. `None` is a
@@ -1014,11 +1004,9 @@ async fn stream_loop(
             &encode_in_flight,
         );
     });
-    let mut video = AdaptiveVideo::new(Instant::now());
     let mut seq = 0_u64;
     let mut last_input_nudge: Option<Instant> = None;
     let mut last_capture_error: Option<Instant> = None;
-    let mut last_slow_warn: Option<Instant> = None;
     // Throttles full-resync pokes so a congested link cannot livelock the
     // capture/encode pipeline into producing keyframes at full capture rate.
     let mut last_force_full: Option<Instant> = None;
@@ -1199,7 +1187,6 @@ async fn stream_loop(
                         reason: String::new(),
                     })
                     .await?;
-                    video.note_resync();
                     let _ = force_tx.send_replace(());
                     last_force_full = Some(Instant::now());
                 }
@@ -1315,7 +1302,7 @@ async fn stream_loop(
                             sensitive: true,
                             is_keyframe: true,
                         };
-                        let _ = send_frame(link, &force_tx, &mut p2p, seq, frame).await?;
+                        let _ = send_frame(link, &force_tx, &mut p2p, seq, frame, plain_video).await?;
                     }
                     SecureEvent::Cursor { x, y, visible } => {
                         if cursor_meta_active {
@@ -1352,20 +1339,6 @@ async fn stream_loop(
                         if frame.monitor_id != state.target.monitor.id {
                             continue;
                         }
-                        let now = Instant::now();
-                        let effective = video.settings(&state.quality);
-                        let encode_budget = frame
-                            .encode_ms
-                            .saturating_mul(u64::from(effective.target_fps.max(1)));
-                        let produce_probe = frame.produce_probe;
-                        let produce_slow = produce_probe
-                            && frame.encode_ms > 0
-                            && encode_budget >= ENCODE_SLOW_BUDGET;
-                        let produce_fast = produce_probe
-                            && frame.encode_ms > 0
-                            && encode_budget <= ENCODE_FAST_BUDGET;
-                        let capture_ms = frame.capture_ms;
-                        let encode_ms = frame.encode_ms;
                         let frame_rect = frame.rect;
                         let frame_is_full_keyframe = frame.rect.is_none() && frame.is_keyframe;
                         if let Some(recorder) = recorder.as_mut() {
@@ -1380,7 +1353,7 @@ async fn stream_loop(
                         }
                         seq = seq.wrapping_add(1);
                         let replaced =
-                            send_frame(link, &force_tx, &mut p2p, seq, frame).await?;
+                            send_frame(link, &force_tx, &mut p2p, seq, frame, plain_video).await?;
                         if let Some(rect) = frame_rect {
                             if !replaced {
                                 debug!(
@@ -1400,51 +1373,11 @@ async fn stream_loop(
                             // 否则桌面转入静止后控制端会永久停在旧画面。
                             maybe_force_full(&force_tx, &mut last_force_full);
                         }
-                        // Sparse partial updates are normal on a quiet desktop.
-                        // Congestion is only credible when a complete batch
-                        // actually spent too long in the transport writer.
-                        let delivery_slow = {
-                            let mut stats = link.delivery_stats.lock();
-                            let slow = stats.take_slow(
-                                Instant::now(),
-                                u32::from(effective.target_fps.max(1)),
-                            );
-                            produce_probe && slow
-                        };
-                        let pressure =
-                            video.observe_pressure(replaced, produce_slow, delivery_slow, now);
-                        let recovered = if produce_probe {
-                            video.recover(produce_fast, now)
-                        } else {
-                            video.note_resync();
-                            false
-                        };
-                        if produce_slow
-                            && last_slow_warn
-                                .map(|at| at.elapsed() > Duration::from_secs(2))
-                                .unwrap_or(true)
-                        {
-                            warn!(
-                                capture_ms,
-                                encode_ms,
-                                "capture/encode pipeline cannot keep up with the target fps; reducing video settings"
-                            );
-                            last_slow_warn = Some(Instant::now());
-                        }
-                        if pressure || recovered {
-                            let quality = video.settings(&state.quality);
-                            debug!(
-                                quality = quality.quality,
-                                max_width = quality.max_width,
-                                fps = quality.target_fps,
-                                capture_ms,
-                                encode_ms,
-                                replaced,
-                                delivery_slow,
-                                "adjusted adaptive video delivery"
-                            );
-                            settings_tx.send_replace(quality);
-                        }
+                        // 无限制模式：不再根据耗时或发送队列压力降画质、降分辨率或降帧率。
+                        let _ = link.delivery_stats.lock().take_slow(
+                            Instant::now(),
+                            u32::from(state.quality.target_fps.max(1)),
+                        );
                     }
                     Some(CaptureEvent::Error(err)) => {
                         // The capture/encode stage may have advanced its diff
@@ -1606,7 +1539,7 @@ async fn stream_loop(
                     }
                     ControlMessage::SetQuality(update) => {
                         apply_quality(state, update);
-                        let quality = video.settings(&state.quality);
+                        let quality = state.quality.clone();
                         settings_tx.send_if_modified(|current| {
                             let changed = *current != quality;
                             *current = quality;
@@ -2153,9 +2086,9 @@ async fn stream_loop(
 
 fn apply_quality(state: &mut SharedState, update: QualityUpdate) {
     // 忽略控制端下发的质量与分辨率：全链路固定原画质。
-    state.quality.quality = 92;
-    state.quality.max_width = 3840;
-    state.quality.target_fps = update.target_fps.clamp(30, 120);
+    state.quality.quality = 95;
+    state.quality.max_width = 7680;
+    state.quality.target_fps = update.target_fps.clamp(30, 240);
     if let Some(id) = update.monitor_id {
         if let Some(target) = state.targets.iter().find(|target| target.monitor.id == id) {
             state.target = target.clone();
@@ -2214,6 +2147,8 @@ fn capture_stage(
             return;
         }
     };
+    let frame_notify = Arc::new(tokio::sync::Notify::new());
+    source.set_frame_notify(frame_notify.clone());
     let runtime = tokio::runtime::Handle::current();
     let mut cursor_cache = crate::cursor::CursorGeometryCache::default();
     let mut last_shape_hash: Option<u64> = None;
@@ -2227,6 +2162,7 @@ fn capture_stage(
     let mut deferred_full = false;
     let mut was_secure = false;
     let mut h264_flush_left: usize = 0;
+    let mut last_capture_at: Option<tokio::time::Instant> = None;
     let mut next_slot = Some(tokio::time::Instant::now());
     let mut next_cursor = cursor_meta.then(|| tokio::time::Instant::now() + CURSOR_SAMPLE_INTERVAL);
     loop {
@@ -2239,6 +2175,7 @@ fn capture_stage(
                 changed = nudge.changed() => changed.ok().map(|()| CaptureWake::Input),
                 changed = secure.changed() => changed.ok().map(|()| CaptureWake::SecureDesktop),
                 _ = events.closed() => return None,
+                _ = frame_notify.notified() => Some(CaptureWake::Timer),
                 _ = async {
                     match next_cursor {
                         Some(at) => tokio::time::sleep_until(at).await,
@@ -2302,11 +2239,22 @@ fn capture_stage(
             last_cursor = None;
         }
         let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
+        let now = tokio::time::Instant::now();
+        // 事件驱动采集：WGC 新帧到达时若已满足最小帧间隔则立即采集，
+        // 否则把 `next_slot` 排到 `last_capture_at + interval`，避免超过目标帧率。
+        if matches!(wake, CaptureWake::Timer) {
+            if let Some(last) = last_capture_at {
+                let due = last + interval;
+                if now < due {
+                    next_slot = Some(due);
+                    continue;
+                }
+            }
+        }
         // 始终按目标帧率节拍采样，不做空闲降频：画面动作与输入唤醒最多延迟
-        // 一帧间隔即可被捕捉；静止画面仍由 1-in-N 瓦片差分跳过编码，保持
-        // 零视频流量，只付出采样与周期差分的 CPU 开销。
+        // 一帧间隔即可被捕捉；静止画面仍由差分跳过编码，保持零视频流量。
         let paced = interval;
-        let tick_start = tokio::time::Instant::now();
+        let tick_start = now;
         if !matches!(wake, CaptureWake::Cursor) {
             next_slot = Some(tick_start + paced);
         }
@@ -2328,6 +2276,7 @@ fn capture_stage(
             }
             continue;
         }
+        last_capture_at = Some(tick_start);
         let started = Instant::now();
         let captured =
             shared_capture.sample(&mut source, &mut cursor_cache, monitor_id, overlay_cursor);
@@ -2388,7 +2337,18 @@ fn capture_stage(
         // tile differs the frame is skipped before any downscale. When only a
         // small region changed, only that region is downscaled and encoded, so
         // cursor and typing updates no longer pay for a full-canvas resize.
+        // H.264 无需包围盒坐标，直接短路比较原始字节即可在微秒级检测变化。
+        let mut h264_has_change = false;
         let full_dirty = if skip_diff || h264_flush {
+            None
+        } else if codec == Codec::H264 {
+            h264_has_change = match previous.as_ref() {
+                Some(previous) if !Arc::ptr_eq(&previous.pixels, &sample.pixels) => {
+                    previous.pixels.dimensions() != sample.pixels.dimensions()
+                        || previous.pixels.as_raw() != sample.pixels.as_raw()
+                }
+                _ => false,
+            };
             None
         } else {
             match previous.as_ref() {
@@ -2401,15 +2361,12 @@ fn capture_stage(
         // H.264 cannot carry JPEG-style partial rectangles, but it does not
         // need a new full IDR for an unchanged desktop. WGC may hand over a
         // fresh Arc even when every pixel is identical, so the pointer check
-        // above is not enough; use the same tile diff as the JPEG path as an
-        // idle gate. When the encoder pipeline has `in_flight` primed frames,
-        // push duplicate tail frames to flush the newest picture out before
-        // going idle.
+        // above is not enough; skip idle frames using the fast byte comparison.
         if codec == Codec::H264
             && previous.is_some()
             && !keyframe_requested
             && !canvas_changed
-            && full_dirty.is_none()
+            && !h264_has_change
         {
             if h264_flush_left > 0 {
                 h264_flush = true;
@@ -2417,7 +2374,7 @@ fn capture_stage(
                 continue;
             }
         }
-        if full_dirty.is_some() || !matches!(wake, CaptureWake::Timer) {
+        if full_dirty.is_some() || h264_has_change || !matches!(wake, CaptureWake::Timer) {
             idle_ticks = 0;
         } else if !full_frame {
             idle_ticks = idle_ticks.saturating_add(1);
@@ -2516,7 +2473,7 @@ fn capture_stage(
         // immediately (`tick_start + paced` is already in the past) and
         // busy-spin; give the next round a minimal spacing instead.
         if next_slot.is_some_and(|at| at <= tokio::time::Instant::now()) {
-            next_slot = Some(tokio::time::Instant::now() + Duration::from_millis(20));
+            next_slot = Some(tokio::time::Instant::now() + Duration::from_millis(1));
         }
     }
 }
@@ -2689,12 +2646,13 @@ async fn send_frame(
     p2p: &mut HostP2p,
     seq: u64,
     mut frame: CapturedFrame,
+    plain_video: bool,
 ) -> Result<bool> {
     if frame.sensitive {
         // Lock-screen pixels may contain password characters. They bypass the
         // plaintext video optimisation and any P2P video queue; every chunk is
         // sealed by the Noise session before it reaches the relay or network.
-        for message in frame_chunks(seq, p2p.generation, &frame)? {
+        for message in frame_chunks(seq, p2p.generation, &frame, false)? {
             link.send_sealed_video(message).await?;
         }
         return Ok(false);
@@ -2704,7 +2662,7 @@ async fn send_frame(
     if p2p.active {
         if let Some(sender) = p2p.sender.as_ref() {
             let batch = FrameBatch {
-                messages: frame_chunks(seq, p2p.generation, &frame)?,
+                messages: frame_chunks(seq, p2p.generation, &frame, plain_video)?,
                 permit: delivery_permit.take(),
             };
             match sender.tx.try_send(batch) {
@@ -2732,7 +2690,7 @@ async fn send_frame(
         }
     }
     let batch = FrameBatch {
-        messages: frame_chunks(seq, p2p.generation, &frame)?,
+        messages: frame_chunks(seq, p2p.generation, &frame, plain_video)?,
         permit: delivery_permit,
     };
     let replaced = link.queue_frame(batch)?;
@@ -2772,13 +2730,23 @@ fn p2p_ack_expired(last_ack: Option<Instant>, now: Instant) -> bool {
         .unwrap_or(true)
 }
 
-fn frame_chunks(seq: u64, generation: u32, frame: &CapturedFrame) -> Result<Vec<HostMessage>> {
+fn frame_chunks(
+    seq: u64,
+    generation: u32,
+    frame: &CapturedFrame,
+    plain_video: bool,
+) -> Result<Vec<HostMessage>> {
     let data = &frame.data;
     let total = u32::try_from(data.len()).context("帧过大")?;
+    let chunk_size = if plain_video && !frame.sensitive {
+        MAX_PLAIN_FRAME_CHUNK
+    } else {
+        MAX_FRAME_CHUNK
+    };
     let mut offset = 0_usize;
     let mut chunks = Vec::new();
     while offset < data.len() {
-        let end = (offset + MAX_FRAME_CHUNK).min(data.len());
+        let end = (offset + chunk_size).min(data.len());
         let data = data[offset..end].to_vec();
         chunks.push(match frame.rect {
             None => HostMessage::FrameChunk {
@@ -2842,9 +2810,9 @@ async fn connect(url: &str) -> Result<(Ws, RelayChoice)> {
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(aurora_proto::MAX_WS_MESSAGE))
         .max_frame_size(Some(aurora_proto::MAX_WS_MESSAGE))
-        .read_buffer_size(256 * 1024)
-        .write_buffer_size(64 * 1024)
-        .max_write_buffer_size(2 * 1024 * 1024);
+        .read_buffer_size(1024 * 1024)
+        .write_buffer_size(512 * 1024)
+        .max_write_buffer_size(16 * 1024 * 1024);
     let (ws, choice) = connect_evaluated(
         &endpoint,
         Some(config),
@@ -3234,14 +3202,17 @@ fn spawn_host_writer(
                     for message in messages {
                         // Choose order before sealing. Noise requires delivery in nonce order.
                         if let Ok(control) = control_rx.try_recv() {
-                            if write_host_outbound(&mut sink, &session, control, plain_video)
+                            if feed_host_outbound(&mut sink, &session, control, plain_video)
                                 .await
                                 .is_err()
                             {
                                 return;
                             }
+                            if sink.flush().await.is_err() {
+                                return;
+                            }
                         }
-                        if write_host_outbound(
+                        if feed_host_outbound(
                             &mut sink,
                             &session,
                             HostOutbound::Message(message),
@@ -3253,6 +3224,9 @@ fn spawn_host_writer(
                             return;
                         }
                     }
+                    if sink.flush().await.is_err() {
+                        return;
+                    }
                     delivery_stats.lock().record(started.elapsed());
                 }
             }
@@ -3260,7 +3234,7 @@ fn spawn_host_writer(
     })
 }
 
-async fn write_host_outbound(
+async fn feed_host_outbound(
     sink: &mut WsSink,
     session: &Mutex<SecureSession>,
     outbound: HostOutbound,
@@ -3270,7 +3244,7 @@ async fn write_host_outbound(
         HostOutbound::SealedVideo(message) => (message, true),
         HostOutbound::Message(message) => (message, false),
         HostOutbound::Raw(message) => {
-            sink.send(message).await?;
+            sink.feed(message).await?;
             return Ok(());
         }
     };
@@ -3285,7 +3259,18 @@ async fn write_host_outbound(
         // Legacy peers receive untagged ciphertext as before.
         session.lock().seal(&plain)?
     };
-    sink.send(Message::Binary(Bytes::from(wire))).await?;
+    sink.feed(Message::Binary(Bytes::from(wire))).await?;
+    Ok(())
+}
+
+async fn write_host_outbound(
+    sink: &mut WsSink,
+    session: &Mutex<SecureSession>,
+    outbound: HostOutbound,
+    plain_video: bool,
+) -> Result<()> {
+    feed_host_outbound(sink, session, outbound, plain_video).await?;
+    sink.flush().await?;
     Ok(())
 }
 
@@ -3407,7 +3392,7 @@ mod tests {
             sensitive: false,
             is_keyframe: true,
         };
-        let chunks = frame_chunks(42, 0, &frame).unwrap();
+        let chunks = frame_chunks(42, 0, &frame, false).unwrap();
         assert_eq!(chunks.len(), 3);
         let mut assembler = aurora_proto::FrameAssembler::new();
         let mut assembled = None;
@@ -3447,7 +3432,7 @@ mod tests {
             sensitive: false,
             is_keyframe: false,
         };
-        let chunks = frame_chunks(9, 2, &frame).unwrap();
+        let chunks = frame_chunks(9, 2, &frame, false).unwrap();
         assert_eq!(chunks.len(), 2);
         let mut assembler = aurora_proto::FrameAssembler::new();
         let mut assembled = None;
@@ -3476,6 +3461,41 @@ mod tests {
         assert_eq!(ready.width, 128);
         assert_eq!(ready.height, 128);
         assert_eq!(ready.rect, Some(rect));
+    }
+
+    #[test]
+    fn plaintext_video_packs_large_frame_into_single_chunk() {
+        let frame = CapturedFrame {
+            monitor_id: 1,
+            timestamp_ms: 99,
+            width: 1920,
+            height: 1080,
+            data: Arc::new(vec![0x77; 200 * 1024]),
+            codec: Codec::H264,
+            capture_ms: 1,
+            encode_ms: 2,
+            produce_probe: false,
+            rect: None,
+            delivery_permit: None,
+            sensitive: false,
+            is_keyframe: true,
+        };
+        let chunks = frame_chunks(1, 0, &frame, true).unwrap();
+        assert_eq!(chunks.len(), 1);
+        let mut assembler = aurora_proto::FrameAssembler::new();
+        let assembled = assembler
+            .push(chunks.into_iter().next().unwrap(), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(assembled.data.as_slice(), frame.data.as_slice());
+
+        // Sensitive frames stay strictly chunked at MAX_FRAME_CHUNK for Noise sealing.
+        let sensitive = CapturedFrame {
+            sensitive: true,
+            ..frame
+        };
+        let sealed_chunks = frame_chunks(2, 0, &sensitive, true).unwrap();
+        assert!(sealed_chunks.len() > 1);
     }
 
     #[test]

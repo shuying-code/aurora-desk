@@ -3,7 +3,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::Ipv4Addr,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::Duration,
 };
 
@@ -33,6 +36,7 @@ pub struct SharedState {
     commands: Mutex<VecDeque<UiCommand>>,
     token: String,
     repaint: Arc<dyn Fn() + Send + Sync>,
+    last_frame_poll_ms: AtomicU64,
 }
 
 impl SharedState {
@@ -48,7 +52,13 @@ impl SharedState {
                 rand::random::<u64>()
             ),
             repaint,
+            last_frame_poll_ms: AtomicU64::new(0),
         }
+    }
+
+    pub fn has_active_viewer(&self) -> bool {
+        let last = self.last_frame_poll_ms.load(Ordering::Relaxed);
+        last != 0 && aurora_proto::now_ms().saturating_sub(last) <= 5_000
     }
 
     pub fn token(&self) -> &str {
@@ -284,6 +294,9 @@ async fn api_frame(
     if !api_allowed(&state, &headers, &HashMap::new()) {
         return forbidden("访问令牌无效");
     }
+    state
+        .last_frame_poll_ms
+        .store(aurora_proto::now_ms(), Ordering::Relaxed);
     let matches = |frame: &FramePacket| {
         query.session_id.is_none_or(|id| id == frame.session_id)
             && query.after.is_none_or(|after| frame.seq > after)

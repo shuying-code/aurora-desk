@@ -1,7 +1,7 @@
 //! FFmpeg 子进程流式管道封装。
 
 use std::{
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
@@ -34,8 +34,8 @@ impl<I: Clone + Send + 'static> Pipe<I> {
             .stderr(Stdio::null())
             .spawn()
             .context("launching FFmpeg")?;
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut stdin = BufWriter::with_capacity(2 * 1024 * 1024, child.stdin.take().expect("piped stdin"));
+        let mut stdout = BufReader::with_capacity(2 * 1024 * 1024, child.stdout.take().expect("piped stdout"));
         let (input, submitted) = mpsc::sync_channel(4);
         let (completed, output) = mpsc::sync_channel(4);
         let pipe = Self {

@@ -77,9 +77,9 @@ pub(crate) async fn connect_relay_with_preference(
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_WS_MESSAGE))
         .max_frame_size(Some(MAX_WS_MESSAGE))
-        .read_buffer_size(256 * 1024)
-        .write_buffer_size(64 * 1024)
-        .max_write_buffer_size(2 * 1024 * 1024);
+        .read_buffer_size(1024 * 1024)
+        .write_buffer_size(512 * 1024)
+        .max_write_buffer_size(16 * 1024 * 1024);
     let (ws, choice) = connect_with_preference(
         &endpoint,
         Some(config),

@@ -31,8 +31,8 @@ use crate::transport::{connect_relay_with_preference, join_room, RelayWire};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 32;
-const FRAME_EVENT_QUEUE: usize = 4;
-const FRAME_DECODE_QUEUE: usize = 4;
+const FRAME_EVENT_QUEUE: usize = 3;
+const FRAME_DECODE_QUEUE: usize = 3;
 const RECONNECT_BASE: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(20);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(8);
@@ -41,7 +41,7 @@ const FRAME_REASSEMBLY_TIMEOUT_MS: u64 = 2_000;
 const P2P_SETUP_TIMEOUT: Duration = Duration::from_secs(12);
 const P2P_DATA_TIMEOUT: Duration = Duration::from_secs(5);
 const P2P_STATS_INTERVAL: Duration = Duration::from_secs(2);
-const P2P_EVENT_QUEUE: usize = 4;
+const P2P_EVENT_QUEUE: usize = 64;
 const FILE_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const FILE_UPLOAD_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 const ROUTE_PROBE_INTERVAL: Duration = Duration::from_secs(45);
@@ -1078,7 +1078,7 @@ async fn connected_loop(
     }
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut sweep = tokio::time::interval(Duration::from_millis(250));
+    let mut sweep = tokio::time::interval(Duration::from_millis(100));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut p2p_watchdog = tokio::time::interval(Duration::from_secs(1));
     p2p_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1086,6 +1086,7 @@ async fn connected_loop(
     transport_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ping_seq = 0_u64;
     let mut last_ping: Option<(u64, Instant)> = None;
+    let mut last_p2p_ack: Option<Instant> = None;
     let mut last_inbound = Instant::now();
     let mut clipboard =
         ClipboardBridge::start(config.allow_clipboard || config.allow_clipboard_image);
@@ -1917,17 +1918,20 @@ async fn connected_loop(
                                         return Err(Failure::Network("画面解码任务已结束".into()));
                                     }
                                 }
-                                // Acknowledge one complete frame instead of
-                                // every 60 KiB chunk. This cuts relay control
-                                // traffic and Noise sealing work by 3-4x while
-                                // the heartbeat keeps the host watchdog fresh
-                                // on static screens.
-                                let _ = send_control(
-                                    &mut session,
-                                    wire,
-                                    &ControlMessage::P2pAck { generation, seq },
-                                )
-                                .await;
+                                // Throttle per-frame P2P ACKs to at most every 250ms while
+                                // sending immediately on the first P2P frame; heartbeats keep
+                                // the host watchdog fresh on static screens.
+                                if last_p2p_ack
+                                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+                                {
+                                    last_p2p_ack = Some(Instant::now());
+                                    let _ = send_control(
+                                        &mut session,
+                                        wire,
+                                        &ControlMessage::P2pAck { generation, seq },
+                                    )
+                                    .await;
+                                }
                             }
                             if gate.take_missed() {
                                 resync_due = true;
@@ -2044,7 +2048,7 @@ async fn connected_loop(
                 }
                 if resync_due
                     && last_resync_request
-                        .map(|at| at.elapsed() >= Duration::from_secs(1))
+                        .map(|at| at.elapsed() >= Duration::from_millis(500))
                         .unwrap_or(true)
                 {
                     resync_due = false;
@@ -2359,6 +2363,9 @@ fn show_frame(frames: &FrameOutput, frame: RemoteFrame, lagged: &AtomicBool) -> 
 }
 
 /// Decodes frames in arrival order and publishes every frame to the UI.
+/// When multiple frames queue up while decoding, jumps straight to the newest
+/// self-contained keyframe (JPEG full frame or H.264 IDR) and keeps subsequent
+/// delta/P-frames in exact order so latency never builds up.
 async fn run_frame_decoder(
     mut jobs: mpsc::Receiver<FrameDecodeJob>,
     events: mpsc::Sender<ControllerEvent>,
@@ -2368,7 +2375,28 @@ async fn run_frame_decoder(
     decoder: NativeDecoder,
 ) {
     let decoder = Arc::new(std::sync::Mutex::new(decoder));
-    while let Some(job) = jobs.recv().await {
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        if pending.is_empty() {
+            let Some(job) = jobs.recv().await else {
+                return;
+            };
+            pending.push_back(job);
+        }
+        while let Ok(job) = jobs.try_recv() {
+            pending.push_back(job);
+        }
+        if pending.len() > 1 {
+            if let Some(latest_kf) = pending.iter().rposition(|job| {
+                (job.frame.codec == Codec::Jpeg && job.frame.is_full_frame())
+                    || (job.frame.codec == Codec::H264 && job.frame.keyframe)
+            }) {
+                pending.drain(..latest_kf);
+            }
+        }
+        let Some(job) = pending.pop_front() else {
+            continue;
+        };
         match decode_job(job, session_id, &events, &decoder).await {
             DecodeOutcome::Frame(frame) => {
                 if !show_frame(&frames, frame, &output_lagged) {

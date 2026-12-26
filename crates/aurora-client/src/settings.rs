@@ -63,10 +63,10 @@ impl UiSkin {
 /// 客户端与服务端都不再提供清晰度/分辨率选项：画面始终按显示器原生
 /// 分辨率传输，JPEG 压缩质量固定为最高档，只有帧率在
 /// [`MIN_TARGET_FPS`]..=[`MAX_TARGET_FPS`] 之间可选。
-pub const ORIGINAL_QUALITY: u8 = 92;
-pub const ORIGINAL_MAX_WIDTH: u32 = 3840;
+pub const ORIGINAL_QUALITY: u8 = 95;
+pub const ORIGINAL_MAX_WIDTH: u32 = 7680;
 pub const MIN_TARGET_FPS: u8 = 30;
-pub const MAX_TARGET_FPS: u8 = 120;
+pub const MAX_TARGET_FPS: u8 = 240;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

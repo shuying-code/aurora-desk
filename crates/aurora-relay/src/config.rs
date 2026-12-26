@@ -2,14 +2,14 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use aurora_proto::{DEFAULT_PORT, MAX_WIRE_PAYLOAD};
+use aurora_proto::{DEFAULT_PORT, MAX_WS_MESSAGE};
 
-pub const MAX_ROOMS_DEFAULT: usize = 512;
+pub const MAX_ROOMS_DEFAULT: usize = 4096;
 pub const P2P_PORT_DEFAULT: u16 = DEFAULT_PORT;
-/// 每条 relay 二进制载荷都是一条完整 Noise 消息（含 16 字节 AEAD 标签）。
-pub const MAX_PAYLOAD_BYTES: usize = MAX_WIRE_PAYLOAD + 16;
-/// V2 低延迟有界背压队列：从 32 降至 16，防止弱网下过期画面帧在中继堆积拖慢控制指令。
-pub const OUTBOUND_QUEUE: usize = 16;
+/// 每条 relay 二进制载荷上限与 WebSocket 帧上限一致（支持明文视频大包单帧直发）。
+pub const MAX_PAYLOAD_BYTES: usize = MAX_WS_MESSAGE;
+/// 低延迟有界背压队列：放大至 128 以容纳突发关键帧与多路分片不阻塞。
+pub const OUTBOUND_QUEUE: usize = 128;
 /// 活跃时间更新节流间隔，避免视频帧热路径反复争抢全局写锁。
 pub const TOUCH_THROTTLE: Duration = Duration::from_secs(2);
 

@@ -19,7 +19,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use aurora_proto::{
     decode_host, encode_host, handshake_initiator_with_prologue, handshake_responder_with_prologue,
-    normalize_code, HostMessage, MessageWire, ProtoError, SecureSession, MAX_WIRE_PAYLOAD,
+    normalize_code, HostMessage, MessageWire, ProtoError, SecureSession,
 };
 use quinn::{
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
@@ -45,7 +45,7 @@ const ALPN: &[u8] = b"aurora-p2p-data/1";
 const CERT_DER: &[u8] = include_bytes!("../../certs/server.der");
 const KEY_DER: &[u8] = include_bytes!("../../certs/server-key.der");
 const NOISE_PROLOGUE_PREFIX: &[u8] = b"aurora-p2p-data/v1/";
-const MAX_DATA_FRAME: usize = MAX_WIRE_PAYLOAD + 64;
+const MAX_DATA_FRAME: usize = aurora_proto::MAX_WS_MESSAGE;
 
 #[derive(Debug, Default)]
 struct Counters {
@@ -185,12 +185,11 @@ impl MessageWire for DataWire {
             return Err(ProtoError::TooLarge);
         }
         let len = u32::try_from(data.len()).map_err(|_| ProtoError::TooLarge)?;
+        let mut buf = Vec::with_capacity(4 + data.len());
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&data);
         self.send
-            .write_all(&len.to_be_bytes())
-            .await
-            .map_err(|err| ProtoError::Protocol(format!("P2P 写长度失败: {err}")))?;
-        self.send
-            .write_all(&data)
+            .write_all(&buf)
             .await
             .map_err(|err| ProtoError::Protocol(format!("P2P 写数据失败: {err}")))?;
         Ok(())
@@ -421,10 +420,12 @@ fn transport_config() -> Result<TransportConfig> {
             .context("invalid P2P idle timeout")?,
     ));
     transport.keep_alive_interval(Some(P2P_KEEPALIVE_INTERVAL));
-    // 调大接收窗口以容纳 1080p/4K 关键帧突发分片，避免 QUIC 流控阻塞导致卡顿。
-    transport.stream_receive_window((4 * 1024 * 1024_u64).try_into()?);
-    transport.receive_window((8 * 1024 * 1024_u64).try_into()?);
-    transport.send_window(4 * 1024 * 1024);
+    // 调大接收窗口以容纳 4K/8K 关键帧突发分片，避免 QUIC 流控阻塞导致卡顿。
+    transport.stream_receive_window((16 * 1024 * 1024_u64).try_into()?);
+    transport.receive_window((32 * 1024 * 1024_u64).try_into()?);
+    transport.send_window(16 * 1024 * 1024);
+    transport.datagram_send_buffer_size(4 * 1024 * 1024);
+    transport.initial_rtt(Duration::from_millis(20));
     Ok(transport)
 }
 
@@ -688,6 +689,6 @@ mod tests {
 
     #[test]
     fn chunk_size_leaves_room_for_noise_overhead() {
-        assert!(aurora_proto::MAX_FRAME_CHUNK + 64 < MAX_WIRE_PAYLOAD);
+        assert!(aurora_proto::MAX_FRAME_CHUNK + 64 < aurora_proto::MAX_WIRE_PAYLOAD);
     }
 }

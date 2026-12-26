@@ -77,13 +77,17 @@ pub(crate) struct WgcMonitorRecorder {
     pool_size: SizeInt32,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     pending: Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
+    _frame_notify: Option<Arc<tokio::sync::Notify>>,
     closed: Arc<AtomicBool>,
     item_closed_token: i64,
     frame_arrived_token: i64,
 }
 
 impl WgcMonitorRecorder {
-    pub(crate) fn start(monitor_id: u32) -> Result<Self> {
+    pub(crate) fn start(
+        monitor_id: u32,
+        frame_notify: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<Self> {
         let h_monitor = find_hmonitor(monitor_id)
             .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
 
@@ -130,6 +134,7 @@ impl WgcMonitorRecorder {
             .context("注册 WGC Closed 回调失败")?;
 
         let pending_slot = pending.clone();
+        let notify_slot = frame_notify.clone();
         let frame_arrived_token = frame_pool
             .FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                 move |pool, _| {
@@ -147,6 +152,9 @@ impl WgcMonitorRecorder {
                         let replaced = pending_slot.lock().replace(frame);
                         if let Some(old) = replaced {
                             let _ = old.Close();
+                        }
+                        if let Some(notify) = notify_slot.as_ref() {
+                            notify.notify_one();
                         }
                     }
                     Ok(())
@@ -171,6 +179,7 @@ impl WgcMonitorRecorder {
             pool_size: item_size,
             staging: None,
             pending,
+            _frame_notify: frame_notify,
             closed,
             item_closed_token,
             frame_arrived_token,
@@ -275,11 +284,14 @@ impl WgcMonitorRecorder {
             for row in 0..height as usize {
                 let src_row = std::slice::from_raw_parts(src_ptr.add(row * row_pitch), row_bytes);
                 let dst_row = &mut rgba[row * row_bytes..(row + 1) * row_bytes];
+                // Little-endian BGRA (0xAA_RR_GG_BB) -> RGBA (0xFF_BB_GG_RR) so LLVM auto-vectorizes.
                 for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = 255;
+                    let px = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
+                    let rgba_px = (px & 0x0000_FF00)
+                        | ((px & 0x00FF_0000) >> 16)
+                        | ((px & 0x0000_00FF) << 16)
+                        | 0xFF00_0000;
+                    dst.copy_from_slice(&rgba_px.to_ne_bytes());
                 }
             }
 

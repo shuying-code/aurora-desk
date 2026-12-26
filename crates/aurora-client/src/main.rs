@@ -138,6 +138,7 @@ fn run_gui() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         renderer,
+        vsync: false,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Aurora Desk")
             .with_inner_size([1100.0, 700.0])

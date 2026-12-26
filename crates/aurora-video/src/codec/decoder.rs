@@ -61,8 +61,12 @@ impl Decoder {
         let mut command = ffmpeg(path);
         command.args([
             "-nofind_stream_info",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
             "-fflags",
-            "+noparse+nofillin",
+            "+nobuffer+noparse+nofillin",
             "-hwaccel",
             accelerator,
             "-hwaccel_output_format",
@@ -73,7 +77,8 @@ impl Decoder {
                 .arg("-hwaccel_device")
                 .arg(vaapi_device(gpus).context("VAAPI render node unavailable")?);
         }
-        let filter = format!("hwdownload,format=nv12,scale={width}:{height},format=rgba");
+        let filter =
+            format!("hwdownload,format=nv12,scale={width}:{height}:flags=fast_bilinear,format=rgba");
         command.args([
             "-f",
             "avi",
@@ -150,13 +155,13 @@ fn avi_header(width: u32, height: u32) -> Vec<u8> {
     }
     let mut main = Vec::from(*b"hdrl");
     let mut avi = Vec::new();
-    for value in [33_333, 0, 0, 0, 0, 0, 1, 0, width, height, 0, 0, 0, 0] {
+    for value in [16_666, 0, 0, 0, 0, 0, 1, 0, width, height, 0, 0, 0, 0] {
         number(&mut avi, value);
     }
     chunk(&mut main, b"avih", &avi);
     let mut stream = Vec::from(*b"strl");
     let mut video = Vec::from(*b"vidsH264");
-    for value in [0, 0, 0, 1, 30, 0, 0, 0, u32::MAX, 0, 0, 0] {
+    for value in [0, 0, 0, 1, 60, 0, 0, 0, u32::MAX, 0, 0, 0] {
         number(&mut video, value);
     }
     chunk(&mut stream, b"strh", &video);

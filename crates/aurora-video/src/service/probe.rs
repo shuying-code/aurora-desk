@@ -57,14 +57,7 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
 
 pub fn ffmpeg(path: &Path) -> Command {
     let mut command = Command::new(path);
-    command.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-filter_threads",
-        "1",
-    ]);
+    command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -87,7 +80,7 @@ const NVENC: (&str, &[&str]) = (
         "-rc-lookahead",
         "0",
         "-profile:v",
-        "baseline",
+        "high",
     ],
 );
 // V2 优化：移除 `-forced_idr 1 -idr_interval 0`，允许 QSV 输出 P 帧大幅降低带宽。
@@ -101,7 +94,7 @@ const QSV: (&str, &[&str]) = (
         "-look_ahead",
         "0",
         "-profile:v",
-        "baseline",
+        "high",
     ],
 );
 const AMF: (&str, &[&str]) = (
@@ -112,7 +105,7 @@ const AMF: (&str, &[&str]) = (
         "-quality",
         "speed",
         "-profile:v",
-        "constrained_baseline",
+        "high",
         "-frame_skipping",
         "false",
         "-enforce_hrd",
@@ -127,16 +120,16 @@ const MEDIA_FOUNDATION: (&str, &[&str]) = (
         "-scenario",
         "display_remoting",
         "-profile:v",
-        "66",
+        "100",
     ],
 );
 const VIDEO_TOOLBOX: (&str, &[&str]) = (
     "h264_videotoolbox",
-    &["-realtime", "1", "-allow_sw", "0", "-profile:v", "baseline"],
+    &["-realtime", "1", "-allow_sw", "0", "-profile:v", "high"],
 );
 const VAAPI: (&str, &[&str]) = (
     "h264_vaapi",
-    &["-async_depth", "1", "-profile:v", "constrained_baseline"],
+    &["-async_depth", "1", "-profile:v", "high"],
 );
 const V4L2M2M: (&str, &[&str]) = ("h264_v4l2m2m", &[]);
 const RKMPP: (&str, &[&str]) = ("h264_rkmpp", &[]);

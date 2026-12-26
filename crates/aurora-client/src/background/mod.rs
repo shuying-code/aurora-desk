@@ -343,6 +343,14 @@ impl BackgroundRuntime {
             .publish_frame(frame);
     }
 
+    pub fn has_active_web_viewer(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("background runtime poisoned")
+            .shared
+            .has_active_viewer()
+    }
+
     pub fn clear_frame(&self) {
         self.inner
             .lock()

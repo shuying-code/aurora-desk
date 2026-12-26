@@ -120,17 +120,16 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: std::net::Ip
     let (tx, rx) = mpsc::channel::<PeerOutbound>(OUTBOUND_QUEUE);
     let mut writer = tokio::spawn(async move {
         let mut rx = rx;
-        while let Some(message) = rx.recv().await {
+        while let Some(first) = rx.recv().await {
             let sent = tokio::time::timeout(Duration::from_secs(5), async {
-                match message {
-                    PeerOutbound::Json(message) => {
-                        let Ok(text) = serde_json::to_string(&message) else {
-                            return Ok(());
-                        };
-                        sender.send(Message::text(text)).await
+                feed_peer_outbound(&mut sender, first).await?;
+                for _ in 0..31 {
+                    match rx.try_recv() {
+                        Ok(next) => feed_peer_outbound(&mut sender, next).await?,
+                        Err(_) => break,
                     }
-                    PeerOutbound::Payload(data) => sender.send(Message::Binary(data)).await,
                 }
+                sender.flush().await
             })
             .await;
             if !matches!(sent, Ok(Ok(()))) {
@@ -334,6 +333,21 @@ async fn forward_fast(
         Ok(())
     } else {
         anyhow::bail!("target peer left the room")
+    }
+}
+
+async fn feed_peer_outbound(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    message: PeerOutbound,
+) -> Result<(), axum::Error> {
+    match message {
+        PeerOutbound::Json(message) => {
+            let Ok(text) = serde_json::to_string(&message) else {
+                return Ok(());
+            };
+            sender.feed(Message::text(text)).await
+        }
+        PeerOutbound::Payload(data) => sender.feed(Message::Binary(data)).await,
     }
 }
 

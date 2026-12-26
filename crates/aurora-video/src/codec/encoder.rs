@@ -112,9 +112,12 @@ pub(crate) fn build_encoder_args(
     if has_maxrate {
         args.extend([
             "-maxrate".into(),
-            bitrate.to_string(),
+            bitrate
+                .saturating_mul(2)
+                .min(config.max_bitrate.max(bitrate))
+                .to_string(),
             "-bufsize".into(),
-            (bitrate / 2).max(MIN_BITRATE).to_string(),
+            bitrate.max(MIN_BITRATE).to_string(),
         ]);
     }
     args

@@ -46,7 +46,7 @@ mod tests {
         assert_eq!(args[gop_pos + 1], "120");
         assert!(args.windows(2).any(|w| w == ["-bf", "0"]));
         assert!(args.windows(2).any(|w| w == ["-flags", "+low_delay"]));
-        assert_eq!(DEFAULT_MAX_BITRATE, 12_000_000);
+        assert_eq!(DEFAULT_MAX_BITRATE, 100_000_000);
         assert_eq!(DEFAULT_ENCODER_PREROLL, 1);
         assert_eq!(DEFAULT_DECODER_PREROLL, 1);
     }

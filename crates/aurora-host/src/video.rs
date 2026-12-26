@@ -71,9 +71,6 @@ impl GpuEncoders {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("FFmpeg unavailable"))?;
         let (width, height) = pixels.dimensions();
-        // Quantize quality to avoid reopening an encoder for minor slider or
-        // adaptation changes. Sessions with the same output use one GPU stream.
-        let quality = quality / 8 * 8;
         let slot = {
             let mut slots = self.slots.lock();
             let key = (width, height, quality);
@@ -197,25 +194,35 @@ impl GpuEncoders {
     }
 }
 
+#[allow(dead_code)]
 const PRESSURE_WINDOW: Duration = Duration::from_secs(2);
 /// Two congested bandwidth reports within this window confirm that the link
 /// itself drains frames slower than the current settings demand.
+#[allow(dead_code)]
 const BANDWIDTH_WINDOW: Duration = Duration::from_secs(2);
 /// Any adaptation step is spaced by this minimum interval so resolution
 /// changes cannot cycle faster than hardware encoder startup.
+#[allow(dead_code)]
 const CHANGE_STEP: Duration = Duration::from_millis(1500);
+#[allow(dead_code)]
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 /// A resolution recovery must be backed by a sustained run of fast encodes,
 /// not a single quiet sample between two expensive frames.
+#[allow(dead_code)]
 const PRODUCE_FAST_FRAMES: u8 = 8;
+#[allow(dead_code)]
 const MAX_LEVEL: u8 = 5;
+#[allow(dead_code)]
 const WIDTH_PERCENT: [u32; 6] = [100, 85, 70, 55, 42, 32];
+#[allow(dead_code)]
 const QUALITY_STEP: [u8; 6] = [0, 7, 17, 27, 37, 47];
 /// Adaptation may temporarily go below the UI's 30 fps minimum. Keeping the
 /// floor at 30 makes a 30 fps preference impossible to reduce, so congestion
 /// cannot recover at all.
+#[allow(dead_code)]
 const MIN_ADAPTIVE_FPS: u32 = 15;
 
+#[allow(dead_code)]
 pub(crate) struct AdaptiveVideo {
     level: u8,
     last_replaced: Option<Instant>,
@@ -225,6 +232,7 @@ pub(crate) struct AdaptiveVideo {
     fast_streak: u8,
 }
 
+#[allow(dead_code)]
 impl AdaptiveVideo {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
@@ -487,7 +495,7 @@ mod tests {
             now += Duration::from_millis(20);
         }
         assert!(!recovered);
-        assert_eq!(video.settings(&QualityUpdate::default()).max_width, 3264);
+        assert_eq!(video.settings(&QualityUpdate::default()).max_width, 6528);
         let mut recovered = false;
         now = start + Duration::from_secs(9);
         for _ in 0..PRODUCE_FAST_FRAMES {

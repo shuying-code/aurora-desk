@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -262,10 +262,6 @@ pub struct AuroraApp {
     monitor_size: Option<Vec2>,
     /// 首个可见帧后完成一次窗口尺寸适配，避免与用户手动缩放打架。
     window_fit_done: bool,
-    /// 最近几次链路 RTT 样本：临时降帧率用，样本好转后自动恢复。
-    latency_samples: VecDeque<u32>,
-    /// 因高延迟临时把目标帧率压到 30 后处于生效状态。
-    latency_fps_clamped: bool,
     share_code: String,
     share_password: String,
     share_running: bool,
@@ -376,8 +372,6 @@ impl AuroraApp {
             remote_fullscreen: false,
             monitor_size: None,
             window_fit_done: false,
-            latency_samples: VecDeque::new(),
-            latency_fps_clamped: false,
             share_code,
             share_password,
             share_running: false,
@@ -805,24 +799,6 @@ impl AuroraApp {
                 ControllerEvent::PlainVideoEnabled => {}
                 ControllerEvent::Latency(ms) => {
                     self.remote.latency_ms = Some(ms);
-                    // 高延迟只做临时降档：连续样本显示链路拥堵时把远端
-                    // 帧率压到 30，链路恢复后自动回到用户设置的档位。
-                    // 不再写入持久设置，避免一次网络抖动把画面永久锁低。
-                    self.latency_samples.push_back(ms);
-                    while self.latency_samples.len() > 4 {
-                        self.latency_samples.pop_front();
-                    }
-                    let average: u32 = self.latency_samples.iter().sum::<u32>()
-                        / self.latency_samples.len() as u32;
-                    if average > 200 && self.settings.target_fps > 30 {
-                        if !self.latency_fps_clamped {
-                            self.latency_fps_clamped = true;
-                            self.send_quality_fps(30);
-                        }
-                    } else if average <= 120 && self.latency_fps_clamped {
-                        self.latency_fps_clamped = false;
-                        self.send_quality_fps(self.settings.target_fps);
-                    }
                 }
                 ControllerEvent::Notice(level, text) => {
                     let color = match level {
@@ -968,6 +944,8 @@ impl AuroraApp {
         if let Some(text) = clipboard_notice {
             self.push_notice(text, theme::text_mid());
         }
+        let publish_web =
+            self.background_config.web_ui_enabled && self.background_runtime.has_active_web_viewer();
         for (batch_index, mut frame) in select_batch_frames(best_full, partials)
             .into_iter()
             .enumerate()
@@ -1000,21 +978,17 @@ impl AuroraApp {
                 self.remote.size = canvas_size;
                 self.remote.jpeg_bytes = frame.jpeg_bytes;
                 if full {
-                    // Take ownership of the freshly decoded buffer (pixels are
-                    // opaque, so premultiplied and unmultiplied are identical).
-                    // H.264 keeps the original for the web/background publish
-                    // below and copies into the retained canvas instead.
-                    // 仅在启用本地 Web UI 时保留 H.264 整帧副本，避免 4K 每帧无谓深拷贝 33MB。
-                    if matches!(frame.codec, aurora_proto::Codec::H264)
-                        && self.background_config.web_ui_enabled
-                    {
-                        self.remote.canvas.clone_from(&frame.rgba);
+                    // H.264 整帧直接上传 GPU 纹理，避免 4K 每帧拷贝 33MB 到 retained canvas；
+                    // 仅在启用且存在活跃本地 Web UI 查看者时发布帧副本。
+                    let is_h264 = matches!(frame.codec, aurora_proto::Codec::H264);
+                    let image = if is_h264 {
+                        self.remote.canvas_size = Some(canvas_size);
+                        egui::ColorImage::from_rgba_premultiplied(canvas_size, &frame.rgba)
                     } else {
                         self.remote.canvas = std::mem::take(&mut frame.rgba);
-                    }
-                    self.remote.canvas_size = Some(canvas_size);
-                    let image =
-                        egui::ColorImage::from_rgba_premultiplied(canvas_size, &self.remote.canvas);
+                        self.remote.canvas_size = Some(canvas_size);
+                        egui::ColorImage::from_rgba_premultiplied(canvas_size, &self.remote.canvas)
+                    };
                     if let Some(texture) = self.remote.texture.as_mut() {
                         texture.set(image, egui::TextureOptions::LINEAR);
                     } else {
@@ -1052,7 +1026,7 @@ impl AuroraApp {
                         // The loopback browser UI paints whole frames only,
                         // so sync the freshly composed canvas there too
                         // (throttled: it is re-encoded per poll on demand).
-                        if self.background_config.web_ui_enabled {
+                        if publish_web {
                             let now = Instant::now();
                             let due = self
                                 .remote
@@ -1091,7 +1065,7 @@ impl AuroraApp {
                 // newest picture lands on screen without waiting for the
                 // periodic HUD timer.
                 ctx.request_repaint();
-                if full {
+                if full && publish_web {
                     self.remote.last_browser_publish = Some(Instant::now());
                     self.background_runtime.publish_frame(FramePacket {
                         session_id: frame.session_id,
@@ -1622,20 +1596,6 @@ impl AuroraApp {
             quality: self.settings.quality,
             max_width: self.settings.max_width,
             target_fps: self.settings.target_fps,
-            monitor_id: self
-                .remote
-                .remote_monitors
-                .first()
-                .map(|monitor| monitor.id),
-        }));
-    }
-
-    /// 只改帧率档位、不动持久设置的画质同步，用于临时降档后恢复。
-    fn send_quality_fps(&mut self, target_fps: u8) {
-        self.command(ControllerCommand::SetQuality(aurora_proto::QualityUpdate {
-            quality: self.settings.quality,
-            max_width: self.settings.max_width,
-            target_fps,
             monitor_id: self
                 .remote
                 .remote_monitors
@@ -4118,7 +4078,7 @@ impl AuroraApp {
                                         ui.add(
                                             egui::Slider::new(
                                                 &mut self.settings.target_fps,
-                                                30..=120,
+                                                30..=240,
                                             )
                                             .suffix(" fps"),
                                         )
@@ -5624,7 +5584,7 @@ impl AuroraApp {
                         ui.label("目标帧率");
                         if ui
                             .add(
-                                egui::Slider::new(&mut self.settings.target_fps, 30..=120)
+                                egui::Slider::new(&mut self.settings.target_fps, 30..=240)
                                     .suffix(" fps"),
                             )
                             .changed()

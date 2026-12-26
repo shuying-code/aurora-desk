@@ -2,14 +2,11 @@
 
 use std::{env, sync::OnceLock, time::Duration};
 
-pub const MAX_PIXELS: usize = 3840 * 4320;
+pub const MAX_PIXELS: usize = 7680 * 4320;
 pub const MIN_BITRATE: u64 = 400_000;
-/// 默认 H.264 码率上限（12 Mbps）。
-///
-/// 原先 27 Mbps 在常见公网上行带宽下容易引发持续排队与高延迟；
-/// 配合长 GOP（P 帧压缩），12 Mbps 足以支撑清晰流畅的桌面传输。
-/// 高带宽局域网可通过 `AURORA_H264_MAX_BITRATE`（bps）覆盖。
-pub const DEFAULT_MAX_BITRATE: u64 = 12_000_000;
+/// 默认 H.264 码率上限（100 Mbps）：取消低码率限制，保留高画质细节；
+/// 可通过 `AURORA_H264_MAX_BITRATE`（bps）覆盖。
+pub const DEFAULT_MAX_BITRATE: u64 = 100_000_000;
 /// 默认 GOP 长度：约 2 秒（60fps 下为 120 帧）一个关键帧。
 pub const DEFAULT_GOP_SIZE: u32 = 120;
 pub const DEFAULT_ENCODER_PREROLL: usize = 1;
@@ -66,6 +63,6 @@ pub fn gop_size() -> u32 {
 
 /// 根据分辨率和质量计算目标码率。
 pub fn target_bitrate(width: u32, height: u32, quality: u8, cap: u64) -> u64 {
-    (u64::from(width) * u64::from(height) * u64::from(quality.clamp(20, 92)) / 24)
+    (u64::from(width) * u64::from(height) * u64::from(quality.clamp(20, 100)) / 12)
         .clamp(MIN_BITRATE, cap.max(MIN_BITRATE))
 }
