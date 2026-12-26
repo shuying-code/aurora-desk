@@ -113,7 +113,7 @@ impl Default for ControllerConfig {
 
 impl ControllerConfig {
     pub fn p2p_endpoint(&self) -> Result<Option<SocketAddr>> {
-        aurora_host::derive_p2p_endpoint(&self.relay_url, self.p2p_server.as_deref())
+        aurora_p2p::derive_p2p_endpoint(&self.relay_url, self.p2p_server.as_deref())
     }
 }
 
@@ -685,10 +685,9 @@ fn validate_welcome(
         return Err("被控端会话码不匹配".into());
     }
     if host_version != env!("CARGO_PKG_VERSION") {
-        tracing::warn!(
-            host_version,
-            local_version = env!("CARGO_PKG_VERSION"),
-            "app version mismatch"
+        log::warn!(
+            "app version mismatch: host_version={host_version}, local_version={}",
+            env!("CARGO_PKG_VERSION")
         );
     }
     Ok(())
@@ -714,7 +713,7 @@ async fn wait_welcome(
                 if matches!(level, aurora_proto::NoticeLevel::Error) {
                     bail!("被控端拒绝会话: {text}");
                 }
-                tracing::warn!(?level, %text, "handshake notice");
+                log::warn!("handshake notice: level={level:?}, text={text}");
             }
             HostMessage::Bye { reason } => bail!("被控端关闭会话: {reason}"),
             _ => {}

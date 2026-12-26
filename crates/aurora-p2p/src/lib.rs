@@ -8,9 +8,9 @@ pub mod rendezvous;
 pub mod transport;
 
 pub use config::{
-    default_server as default_p2p_data_server, PunchConfig, ServerConfig, DEFAULT_MAX_ROOMS,
-    DEFAULT_P2P_DATA_TIMEOUT, DEFAULT_P2P_PORT, MAGIC, P2P_ACK_TIMEOUT, P2P_IDLE_TIMEOUT,
-    P2P_KEEPALIVE_INTERVAL, PROBE_INTERVAL, PROBE_TTL_SECS, PUNCH_MAGIC,
+    default_server as default_p2p_data_server, derive_p2p_endpoint, PunchConfig, ServerConfig,
+    DEFAULT_MAX_ROOMS, DEFAULT_P2P_DATA_TIMEOUT, DEFAULT_P2P_PORT, MAGIC, P2P_ACK_TIMEOUT,
+    P2P_IDLE_TIMEOUT, P2P_KEEPALIVE_INTERVAL, PROBE_INTERVAL, PROBE_TTL_SECS, PUNCH_MAGIC,
 };
 pub use model::{ObservedPeer, P2pDataStats, Probe, Reply, ServerStats};
 pub use probe::run as run_probe;
