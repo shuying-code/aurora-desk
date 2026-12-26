@@ -524,6 +524,15 @@ button.secondary {
   font-size: 13px;
   pointer-events: none;
 }
+.remote-cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  user-select: none;
+  will-change: transform;
+  z-index: 2;
+}
 
 @media (max-width: 900px) {
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }

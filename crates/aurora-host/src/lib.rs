@@ -506,11 +506,6 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
     // `AURORA_SECURE_VIDEO=1` restores full ciphertext video for deployments
     // that must keep screen content confidential from the relay and network.
     let plain_video = caps.plain_video && !secure_video_forced();
-    if plain_video {
-        // From this message on, every host->controller payload carries the
-        // one-byte wire tag and video messages travel as plaintext bincode.
-        send_host(&mut session, &mut wire, &HostMessage::PlainVideoEnabled).await?;
-    }
     if primary {
         set_status(
             &room.status,
@@ -591,6 +586,11 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
     } else {
         None
     };
+    if plain_video {
+        // Emit right before entering HostLink so every subsequent
+        // host->controller payload carries the one-byte wire tag.
+        send_host(&mut session, &mut wire, &HostMessage::PlainVideoEnabled).await?;
+    }
     let mut link = HostLink::new(wire, session, plain_video);
     let mut recorder = primary
         .then(|| config.record_dir.as_deref())
@@ -1583,6 +1583,26 @@ async fn stream_loop(
                                             &mut inline_cursor_cache,
                                         ) {
                                             let hash = cursor.hash();
+                                            if !shapes.lock().contains_key(&hash) {
+                                                if let Some(shape) = crate::cursor::render(&cursor)
+                                                {
+                                                    shapes
+                                                        .lock()
+                                                        .insert(shape.hash, shape.clone());
+                                                    let _ = link.control_tx.try_send(
+                                                        HostOutbound::Message(
+                                                            HostMessage::CursorShape {
+                                                                hash: shape.hash,
+                                                                width: shape.width,
+                                                                height: shape.height,
+                                                                hotspot_x: shape.hotspot_x,
+                                                                hotspot_y: shape.hotspot_y,
+                                                                png: shape.png,
+                                                            },
+                                                        ),
+                                                    );
+                                                }
+                                            }
                                             let _ = link.queue_cursor(vec![HostMessage::CursorPos {
                                                 monitor_id: target.monitor.id,
                                                 x: cursor.x,
@@ -3207,6 +3227,24 @@ fn spawn_host_writer(
                                 .is_err()
                             {
                                 return;
+                            }
+                            if sink.flush().await.is_err() {
+                                return;
+                            }
+                        }
+                        if let Ok(cursor_batch) = cursor_rx.try_recv() {
+                            for cursor_msg in cursor_batch {
+                                if feed_host_outbound(
+                                    &mut sink,
+                                    &session,
+                                    HostOutbound::Message(cursor_msg),
+                                    plain_video,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return;
+                                }
                             }
                             if sink.flush().await.is_err() {
                                 return;

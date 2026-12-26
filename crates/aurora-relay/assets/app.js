@@ -5,35 +5,72 @@
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const ADMIN_HANDOFF_KEY = "aurora.admin.handoff";
+  const POINTER_MIN_INTERVAL_MS = 8;
+  const POINTER_BUFFER_LIMIT = 32 * 1024;
+  const KEYFRAME_REQ_COOLDOWN_MS = 2500;
+  const HUD_UPDATE_INTERVAL_MS = 250;
+  const MAX_CURSOR_CACHE = 64;
+  const MAX_H264_QUEUE = 6;
+  const MAX_H264_META = 32;
+  const MAX_JPEG_QUEUE = 4;
 
   let wasm = null;
-  let wasmMemory = null;
   let loadPromise = null;
   let socket = null;
   let connected = false;
   let viewerVisible = false;
   let handshakeStage = "idle";
   let pendingPointer = null;
-  let pointerRaf = 0;
+  let pointerTimer = 0;
+  let lastPointerSentAt = 0;
+  let pointerInsideCanvas = false;
   const pressedButtons = new Set();
   let pingTimer = 0;
   let pingSequence = 0;
   let lastPongAt = Date.now();
+  const pingSentAt = new Map();
+  let lastRttMs = null;
   let frameCount = 0;
   let lastFrame = null;
   let currentMonitorId = 0;
   let expectedCode = "";
-  let pendingFrame = null;
-  let decodeBusy = false;
+
+  // Video decoding & rendering state
   let advertisesH264 = false;
+  let h264HwAccel = "prefer-hardware";
   let h264Fallback = false;
   let videoDecode = null;
+  let h264AwaitingKeyframe = true;
+  let lastH264Seq = null;
+  let h264ConsecutiveErrors = 0;
+  const h264MetaByTs = new Map();
+  let lastH264Event = null;
+  let lastKeyframeReqAt = 0;
+
+  let jpegRawQueue = [];
+  let jpegDisplayQueue = [];
+  let jpegDecodeBusy = false;
+  let jpegAwaitingFull = false;
+  let lastJpegSeq = null;
+
   let displayPending = null;
   let screenRaf = 0;
-  let lastDrawAt = 0;
-  let lastHost = null;
-  let displayStep = 0;
   let screenContext = null;
+  let lastHudAt = 0;
+  let fpsWindowStart = 0;
+  let fpsWindowFrames = 0;
+  let currentFps = 0;
+
+  // Remote hardware CSS cursor state (;cursor=meta)
+  let cursorMetaActive = false;
+  const cursorShapes = new Map();
+  const requestedCursorShapes = new Set();
+  let activeCursorHash = "0";
+  let activeCursorVisible = true;
+  let activeCursorCss = "default";
+  let lastCursorPos = null;
+  let cursorResizeCanvas = null;
+  let cursorStyleToken = 0;
 
   // 移动端 / 触控状态
   let viewZoom = 1;
@@ -56,6 +93,11 @@
     lastFrameBytes: 0,
     hostName: "",
     error: "",
+    codec: "",
+    plainVideo: false,
+    cursorMeta: false,
+    fps: 0,
+    rttMs: null,
   };
   window.__aurora = state;
 
@@ -137,13 +179,15 @@
     connected = true;
     viewerVisible = true;
     state.connecting = false;
-    pendingFrame = null;
     lastPongAt = Date.now();
+    fpsWindowStart = performance.now();
+    fpsWindowFrames = 0;
+    currentFps = 0;
+    lastHudAt = 0;
     showStatusOnline();
     $("connect-panel").hidden = true;
     $("viewer").hidden = false;
     $("canvas-wrap").focus();
-    startScreenRender();
   }
 
   function showStatusOnline() {
@@ -179,7 +223,6 @@
       const result = await WebAssembly.instantiate(bytes, imports);
       instance = result.instance;
       wasm = instance;
-      wasmMemory = instance.exports.memory;
       if (typeof wasm.exports.aurora_self_test !== "function") {
         throw new Error("WASM 缺少 Aurora 协议导出");
       }
@@ -210,6 +253,18 @@
     }
     if (!parsed.ok) throw new Error(parsed.error || "协议核心调用失败");
     return parsed;
+  }
+
+  // Transient view over WASM linear memory; valid only until the next WASM call.
+  function readBinaryOutputView() {
+    const ptr = wasm.exports.aurora_bin_ptr();
+    const len = wasm.exports.aurora_bin_len();
+    return new Uint8Array(wasm.exports.memory.buffer, ptr, len);
+  }
+
+  // Owned copy safe to retain across async boundaries.
+  function readBinaryOutputCopy() {
+    return readBinaryOutputView().slice();
   }
 
   function allocString(value) {
@@ -250,6 +305,22 @@
     return parseOutput(wasm.exports[name]());
   }
 
+  function callNumber(name, ...args) {
+    ensureCore();
+    return parseOutput(wasm.exports[name](...args));
+  }
+
+  function openHostBinary(arrayBuffer) {
+    ensureCore();
+    const bytes = new Uint8Array(arrayBuffer);
+    const ptr = wasm.exports.aurora_bin_in_reserve(bytes.length);
+    if (bytes.length > 0) {
+      new Uint8Array(wasm.exports.memory.buffer, ptr, bytes.length).set(bytes);
+    }
+    const rc = wasm.exports.aurora_open_host_bin(bytes.length);
+    return parseOutput(rc);
+  }
+
   function relayWebSocketUrl(input) {
     const trimmed = (input || "").trim();
     if (!trimmed) {
@@ -273,16 +344,104 @@
     socket.send(JSON.stringify(value));
   }
 
-  function sendPayload(dataBase64) {
+  function sendBytes(bytes) {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       throw new Error("中继 WebSocket 未连接");
     }
-    socket.send(b64ToBytes(dataBase64));
+    socket.send(bytes);
+  }
+
+  function sendPayload(dataBase64) {
+    sendBytes(b64ToBytes(dataBase64));
+  }
+
+  function sendBinResult(rc) {
+    if (rc !== 0) parseOutput(rc);
+    sendBytes(readBinaryOutputView());
+  }
+
+  function sendPointerMove(monitorId, x, y) {
+    ensureCore();
+    if (typeof wasm.exports.aurora_pointer_move_bin === "function") {
+      sendBinResult(wasm.exports.aurora_pointer_move_bin(monitorId, x, y));
+      return;
+    }
+    sendControl({ type: "pointer_move", monitor_id: monitorId, x, y });
   }
 
   function sendControl(command) {
+    ensureCore();
+    if (typeof wasm.exports.aurora_control_bin === "function") {
+      const input = allocString(JSON.stringify(command));
+      let rc;
+      try {
+        rc = wasm.exports.aurora_control_bin(input.ptr, input.len);
+      } finally {
+        wasm.exports.aurora_free(input.ptr, input.len);
+      }
+      sendBinResult(rc);
+      return;
+    }
     const value = call1("aurora_control", JSON.stringify(command));
     sendPayload(value.payload);
+  }
+
+  function sendRequestKeyframe() {
+    ensureCore();
+    if (typeof wasm.exports.aurora_request_keyframe_bin === "function") {
+      sendBinResult(wasm.exports.aurora_request_keyframe_bin());
+      return;
+    }
+    sendPayload(call0("aurora_request_keyframe").payload);
+  }
+
+  function sendRequestJpeg() {
+    ensureCore();
+    if (typeof wasm.exports.aurora_request_jpeg_bin === "function") {
+      sendBinResult(wasm.exports.aurora_request_jpeg_bin());
+      return;
+    }
+    sendPayload(call0("aurora_request_jpeg").payload);
+  }
+
+  function sendRequestCursorShape(hashStr) {
+    ensureCore();
+    if (typeof wasm.exports.aurora_request_cursor_shape_bin !== "function") return;
+    const input = allocString(String(hashStr));
+    let rc;
+    try {
+      rc = wasm.exports.aurora_request_cursor_shape_bin(input.ptr, input.len);
+    } finally {
+      wasm.exports.aurora_free(input.ptr, input.len);
+    }
+    sendBinResult(rc);
+  }
+
+  function sendPing(sequence) {
+    ensureCore();
+    if (typeof wasm.exports.aurora_ping_bin === "function") {
+      sendBinResult(wasm.exports.aurora_ping_bin(sequence));
+      return;
+    }
+    sendPayload(callNumber("aurora_ping", sequence).payload);
+  }
+
+  function sendSetQuality(quality, maxWidth, targetFps, monitorId) {
+    ensureCore();
+    if (typeof wasm.exports.aurora_set_quality_bin === "function") {
+      sendBinResult(wasm.exports.aurora_set_quality_bin(quality, maxWidth, targetFps, monitorId));
+      return;
+    }
+    sendPayload(callNumber("aurora_set_quality", quality, maxWidth, targetFps, monitorId).payload);
+  }
+
+  function sendBye() {
+    ensureCore();
+    if (typeof wasm.exports.aurora_bye_bin === "function") {
+      sendBinResult(wasm.exports.aurora_bye_bin());
+      return;
+    }
+    sendPayload(call0("aurora_bye").payload);
   }
 
   function b64ToBytes(base64) {
@@ -292,8 +451,15 @@
     return bytes;
   }
 
-  async function decodeJpeg(base64) {
-    const bytes = b64ToBytes(base64);
+  function bytesToBase64(bytes) {
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    }
+    return btoa(binary);
+  }
+
+  async function decodeJpegBytes(bytes) {
     const blob = new Blob([bytes], { type: "image/jpeg" });
     if (typeof createImageBitmap === "function") return createImageBitmap(blob);
     const url = URL.createObjectURL(blob);
@@ -309,80 +475,291 @@
     }
   }
 
-  function h264Config(codec) {
-    return { codec, hardwareAcceleration: "prefer-hardware", optimizeForLatency: true };
+  function h264Config(codec, hwAccel) {
+    return {
+      codec,
+      hardwareAcceleration: hwAccel || h264HwAccel,
+      optimizeForLatency: true,
+    };
   }
 
   async function supportsH264() {
-    if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function"
-        || !wasm.exports.aurora_request_jpeg) return false;
-    try {
-      return (await VideoDecoder.isConfigSupported(h264Config("avc1.42E028"))).supported;
-    } catch (_) {
+    if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function") {
       return false;
     }
+    const candidates = [
+      { codec: "avc1.640028", hw: "prefer-hardware" },
+      { codec: "avc1.42E028", hw: "prefer-hardware" },
+      { codec: "avc1.640028", hw: "no-preference" },
+      { codec: "avc1.42E028", hw: "no-preference" },
+    ];
+    for (const candidate of candidates) {
+      try {
+        const res = await VideoDecoder.isConfigSupported(h264Config(candidate.codec, candidate.hw));
+        if (res && res.supported) {
+          h264HwAccel = candidate.hw;
+          return true;
+        }
+      } catch (_) {}
+    }
+    return false;
   }
 
-  function avcCodec(bytes) {
-    for (let i = 0; i + 6 < bytes.length; i += 1) {
-      if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1
-          && (bytes[i + 3] & 31) === 7) {
-        return "avc1." + Array.from(bytes.subarray(i + 4, i + 7),
-          (byte) => byte.toString(16).padStart(2, "0")).join("");
+  // Scans Annex B byte stream supporting both 3-byte and 4-byte start codes.
+  function scanAnnexB(bytes) {
+    let codec = null;
+    let hasIdr = false;
+    let hasSps = false;
+    const len = bytes.length;
+    let i = 0;
+    while (i + 3 < len) {
+      if (bytes[i] === 0 && bytes[i + 1] === 0) {
+        let startLen = 0;
+        if (bytes[i + 2] === 1) {
+          startLen = 3;
+        } else if (i + 4 < len && bytes[i + 2] === 0 && bytes[i + 3] === 1) {
+          startLen = 4;
+        }
+        if (startLen > 0) {
+          const nalIndex = i + startLen;
+          if (nalIndex < len) {
+            const nalType = bytes[nalIndex] & 0x1f;
+            if (nalType === 7) {
+              hasSps = true;
+              if (!codec && nalIndex + 3 < len) {
+                codec =
+                  "avc1." +
+                  bytes[nalIndex + 1].toString(16).padStart(2, "0") +
+                  bytes[nalIndex + 2].toString(16).padStart(2, "0") +
+                  bytes[nalIndex + 3].toString(16).padStart(2, "0");
+              }
+            } else if (nalType === 5) {
+              hasIdr = true;
+            }
+          }
+          i = nalIndex + 1;
+          continue;
+        }
       }
+      i += 1;
     }
-    throw new Error("H.264 画面缺少 SPS");
+    return { codec, hasIdr, hasSps };
+  }
+
+  function requestKeyframeThrottled() {
+    if (!connected) return;
+    const now = performance.now();
+    if (now - lastKeyframeReqAt < KEYFRAME_REQ_COOLDOWN_MS) return;
+    lastKeyframeReqAt = now;
+    try {
+      sendRequestKeyframe();
+    } catch (_) {}
   }
 
   function clearVideoDecoder() {
     const current = videoDecode;
     videoDecode = null;
+    h264MetaByTs.clear();
     if (!current) return;
-    current.pending?.reject(new Error("H.264 解码已重置"));
-    if (current.decoder.state !== "closed") current.decoder.close();
+    try {
+      if (current.decoder && current.decoder.state !== "closed") {
+        current.decoder.close();
+      }
+    } catch (_) {}
   }
 
-  function decodeH264(event) {
-    const data = b64ToBytes(event.h264_base64);
-    const codec = avcCodec(data);
-    const key = [codec, event.width, event.height].join("/");
-    if (videoDecode?.key !== key) {
-      clearVideoDecoder();
-      const current = { key, pending: null, decoder: null };
-      current.decoder = new VideoDecoder({
-        output: (frame) => {
-          if (current.pending) current.pending.resolve(frame);
-          else frame.close();
-        },
-        error: (error) => current.pending?.reject(error),
-      });
-      videoDecode = current;
-      current.decoder.configure(h264Config(codec));
-    }
-    const current = videoDecode;
-    return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => current.pending?.reject(new Error("H.264 解码超时")), 700);
-      const finish = (settle) => (value) => {
-        current.pending = null;
-        clearTimeout(timeout);
-        settle(value);
-      };
-      current.pending = { resolve: finish(resolve), reject: finish(reject) };
+  function clearJpegQueue() {
+    jpegRawQueue.length = 0;
+    for (const entry of jpegDisplayQueue) {
       try {
-        current.decoder.decode(new EncodedVideoChunk({ type: "key", timestamp: event.seq, data }));
-      } catch (error) {
-        current.pending.reject(error);
+        entry.bitmap.close?.();
+      } catch (_) {}
+    }
+    jpegDisplayQueue.length = 0;
+    jpegAwaitingFull = false;
+    lastJpegSeq = null;
+  }
+
+  function onH264FrameOutput(owner, videoFrame) {
+    if (videoDecode !== owner || !connected) {
+      try {
+        videoFrame.close();
+      } catch (_) {}
+      return;
+    }
+    const ts = videoFrame.timestamp;
+    const meta = h264MetaByTs.get(ts) || lastH264Event;
+    for (const key of h264MetaByTs.keys()) {
+      if (key <= ts) h264MetaByTs.delete(key);
+    }
+    h264ConsecutiveErrors = 0;
+    if (displayPending) {
+      try {
+        displayPending.bitmap.close?.();
+      } catch (_) {}
+    }
+    displayPending = { bitmap: videoFrame, event: meta };
+    scheduleRender();
+  }
+
+  function onH264DecoderError(owner, _err) {
+    if (videoDecode !== owner) return;
+    clearVideoDecoder();
+    h264AwaitingKeyframe = true;
+    h264ConsecutiveErrors += 1;
+    if (h264ConsecutiveErrors >= 3 && connected) {
+      h264Fallback = true;
+      try {
+        sendRequestJpeg();
+      } catch (_) {}
+    } else if (connected) {
+      requestKeyframeThrottled();
+    }
+  }
+
+  function enqueueH264Frame(event, data) {
+    if (h264Fallback) return;
+    if (jpegRawQueue.length || jpegDisplayQueue.length || lastJpegSeq !== null) {
+      clearJpegQueue();
+    }
+    const info = scanAnnexB(data);
+    const isKey = Boolean(event.keyframe || (info.hasIdr && info.hasSps));
+    if (!isKey) {
+      if (!videoDecode || videoDecode.decoder.state !== "configured" || h264AwaitingKeyframe) {
+        requestKeyframeThrottled();
+        return;
       }
-    });
+      if (lastH264Seq !== null && event.seq !== lastH264Seq + 1) {
+        h264AwaitingKeyframe = true;
+        requestKeyframeThrottled();
+        return;
+      }
+      if (videoDecode.decoder.decodeQueueSize > MAX_H264_QUEUE) {
+        clearVideoDecoder();
+        h264AwaitingKeyframe = true;
+        requestKeyframeThrottled();
+        return;
+      }
+    } else {
+      const codec = info.codec || videoDecode?.codec || "avc1.640028";
+      const key = `${codec}/${event.width}/${event.height}`;
+      if (!videoDecode || videoDecode.key !== key || videoDecode.decoder.state !== "configured") {
+        clearVideoDecoder();
+        const current = { key, codec, decoder: null };
+        current.decoder = new VideoDecoder({
+          output: (frame) => onH264FrameOutput(current, frame),
+          error: (error) => onH264DecoderError(current, error),
+        });
+        videoDecode = current;
+        try {
+          current.decoder.configure(h264Config(codec));
+        } catch (error) {
+          onH264DecoderError(current, error);
+          return;
+        }
+      }
+      h264AwaitingKeyframe = false;
+    }
+
+    lastH264Seq = event.seq;
+    lastH264Event = event;
+    const ts = Math.round(event.seq * 16667);
+    h264MetaByTs.set(ts, event);
+    if (h264MetaByTs.size > MAX_H264_META) {
+      const oldest = h264MetaByTs.keys().next().value;
+      h264MetaByTs.delete(oldest);
+    }
+    try {
+      videoDecode.decoder.decode(
+        new EncodedVideoChunk({
+          type: isKey ? "key" : "delta",
+          timestamp: ts,
+          data,
+        }),
+      );
+    } catch (error) {
+      onH264DecoderError(videoDecode, error);
+    }
+  }
+
+  function isFullRect(event) {
+    const frameWidth = event.frame_width ?? event.width;
+    const frameHeight = event.frame_height ?? event.height;
+    return (
+      event.x === 0 &&
+      event.y === 0 &&
+      event.width === frameWidth &&
+      event.height === frameHeight
+    );
+  }
+
+  function enqueueJpegFrame(event, bytes) {
+    if (videoDecode) {
+      clearVideoDecoder();
+      h264AwaitingKeyframe = true;
+      lastH264Seq = null;
+    }
+    const full = isFullRect(event);
+    if (full) {
+      jpegRawQueue.length = 0;
+      jpegAwaitingFull = false;
+      jpegRawQueue.push({ event, bytes, isFull: true });
+      lastJpegSeq = event.seq;
+    } else {
+      if (
+        jpegAwaitingFull ||
+        (lastJpegSeq !== null && event.seq !== lastJpegSeq + 1) ||
+        jpegRawQueue.length >= MAX_JPEG_QUEUE
+      ) {
+        jpegRawQueue.length = 0;
+        jpegAwaitingFull = true;
+        requestKeyframeThrottled();
+        return;
+      }
+      jpegRawQueue.push({ event, bytes, isFull: false });
+      lastJpegSeq = event.seq;
+    }
+    pumpJpegDecode();
+  }
+
+  async function pumpJpegDecode() {
+    if (jpegDecodeBusy) return;
+    jpegDecodeBusy = true;
+    try {
+      while (connected && jpegRawQueue.length > 0) {
+        const item = jpegRawQueue.shift();
+        const frameSocket = socket;
+        let bitmap;
+        try {
+          bitmap = await decodeJpegBytes(item.bytes);
+        } catch (_) {
+          continue;
+        }
+        if (socket !== frameSocket || !connected) {
+          bitmap.close?.();
+          continue;
+        }
+        if (item.isFull) {
+          for (const entry of jpegDisplayQueue) {
+            try {
+              entry.bitmap.close?.();
+            } catch (_) {}
+          }
+          jpegDisplayQueue.length = 0;
+        }
+        jpegDisplayQueue.push({ bitmap, event: item.event });
+        scheduleRender();
+      }
+    } finally {
+      jpegDecodeBusy = false;
+      if (connected && jpegRawQueue.length > 0) pumpJpegDecode();
+    }
   }
 
   function drawBitmap(bitmap, event) {
     const frameWidth = event.frame_width ?? event.width;
     const frameHeight = event.frame_height ?? event.height;
-    const full = event.x === 0
-      && event.y === 0
-      && event.width === frameWidth
-      && event.height === frameHeight;
+    const full = isFullRect(event);
     const canvas = $("screen");
     if (canvas.width !== frameWidth || canvas.height !== frameHeight) {
       // Resizing clears the canvas, so a patch without a matching base image
@@ -393,155 +770,300 @@
       screenContext = null;
     }
     if (!screenContext) {
-      screenContext = canvas.getContext("2d", { alpha: false });
+      screenContext =
+        canvas.getContext("2d", { alpha: false, desynchronized: true }) ||
+        canvas.getContext("2d", { alpha: false });
     }
-    const context = screenContext;
     if (full) {
-      context.drawImage(bitmap, 0, 0, frameWidth, frameHeight);
+      screenContext.drawImage(bitmap, 0, 0, frameWidth, frameHeight);
     } else {
-      context.drawImage(bitmap, event.x, event.y, event.width, event.height);
+      screenContext.drawImage(bitmap, event.x, event.y, event.width, event.height);
     }
     $("canvas-empty").hidden = true;
   }
 
-  // Serial decode chain: only the newest raw frame survives in `pendingFrame`;
-  // the most recently decoded frame lands in `displayPending` (newest-wins,
-  // older pending bitmaps are closed immediately).
-  async function pumpDecode() {
-    if (decodeBusy) return;
-    decodeBusy = true;
-    try {
-      while (connected) {
-        const event = pendingFrame;
-        if (!event) return;
-        pendingFrame = null;
-        const frameSocket = socket;
-        let bitmap;
-        try {
-          if (event.codec === "h264") {
-            if (h264Fallback) continue;
-            bitmap = await decodeH264(event);
-          } else {
-            clearVideoDecoder();
-            bitmap = await decodeJpeg(event.jpeg_base64);
-          }
-        } catch (_) {
-          if (event.codec === "h264" && socket === frameSocket && connected) {
-            clearVideoDecoder();
-            h264Fallback = true;
-            sendPayload(call0("aurora_request_jpeg").payload);
-          }
-          continue;
-        }
-        if (socket !== frameSocket || !connected) {
-          bitmap.close?.();
-          continue;
-        }
-        displayPending?.bitmap.close?.();
-        displayPending = { bitmap, event };
-      }
-    } finally {
-      decodeBusy = false;
-      // A frame may have arrived between the loop exit and this flag reset.
-      if (connected && pendingFrame) pumpDecode();
+  function recordRenderedFrame(event, now) {
+    currentMonitorId = event.monitor_id;
+    frameCount = event.frames;
+    const bytes = event.bytes ?? event.jpeg_bytes ?? 0;
+    const frameWidth = event.frame_width ?? event.width;
+    const frameHeight = event.frame_height ?? event.height;
+
+    state.frames = frameCount;
+    state.lastFrameWidth = frameWidth;
+    state.lastFrameHeight = frameHeight;
+    state.lastFrameBytes = bytes;
+    state.codec = event.codec;
+    lastFrame = {
+      width: event.width,
+      height: event.height,
+      jpegBytes: bytes,
+      codec: event.codec,
+      seq: event.seq,
+      monitorId: event.monitor_id,
+      timestamp: Date.now(),
+    };
+
+    fpsWindowFrames += 1;
+    if (!fpsWindowStart) fpsWindowStart = now;
+    const elapsed = now - fpsWindowStart;
+    if (elapsed >= 1000) {
+      currentFps = Math.round((fpsWindowFrames * 1000) / elapsed);
+      state.fps = currentFps;
+      fpsWindowStart = now;
+      fpsWindowFrames = 0;
+    }
+
+    if (now - lastHudAt >= HUD_UPDATE_INTERVAL_MS || frameCount <= 2) {
+      lastHudAt = now;
+      const rttPart = lastRttMs !== null ? ` · ${lastRttMs} ms` : "";
+      $("frame-stats").textContent = `${frameCount} 帧`;
+      $("frame-meta").textContent =
+        `${frameWidth}×${frameHeight} · ${String(event.codec || "").toUpperCase()} · ${currentFps} fps${rttPart} · ${bytes.toLocaleString()} B`;
     }
   }
 
-  // Paced presentation: frames are drawn at the cadence the host captured
-  // them (bounded to [8, 200] ms per frame), so bursts from the network are
-  // smoothed instead of being blitted back-to-back. Late frames draw
-  // immediately, which keeps end-to-end latency bounded and lets the pacer
-  // resync after stalls. `displayStep` is an EMA of host timestamp deltas
-  // divided by sequence deltas, so clock skew between machines is irrelevant.
-  function startScreenRender() {
+  function scheduleRender() {
     if (!screenRaf && connected) {
       screenRaf = requestAnimationFrame(renderTick);
     }
   }
 
-  function nextDrawDue() {
-    if (lastDrawAt === 0) return 0;
-    const due = lastDrawAt + Math.max(displayStep, 8);
-    return Math.min(due, lastDrawAt + 24);
-  }
-
-  function updateDisplayStep(event) {
-    if (!Number.isFinite(event.timestamp_ms)) return;
-    if (!lastHost) {
-      lastHost = { seq: event.seq, ts: event.timestamp_ms };
-      return;
-    }
-    const seqDelta = event.seq - lastHost.seq;
-    if (seqDelta <= 0) return;
-    const tsDelta = event.timestamp_ms - lastHost.ts;
-    const step = Math.min(200, Math.max(8, tsDelta / Math.min(seqDelta, 4)));
-    displayStep = displayStep ? displayStep * 0.8 + step * 0.2 : step;
-    lastHost = { seq: event.seq, ts: event.timestamp_ms };
-  }
-
   function renderTick() {
     screenRaf = 0;
     if (!connected) return;
-    const entry = displayPending;
-    if (entry) {
-      const now = performance.now();
-      const due = entry.event.codec === "h264" ? 0 : nextDrawDue();
-      if (now >= due) {
-        displayPending = null;
+    const now = performance.now();
+    if (displayPending) {
+      const entry = displayPending;
+      displayPending = null;
+      try {
+        if (entry.event) drawBitmap(entry.bitmap, entry.event);
+      } finally {
+        try {
+          entry.bitmap.close?.();
+        } catch (_) {}
+      }
+      if (entry.event) recordRenderedFrame(entry.event, now);
+    } else {
+      while (jpegDisplayQueue.length > 0) {
+        const entry = jpegDisplayQueue.shift();
         try {
           drawBitmap(entry.bitmap, entry.event);
         } finally {
-          entry.bitmap.close?.();
+          try {
+            entry.bitmap.close?.();
+          } catch (_) {}
         }
-        currentMonitorId = entry.event.monitor_id;
-        frameCount = entry.event.frames;
-        state.frames = frameCount;
-        lastFrame = {
-          width: entry.event.width,
-          height: entry.event.height,
-          jpegBytes: entry.event.jpeg_bytes,
-          codec: entry.event.codec,
-          seq: entry.event.seq,
-          monitorId: entry.event.monitor_id,
-          timestamp: Date.now(),
-        };
-        state.lastFrameWidth = entry.event.frame_width ?? entry.event.width;
-        state.lastFrameHeight = entry.event.frame_height ?? entry.event.height;
-        state.lastFrameBytes = entry.event.jpeg_bytes;
-        updateDisplayStep(entry.event);
-        lastDrawAt = now;
-        $("frame-stats").textContent = `${frameCount} 帧`;
-        $("frame-meta").textContent = `${entry.event.frame_width ?? entry.event.width}×${entry.event.frame_height ?? entry.event.height} · ${entry.event.jpeg_bytes.toLocaleString()} B · seq ${entry.event.seq}`;
+        recordRenderedFrame(entry.event, now);
       }
     }
-    screenRaf = requestAnimationFrame(renderTick);
+    if (displayPending || jpegDisplayQueue.length > 0) {
+      scheduleRender();
+    }
+  }
+
+  // ---- Hardware CSS Cursor (;cursor=meta) ----
+  function targetCursorSize(origW, origH, hx, hy, scale) {
+    if (!origW || !origH) return { width: 16, height: 16, hx: 0, hy: 0 };
+    const s = Number.isFinite(scale) && scale > 0 ? scale : 1;
+    const rawW = origW * s;
+    const rawH = origH * s;
+    const rawLong = Math.max(rawW, rawH, 1);
+    const minLong = Math.min(Math.max(origW, origH), 24);
+    const maxLong = 64;
+    let factor = 1;
+    if (rawLong > maxLong) factor = maxLong / rawLong;
+    else if (rawLong < minLong) factor = minLong / rawLong;
+    const width = Math.max(1, Math.min(64, Math.round(rawW * factor)));
+    const height = Math.max(1, Math.min(64, Math.round(rawH * factor)));
+    const scaledHx = Math.max(0, Math.min(width - 1, Math.round((hx * width) / origW)));
+    const scaledHy = Math.max(0, Math.min(height - 1, Math.round((hy * height) / origH)));
+    return { width, height, hx: scaledHx, hy: scaledHy };
+  }
+
+  async function buildCursorCss(shape, target) {
+    const key = `${target.width}x${target.height}@${target.hx},${target.hy}`;
+    const cached = shape.cssCache.get(key);
+    if (cached) return cached;
+    let dataUrl;
+    if (
+      target.width === shape.width &&
+      target.height === shape.height &&
+      shape.width <= 64 &&
+      shape.height <= 64
+    ) {
+      dataUrl = `data:image/png;base64,${bytesToBase64(shape.pngBytes)}`;
+    } else {
+      const bitmap = await createImageBitmap(new Blob([shape.pngBytes], { type: "image/png" }));
+      try {
+        if (!cursorResizeCanvas) cursorResizeCanvas = document.createElement("canvas");
+        cursorResizeCanvas.width = target.width;
+        cursorResizeCanvas.height = target.height;
+        const ctx = cursorResizeCanvas.getContext("2d");
+        ctx.clearRect(0, 0, target.width, target.height);
+        ctx.drawImage(bitmap, 0, 0, target.width, target.height);
+        dataUrl = cursorResizeCanvas.toDataURL("image/png");
+      } finally {
+        bitmap.close?.();
+      }
+    }
+    const css = `url("${dataUrl}") ${target.hx} ${target.hy}, default`;
+    shape.cssCache.set(key, css);
+    return css;
+  }
+
+  function applyCursorStyle() {
+    const canvas = $("screen");
+    if (!canvas) return;
+    if (!connected || !pointerInsideCanvas) {
+      canvas.style.cursor = "";
+      return;
+    }
+    if (!cursorMetaActive) {
+      canvas.style.cursor = "none";
+      return;
+    }
+    if (!activeCursorVisible) {
+      canvas.style.cursor = "none";
+      return;
+    }
+    canvas.style.cursor = activeCursorCss || "default";
+  }
+
+  function refreshActiveCursorCss() {
+    const shape = cursorShapes.get(activeCursorHash);
+    if (!shape) {
+      activeCursorCss = "default";
+      applyCursorStyle();
+      return;
+    }
+    const canvas = $("screen");
+    const box = canvas ? imageContentRect(canvas) : null;
+    const scale = box && canvas.width ? box.width / canvas.width : 1;
+    const target = targetCursorSize(
+      shape.width,
+      shape.height,
+      shape.hotspotX,
+      shape.hotspotY,
+      scale,
+    );
+    const token = ++cursorStyleToken;
+    buildCursorCss(shape, target)
+      .then((css) => {
+        if (token !== cursorStyleToken) return;
+        activeCursorCss = css;
+        applyCursorStyle();
+      })
+      .catch(() => {
+        if (token !== cursorStyleToken) return;
+        activeCursorCss = "default";
+        applyCursorStyle();
+      });
+  }
+
+  function updateTouchCursorOverlay() {
+    const img = $("remote-cursor");
+    if (!img) return;
+    if (
+      !connected ||
+      !cursorMetaActive ||
+      !touchSessionActive ||
+      !activeCursorVisible ||
+      !lastCursorPos
+    ) {
+      img.hidden = true;
+      return;
+    }
+    const shape = cursorShapes.get(lastCursorPos.hash);
+    const canvas = $("screen");
+    const wrap = $("canvas-wrap");
+    const box = canvas ? imageContentRect(canvas) : null;
+    if (!shape || !box || !wrap || !canvas.width || !canvas.height) {
+      img.hidden = true;
+      return;
+    }
+    const wrapRect = wrap.getBoundingClientRect();
+    const scaleX = box.width / canvas.width;
+    const scaleY = box.height / canvas.height;
+    const target = targetCursorSize(
+      shape.width,
+      shape.height,
+      shape.hotspotX,
+      shape.hotspotY,
+      scaleX,
+    );
+    if (img.dataset.hash !== lastCursorPos.hash) {
+      img.src = `data:image/png;base64,${bytesToBase64(shape.pngBytes)}`;
+      img.dataset.hash = lastCursorPos.hash;
+    }
+    const x = box.left - wrapRect.left + lastCursorPos.x * scaleX - target.hx;
+    const y = box.top - wrapRect.top + lastCursorPos.y * scaleY - target.hy;
+    img.style.width = `${target.width}px`;
+    img.style.height = `${target.height}px`;
+    img.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
+    img.hidden = false;
+  }
+
+  function clearCursorState() {
+    cursorMetaActive = false;
+    state.cursorMeta = false;
+    cursorShapes.clear();
+    requestedCursorShapes.clear();
+    activeCursorHash = "0";
+    activeCursorVisible = true;
+    activeCursorCss = "default";
+    lastCursorPos = null;
+    cursorStyleToken += 1;
+    const screen = $("screen");
+    if (screen) screen.style.cursor = "";
+    const img = $("remote-cursor");
+    if (img) {
+      img.hidden = true;
+      img.removeAttribute("data-hash");
+    }
   }
 
   // Drops all in-flight frame state so a stale decoded frame can never be
   // drawn after a disconnect or into a new session.
   function clearDisplayState() {
-    pendingFrame = null;
+    if (screenRaf) {
+      cancelAnimationFrame(screenRaf);
+      screenRaf = 0;
+    }
     h264Fallback = false;
+    h264AwaitingKeyframe = true;
+    lastH264Seq = null;
+    h264ConsecutiveErrors = 0;
+    lastH264Event = null;
+    lastKeyframeReqAt = 0;
     clearVideoDecoder();
+    clearJpegQueue();
     if (displayPending) {
       try {
         displayPending.bitmap.close?.();
       } catch (_) {}
       displayPending = null;
     }
-    lastDrawAt = 0;
-    lastHost = null;
-    displayStep = 0;
+    state.plainVideo = false;
+    state.codec = "";
+    state.fps = 0;
+    state.rttMs = null;
+    lastRttMs = null;
+    pingSentAt.clear();
+    fpsWindowStart = 0;
+    fpsWindowFrames = 0;
+    currentFps = 0;
+    lastHudAt = 0;
+    clearCursorState();
   }
 
-  function handleHostPayload(base64) {
-    const event = call1("aurora_open_host", base64);
+  function handleHostEvent(event, hasBinaryPayload) {
     if (event.kind === "welcome") {
-      if (event.version !== (wasm.exports.aurora_protocol_version?.() ?? 3)) {
-        const expectedVer = wasm.exports.aurora_protocol_version?.() ?? 3;
+      const expectedVer = wasm.exports.aurora_protocol_version?.() ?? 7;
+      if (event.version !== expectedVer) {
         throw new Error(
           `版本不一致，被控端为 ${event.app_version || "unknown"}（协议 v${event.version}），` +
-          `当前客户端协议 v${expectedVer}，请使用相同版本`
+          `当前客户端协议 v${expectedVer}，请使用相同版本`,
         );
       }
       if (normalizeCode(event.session_code) !== expectedCode) {
@@ -553,20 +1075,87 @@
       showViewer();
       const monitorId = event.monitors && event.monitors.length ? event.monitors[0].id : 0;
       currentMonitorId = monitorId;
-      const qualityMessage = callNumber("aurora_set_quality", 72, 1600, 60, -1);
-      sendPayload(qualityMessage.payload);
-      sendPayload(call0("aurora_request_keyframe").payload);
+      sendSetQuality(92, 3840, 60, -1);
+      // Kick off an immediate ping to populate RTT in the HUD.
+      pingSequence += 1;
+      pingSentAt.set(pingSequence, performance.now());
+      sendPing(pingSequence);
+      return;
+    }
+    if (event.kind === "plain_video_enabled") {
+      state.plainVideo = true;
       return;
     }
     if (event.kind === "frame") {
-      pendingFrame = event;
-      pumpDecode().catch((error) => {
-        if (connected) failSession(error);
+      if (event.codec === "h264") {
+        const bytes = hasBinaryPayload ? readBinaryOutputCopy() : b64ToBytes(event.h264_base64);
+        enqueueH264Frame(event, bytes);
+      } else {
+        const bytes = hasBinaryPayload ? readBinaryOutputCopy() : b64ToBytes(event.jpeg_base64);
+        enqueueJpegFrame(event, bytes);
+      }
+      return;
+    }
+    if (event.kind === "cursor_shape") {
+      cursorMetaActive = true;
+      state.cursorMeta = true;
+      const hash = String(event.hash || "0");
+      const pngBytes = hasBinaryPayload ? readBinaryOutputCopy() : b64ToBytes(event.png_base64);
+      if (cursorShapes.size >= MAX_CURSOR_CACHE && !cursorShapes.has(hash)) {
+        const oldest = cursorShapes.keys().next().value;
+        cursorShapes.delete(oldest);
+      }
+      cursorShapes.set(hash, {
+        width: event.width,
+        height: event.height,
+        hotspotX: event.hotspot_x,
+        hotspotY: event.hotspot_y,
+        pngBytes,
+        cssCache: new Map(),
       });
+      requestedCursorShapes.delete(hash);
+      if (hash === activeCursorHash || activeCursorHash === "0") {
+        activeCursorHash = hash;
+        refreshActiveCursorCss();
+      }
+      updateTouchCursorOverlay();
+      return;
+    }
+    if (event.kind === "cursor_pos") {
+      cursorMetaActive = true;
+      state.cursorMeta = true;
+      const hash = String(event.hash || "0");
+      lastCursorPos = {
+        monitorId: event.monitor_id,
+        x: event.x,
+        y: event.y,
+        visible: Boolean(event.visible),
+        hash,
+      };
+      activeCursorVisible = Boolean(event.visible);
+      if (hash !== "0" && hash !== activeCursorHash) {
+        activeCursorHash = hash;
+        if (cursorShapes.has(hash)) {
+          refreshActiveCursorCss();
+        } else if (!requestedCursorShapes.has(hash)) {
+          requestedCursorShapes.add(hash);
+          try {
+            sendRequestCursorShape(hash);
+          } catch (_) {}
+        }
+      }
+      applyCursorStyle();
+      updateTouchCursorOverlay();
       return;
     }
     if (event.kind === "pong") {
       lastPongAt = Date.now();
+      const sent = pingSentAt.get(event.sequence);
+      if (typeof sent === "number") {
+        lastRttMs = Math.max(0, Math.round(performance.now() - sent));
+        state.rttMs = lastRttMs;
+        pingSentAt.delete(event.sequence);
+      }
       return;
     }
     if (event.kind === "notice") {
@@ -578,6 +1167,11 @@
       closeSocket();
       showConnect(`会话已结束: ${event.reason}`);
     }
+  }
+
+  function handleHostPayload(base64) {
+    const event = call1("aurora_open_host", base64);
+    handleHostEvent(event, false);
   }
 
   function handleRelayMessage(message) {
@@ -599,20 +1193,39 @@
     }
   }
 
+  function completeHandshake2(msg2Base64) {
+    const result = call1("aurora_handshake2", msg2Base64);
+    sendPayload(result.msg3);
+    let clientOs = navigator.platform || "browser";
+    if (advertisesH264) clientOs += ";video=h264";
+    clientOs += ";video=plain;cursor=meta";
+    const hello = call2("aurora_seal_hello", "Aurora Desk Browser", clientOs);
+    sendPayload(hello.payload);
+    handshakeStage = "awaiting_welcome";
+  }
+
   function handleEncrypted(base64) {
     if (handshakeStage === "awaiting_msg2") {
-      const result = call1("aurora_handshake2", base64);
-      sendPayload(result.msg3);
-      const platform = navigator.platform || "browser";
-      const hello = call2("aurora_seal_hello", "Aurora Desk Browser",
-        advertisesH264 ? platform + ";video=h264" : platform);
-      sendPayload(hello.payload);
-      handshakeStage = "awaiting_welcome";
+      completeHandshake2(base64);
       return;
     }
     if (handshakeStage === "awaiting_welcome" || handshakeStage === "ready") {
       if (handshakeStage === "awaiting_welcome") handshakeStage = "ready";
       handleHostPayload(base64);
+      return;
+    }
+    throw new Error("收到意外的加密数据");
+  }
+
+  function handleBinaryFrame(arrayBuffer) {
+    if (handshakeStage === "awaiting_msg2") {
+      completeHandshake2(bytesToBase64(new Uint8Array(arrayBuffer)));
+      return;
+    }
+    if (handshakeStage === "awaiting_welcome" || handshakeStage === "ready") {
+      if (handshakeStage === "awaiting_welcome") handshakeStage = "ready";
+      const event = openHostBinary(arrayBuffer);
+      handleHostEvent(event, true);
       return;
     }
     throw new Error("收到意外的加密数据");
@@ -643,13 +1256,14 @@
     }
     connected = false;
     state.connected = false;
-    const screen = $("screen");
-    if (screen) screen.style.cursor = "";
     clearDisplayState();
     pendingPointer = null;
     pressedButtons.clear();
-    if (pointerRaf) cancelAnimationFrame(pointerRaf);
-    pointerRaf = 0;
+    if (pointerTimer) {
+      clearTimeout(pointerTimer);
+      pointerTimer = 0;
+    }
+    lastPointerSentAt = 0;
     clearInterval(pingTimer);
     pingTimer = 0;
     lastPongAt = Date.now();
@@ -697,12 +1311,7 @@
         if (socket !== connection) return;
         try {
           if (typeof event.data !== "string") {
-            const bytes = new Uint8Array(event.data);
-            let binary = "";
-            for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-              binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-            }
-            handleEncrypted(btoa(binary));
+            handleBinaryFrame(event.data);
             return;
           }
           const message = JSON.parse(event.data);
@@ -730,9 +1339,13 @@
       pingTimer = setInterval(() => {
         if (socket !== connection || !connected) return;
         pingSequence += 1;
+        pingSentAt.set(pingSequence, performance.now());
+        if (pingSentAt.size > 16) {
+          const oldest = pingSentAt.keys().next().value;
+          pingSentAt.delete(oldest);
+        }
         try {
-          const ping = call1Number("aurora_ping", pingSequence);
-          sendPayload(ping.payload);
+          sendPing(pingSequence);
         } catch (_) {}
         if (Date.now() - lastPongAt > 30000) {
           failSession(new Error("心跳超时，远端无响应"));
@@ -741,16 +1354,6 @@
     } catch (error) {
       failSession(error);
     }
-  }
-
-  function callNumber(name, ...args) {
-    ensureCore();
-    return parseOutput(wasm.exports[name](...args));
-  }
-
-  function call1Number(name, value) {
-    ensureCore();
-    return parseOutput(wasm.exports[name](value));
   }
 
   function imageContentRect(canvas) {
@@ -773,31 +1376,41 @@
     if (!box) return null;
     const x = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
     const y = Math.min(1, Math.max(0, (clientY - box.top) / box.height));
-    return {
-      type: "pointer_move",
-      monitor_id: currentMonitorId,
-      x,
-      y,
-    };
+    return { monitor_id: currentMonitorId, x, y };
   }
 
+  // Leading-edge + 8ms coalesced pointer dispatch: immediate send when idle,
+  // coalesced to ~125Hz during rapid motion.
   function queuePointerMove(event) {
     if (!connected) return;
     pendingPointer = { x: event.clientX, y: event.clientY };
-    if (!pointerRaf) pointerRaf = requestAnimationFrame(flushPointerMove);
+    const elapsed = performance.now() - lastPointerSentAt;
+    if (elapsed >= POINTER_MIN_INTERVAL_MS && socket && socket.bufferedAmount <= POINTER_BUFFER_LIMIT) {
+      flushPointerMove();
+    } else if (!pointerTimer) {
+      const wait = Math.max(1, POINTER_MIN_INTERVAL_MS - elapsed);
+      pointerTimer = setTimeout(flushPointerMove, wait);
+    }
   }
 
   function flushPointerMove() {
-    pointerRaf = 0;
+    if (pointerTimer) {
+      clearTimeout(pointerTimer);
+      pointerTimer = 0;
+    }
     if (!pendingPointer || !connected) return;
-    if (socket.bufferedAmount > 16 * 1024) {
-      pointerRaf = requestAnimationFrame(flushPointerMove);
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (socket.bufferedAmount > POINTER_BUFFER_LIMIT) {
+      pointerTimer = setTimeout(flushPointerMove, POINTER_MIN_INTERVAL_MS);
       return;
     }
     const { x, y } = pendingPointer;
     pendingPointer = null;
     const command = pointerCommand(x, y);
-    if (command) sendControl(command);
+    if (command) {
+      lastPointerSentAt = performance.now();
+      sendPointerMove(command.monitor_id, command.x, command.y);
+    }
   }
 
   function sendButton(event, button, action) {
@@ -806,10 +1419,15 @@
 
   function sendButtonAt(clientX, clientY, button, action) {
     pendingPointer = null;
-    if (pointerRaf) cancelAnimationFrame(pointerRaf);
-    pointerRaf = 0;
+    if (pointerTimer) {
+      clearTimeout(pointerTimer);
+      pointerTimer = 0;
+    }
     const command = pointerCommand(clientX, clientY);
-    if (command) sendControl(command);
+    if (command) {
+      lastPointerSentAt = performance.now();
+      sendPointerMove(command.monitor_id, command.x, command.y);
+    }
     sendControl({ type: "mouse_button", button, action });
   }
 
@@ -825,18 +1443,19 @@
     canvas.addEventListener("mousemove", (event) => {
       if (isSyntheticMouse(event)) return;
       const box = connected ? imageContentRect(canvas) : null;
-      const inside = Boolean(
+      pointerInsideCanvas = Boolean(
         box &&
           event.clientX >= box.left &&
           event.clientX <= box.left + box.width &&
           event.clientY >= box.top &&
           event.clientY <= box.top + box.height,
       );
-      canvas.style.cursor = inside ? "none" : "";
+      applyCursorStyle();
       queuePointerMove(event);
     });
     canvas.addEventListener("mouseleave", () => {
-      canvas.style.cursor = "";
+      pointerInsideCanvas = false;
+      applyCursorStyle();
     });
     canvas.addEventListener("mousedown", (event) => {
       if (!connected) return;
@@ -865,6 +1484,7 @@
         if (!connected) return;
         if (isSyntheticMouse(event)) return;
         event.preventDefault();
+        if (pendingPointer) flushPointerMove();
         sendControl({
           type: "wheel",
           horizontal: Math.round(event.deltaX),
@@ -888,6 +1508,12 @@
       if (!event.code) return;
       sendControl({ type: "key", action: "up", key: event.code });
     });
+    window.addEventListener("resize", () => {
+      if (connected && cursorMetaActive) {
+        refreshActiveCursorCss();
+        updateTouchCursorOverlay();
+      }
+    });
     installTouchHandlers();
   }
 
@@ -897,6 +1523,10 @@
     const canvas = $("screen");
     canvas.style.transformOrigin = "0 0";
     canvas.style.transform = `scale(${viewZoom})`;
+    if (connected && cursorMetaActive) {
+      refreshActiveCursorCss();
+      updateTouchCursorOverlay();
+    }
   }
 
   function isCoarsePointer() {
@@ -925,6 +1555,7 @@
     touchSessionClear = setTimeout(() => {
       touchSessionActive = false;
       touchSessionClear = 0;
+      updateTouchCursorOverlay();
     }, 700);
   }
 
@@ -1081,6 +1712,7 @@
           touchTap(event.clientX, event.clientY);
         }
       }
+      if (touchPointers.size === 0) twoFingerUsed = false;
       cancelTouchLongPress();
       scheduleTouchSessionClear();
     };
@@ -1153,8 +1785,7 @@
   function disconnect() {
     if (connected) {
       try {
-        const bye = call0("aurora_bye");
-        sendPayload(bye.payload);
+        sendBye();
       } catch (_) {}
     }
     closeSocket();

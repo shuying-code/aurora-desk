@@ -78,12 +78,13 @@
         </div>
         <div class="canvas-wrap" id="canvas-wrap" tabindex="0">
           <canvas id="screen" width="1280" height="720" data-testid="screen"></canvas>
+          <img id="remote-cursor" class="remote-cursor" alt="" hidden>
           <div class="canvas-empty" id="canvas-empty">等待首帧…</div>
         </div>
       </section>
 
       <section class="notes">
-        <p><strong>当前数据面：</strong>浏览器客户端走 relay 密文转发；桌面客户端才支持 UDP P2P 直连。relay 无法解密画面或输入。</p>
+        <p><strong>当前数据面：</strong>握手、控制、键鼠输入与锁屏画面均走端到端 Noise 加密；普通视频流通过 relay 低延迟直转并启用 WebCodecs H.264 硬件解码与独立光标通道（被控端设置 <code>AURORA_SECURE_VIDEO=1</code> 时可强制全程密文视频）。</p>
         <p><strong>兼容性：</strong>客户端与控制台已在 Windows 实测 Chromium（Chrome/Edge）与 Firefox；Safari 未实机验收，其他当前版本浏览器不作兼容性承诺。</p>
         <p><strong>移动端安装：</strong>手机、平板与电视盒子可直接使用浏览器访问；iOS 用 Safari「添加到主屏幕」安装为 PWA，Android Chrome 可直接安装。需要 HTTPS（或 localhost）才能启用离线缓存。</p>
         <p><strong>触摸操作：</strong>轻点＝左键、长按＝右键、双指滑动＝滚轮、双指捏合＝缩放、双击＝还原 1:1。</p>

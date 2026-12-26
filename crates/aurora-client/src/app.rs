@@ -275,10 +275,6 @@ pub struct AuroraApp {
     notice_seq: u64,
     last_modifiers: egui::Modifiers,
     last_pointer_sent: Option<(u32, f64, f64)>,
-    last_local_pointer_pos: Option<egui::Pos2>,
-    last_local_pointer_moved_at: Option<Instant>,
-    pending_cursor_warp: Option<egui::Pos2>,
-    last_cursor_warp_at: Option<Instant>,
     pressed_mouse: [bool; 3],
     held_keys: HashSet<egui::Key>,
     file_window_open: bool,
@@ -288,6 +284,8 @@ pub struct AuroraApp {
     star_mist_background: StarMistBackground,
     frost_background: FrostGlassBackground,
     window_hwnd: Option<isize>,
+    native_cursor: crate::native_cursor::NativeCursorManager,
+    native_cursor_used_this_frame: bool,
     applied_material: UiMaterial,
     applied_skin: UiSkin,
     background_runtime: BackgroundRuntime,
@@ -328,6 +326,10 @@ impl AuroraApp {
         let relay_setup_needed = settings.relay_url.trim().is_empty();
         theme::apply(&cc.egui_ctx, settings.ui_skin);
         let window_hwnd = theme::apply_window_material(cc, settings.ui_material, settings.ui_skin);
+        let mut native_cursor = crate::native_cursor::NativeCursorManager::default();
+        if let Some(hwnd) = window_hwnd {
+            native_cursor.attach(hwnd);
+        }
         let applied_material = settings.ui_material;
         let applied_skin = settings.ui_skin;
         let background_config = BackgroundConfig::from_settings(&settings);
@@ -385,10 +387,6 @@ impl AuroraApp {
             notice_seq: 0,
             last_modifiers: egui::Modifiers::default(),
             last_pointer_sent: None,
-            last_local_pointer_pos: None,
-            last_local_pointer_moved_at: None,
-            pending_cursor_warp: None,
-            last_cursor_warp_at: None,
             pressed_mouse: [false; 3],
             held_keys: HashSet::new(),
             file_window_open: false,
@@ -398,6 +396,8 @@ impl AuroraApp {
             star_mist_background: StarMistBackground::default(),
             frost_background: FrostGlassBackground::default(),
             window_hwnd,
+            native_cursor,
+            native_cursor_used_this_frame: false,
             applied_material,
             applied_skin,
             background_runtime: background,
@@ -669,10 +669,8 @@ impl AuroraApp {
         self.transport = None;
         self.route = None;
         self.last_pointer_sent = None;
-        self.last_local_pointer_pos = None;
-        self.last_local_pointer_moved_at = None;
-        self.pending_cursor_warp = None;
-        self.last_cursor_warp_at = None;
+        self.native_cursor.clear_cache();
+        self.native_cursor_used_this_frame = false;
         if !matches!(self.status, ControllerStatus::Stopped(_)) {
             self.status = ControllerStatus::Stopped("已断开远程会话".into());
         }
@@ -738,10 +736,8 @@ impl AuroraApp {
                         self.remote = RemoteView::default();
                         self.route = None;
                         self.last_pointer_sent = None;
-                        self.last_local_pointer_pos = None;
-                        self.last_local_pointer_moved_at = None;
-                        self.pending_cursor_warp = None;
-                        self.last_cursor_warp_at = None;
+                        self.native_cursor.clear_cache();
+                        self.native_cursor_used_this_frame = false;
                         self.pressed_mouse = [false; 3];
                         self.held_keys.clear();
                         self.last_modifiers = egui::Modifiers::default();
@@ -773,8 +769,16 @@ impl AuroraApp {
                     ctx.request_repaint();
                 }
                 ControllerEvent::Cursor(cursor) => {
+                    let prev = self.remote.cursor;
                     self.remote.cursor = Some(cursor);
-                    ctx.request_repaint();
+                    let meta_changed = prev.is_none_or(|p| {
+                        p.hash != cursor.hash
+                            || p.visible != cursor.visible
+                            || p.monitor_id != cursor.monitor_id
+                    });
+                    if meta_changed || !self.native_cursor_used_this_frame {
+                        ctx.request_repaint();
+                    }
                 }
                 ControllerEvent::CursorShape(shape) => {
                     self.remote.cursor_shape_req = None;
@@ -839,13 +843,10 @@ impl AuroraApp {
                         self.held_keys.clear();
                         self.pressed_mouse = [false; 3];
                         self.last_pointer_sent = None;
-                        self.pending_cursor_warp = None;
-                        self.last_cursor_warp_at = None;
+                        self.native_cursor.clear_active();
                     } else {
                         self.remote.awaiting_keyframe = true;
                         self.remote.resync_due = true;
-                        self.pending_cursor_warp = None;
-                        self.last_cursor_warp_at = None;
                     }
                     ctx.request_repaint();
                 }
@@ -1122,48 +1123,107 @@ impl AuroraApp {
         }
     }
 
-    /// Draws the real host cursor (glyph sent by the host) over the remote
-    /// image. Positions are monitor-local physical pixels; they are mapped
-    /// via the exact inverse of `map_to_screen` and scaled by the physical
-    /// monitor ratio so hotspot and glyph size remain exact even when the
-    /// video stream is downscaled or letterboxed.
-    fn paint_remote_cursor(&mut self, ui: &egui::Ui, image_rect: Rect, show_fallback: bool) {
-        if self.remote.secure_desktop {
-            return;
-        }
-        let Some(cursor) = self.remote.cursor else {
-            return;
-        };
-        if !cursor.visible || self.remote.displayed_monitor != Some(cursor.monitor_id) {
-            return;
-        }
-        let [frame_w, frame_h] = self.remote.size;
-        if frame_w == 0 || frame_h == 0 || image_rect.width() <= 0.0 || image_rect.height() <= 0.0 {
-            return;
-        }
-        let monitor = self
-            .remote
-            .remote_monitors
-            .iter()
-            .find(|monitor| monitor.id == cursor.monitor_id)
-            .copied();
-        let Some(hotspot) = remote_cursor_screen_pos(cursor, monitor, self.remote.size, image_rect)
-        else {
-            return;
-        };
-        let (physical_w, physical_h) = match monitor {
-            Some(monitor) if monitor.width > 0 && monitor.height > 0 => {
-                (monitor.width as f32, monitor.height as f32)
-            }
-            _ => (frame_w as f32, frame_h as f32),
-        };
+    /// Resolves the best available cursor shape hash (exact match or last known).
+    fn choose_cursor_shape(&self, cursor: CursorState) -> (Option<u64>, bool) {
         let exact_hash = (cursor.hash != 0 && self.remote.cursor_shapes.contains_key(&cursor.hash))
             .then_some(cursor.hash);
         let fallback_hash = self
             .remote
             .last_cursor_shape_hash
             .filter(|hash| self.remote.cursor_shapes.contains_key(hash));
-        let chosen_hash = exact_hash.or(fallback_hash);
+        (exact_hash.or(fallback_hash), exact_hash.is_some())
+    }
+
+    fn cursor_physical_size(&self, monitor_id: u32) -> (f32, f32) {
+        let [frame_w, frame_h] = self.remote.size;
+        let monitor = self
+            .remote
+            .remote_monitors
+            .iter()
+            .find(|monitor| monitor.id == monitor_id)
+            .copied();
+        match monitor {
+            Some(monitor) if monitor.width > 0 && monitor.height > 0 => {
+                (monitor.width as f32, monitor.height as f32)
+            }
+            _ => (frame_w as f32, frame_h as f32),
+        }
+    }
+
+    fn current_cursor_mode(&self, in_active_picture: bool) -> RemoteCursorMode {
+        let has_remote_cursor_meta = self.remote.cursor.is_some();
+        let remote_cursor_visible = self.remote.cursor.is_some_and(|c| c.visible);
+        resolve_remote_cursor_mode(
+            self.status.is_live(),
+            self.remote.texture.is_some(),
+            in_active_picture,
+            self.remote.secure_desktop,
+            self.remote.secure_interactive,
+            has_remote_cursor_meta,
+            remote_cursor_visible,
+            self.native_cursor.is_supported(),
+        )
+    }
+
+    /// Paints software cursor overlays behind HUD widgets:
+    /// - `LocalTrackedSprite` (non-Windows fallback): draws at instant local `pointer_pos`.
+    /// - `PassiveRemote`: draws at the host's last reported position while pointer is outside.
+    /// - `NativeHardware` / `HiddenByHost` / `BurnedIn`: paints nothing.
+    fn paint_remote_cursor_layer(
+        &mut self,
+        ui: &egui::Ui,
+        image_rect: Rect,
+        pointer_pos: Option<egui::Pos2>,
+        mode: RemoteCursorMode,
+    ) {
+        if self.remote.secure_desktop {
+            return;
+        }
+        let [frame_w, frame_h] = self.remote.size;
+        if frame_w == 0 || frame_h == 0 || image_rect.width() <= 0.0 || image_rect.height() <= 0.0 {
+            return;
+        }
+        let Some(cursor) = self.remote.cursor else {
+            return;
+        };
+        match mode {
+            RemoteCursorMode::LocalTrackedSprite => {
+                if let Some(hotspot) = pointer_pos {
+                    self.paint_cursor_sprite_at(ui, cursor, image_rect, hotspot, true);
+                }
+            }
+            RemoteCursorMode::PassiveRemote => {
+                if !cursor.visible || self.remote.displayed_monitor != Some(cursor.monitor_id) {
+                    return;
+                }
+                let monitor = self
+                    .remote
+                    .remote_monitors
+                    .iter()
+                    .find(|monitor| monitor.id == cursor.monitor_id)
+                    .copied();
+                if let Some(hotspot) =
+                    remote_cursor_screen_pos(cursor, monitor, self.remote.size, image_rect)
+                {
+                    self.paint_cursor_sprite_at(ui, cursor, image_rect, hotspot, false);
+                }
+            }
+            RemoteCursorMode::NativeHardware
+            | RemoteCursorMode::HiddenByHost
+            | RemoteCursorMode::BurnedIn => {}
+        }
+    }
+
+    fn paint_cursor_sprite_at(
+        &mut self,
+        ui: &egui::Ui,
+        cursor: CursorState,
+        image_rect: Rect,
+        hotspot: egui::Pos2,
+        show_fallback: bool,
+    ) {
+        let (physical_w, physical_h) = self.cursor_physical_size(cursor.monitor_id);
+        let (chosen_hash, is_exact) = self.choose_cursor_shape(cursor);
         if let Some(shape_hash) = chosen_hash {
             if let Some(sprite) = self.remote.cursor_shapes.get_mut(&shape_hash) {
                 if sprite.texture.is_none() {
@@ -1194,7 +1254,7 @@ impl AuroraApp {
                         Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
-                    if exact_hash.is_some() {
+                    if is_exact {
                         self.remote.last_cursor_shape_hash = Some(shape_hash);
                     }
                     return;
@@ -1203,6 +1263,70 @@ impl AuroraApp {
         }
         if show_fallback {
             paint_fallback_cursor(ui.painter(), hotspot);
+        }
+    }
+
+    /// Applies OS hardware cursor shape and egui cursor icon after HUD widgets
+    /// have had a chance to set their own hover cursors (e.g. `PointingHand`).
+    fn apply_remote_cursor_icon(
+        &mut self,
+        ctx: &egui::Context,
+        image_rect: Rect,
+        mode: RemoteCursorMode,
+        canvas_hovered: bool,
+    ) {
+        match mode {
+            RemoteCursorMode::NativeHardware => {
+                let applied = if let Some(cursor) = self.remote.cursor {
+                    let (physical_w, physical_h) = self.cursor_physical_size(cursor.monitor_id);
+                    let ppp = ctx.pixels_per_point();
+                    let scale_x = image_rect.width() * ppp / physical_w.max(1.0);
+                    let scale_y = image_rect.height() * ppp / physical_h.max(1.0);
+                    let (chosen_hash, is_exact) = self.choose_cursor_shape(cursor);
+                    if let Some(shape_hash) = chosen_hash {
+                        if let Some(sprite) = self.remote.cursor_shapes.get(&shape_hash) {
+                            let ok = self.native_cursor.set_shape(
+                                shape_hash,
+                                &sprite.rgba,
+                                sprite.width,
+                                sprite.height,
+                                sprite.hotspot_x,
+                                sprite.hotspot_y,
+                                scale_x,
+                                scale_y,
+                            );
+                            if ok && is_exact {
+                                self.remote.last_cursor_shape_hash = Some(shape_hash);
+                            }
+                            ok
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if applied {
+                    self.native_cursor_used_this_frame = true;
+                } else {
+                    self.native_cursor.clear_active();
+                }
+                ctx.set_cursor_icon(egui::CursorIcon::Default);
+            }
+            RemoteCursorMode::LocalTrackedSprite
+            | RemoteCursorMode::HiddenByHost
+            | RemoteCursorMode::BurnedIn => {
+                self.native_cursor.clear_active();
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+            }
+            RemoteCursorMode::PassiveRemote => {
+                self.native_cursor.clear_active();
+                if canvas_hovered {
+                    ctx.set_cursor_icon(egui::CursorIcon::Default);
+                }
+            }
         }
     }
 
@@ -1428,85 +1552,15 @@ impl AuroraApp {
                 }
             }
         }
-        let now = Instant::now();
-        let pointer_moved = match pointer {
-            Some(pos) => self
-                .last_local_pointer_pos
-                .is_none_or(|prev| prev.distance(pos) > 0.5),
-            None => false,
-        };
-        let consumed_warp = if let (Some(pos), Some(target)) = (pointer, self.pending_cursor_warp) {
-            if pos.distance(target) <= 2.5 {
-                self.pending_cursor_warp = None;
-                self.last_local_pointer_pos = Some(pos);
-                true
-            } else {
-                if pointer_moved {
-                    self.pending_cursor_warp = None;
-                }
-                false
-            }
-        } else {
-            false
-        };
-        if !consumed_warp && pointer_moved {
-            self.last_local_pointer_pos = pointer;
-            self.last_local_pointer_moved_at = Some(now);
-        }
-        if !consumed_warp {
-            if let Some((x, y)) = hovered {
-                if self.last_pointer_sent != Some((monitor.id, x, y))
-                    && self.try_command(ControllerCommand::PointerMove {
-                        monitor_id: monitor.id,
-                        x,
-                        y,
-                    })
-                {
-                    self.last_pointer_sent = Some((monitor.id, x, y));
-                }
-            }
-        }
-        // 实时纠偏：被控端本机移动鼠标、窗口 ClipCursor 夹持或锁屏切换后，
-        // 若本地隐形指针与远端真实光标位置出现偏差且用户已停手，则将本地
-        // 指针无感对齐回真实位置，避免下次点击/移动或移出画面时跳变。
-        let window_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
-        let in_active_picture = pointer.is_some_and(contains);
-        let any_button_down =
-            self.pressed_mouse.iter().any(|down| *down) || buttons_down.iter().any(|down| *down);
-        if let (Some(local_pos), Some(cursor)) = (pointer, self.remote.cursor) {
-            if cursor.visible
-                && cursor.monitor_id == monitor.id
-                && self.remote.displayed_monitor == Some(monitor.id)
+        if let Some((x, y)) = hovered {
+            if self.last_pointer_sent != Some((monitor.id, x, y))
+                && self.try_command(ControllerCommand::PointerMove {
+                    monitor_id: monitor.id,
+                    x,
+                    y,
+                })
             {
-                if let Some(remote_pos) =
-                    remote_cursor_screen_pos(cursor, Some(monitor), self.remote.size, image_rect)
-                {
-                    let stationary_for = self
-                        .last_local_pointer_moved_at
-                        .map(|at| now.saturating_duration_since(at));
-                    let since_last_warp = self
-                        .last_cursor_warp_at
-                        .map(|at| now.saturating_duration_since(at));
-                    let settle = cursor_sync_settle(self.remote.latency_ms);
-                    if should_sync_local_cursor(
-                        window_focused,
-                        in_active_picture,
-                        any_button_down,
-                        stationary_for,
-                        settle,
-                        since_last_warp,
-                        local_pos,
-                        remote_pos,
-                        image_rect,
-                    ) && warp_local_cursor(self.window_hwnd, ctx.pixels_per_point(), remote_pos)
-                    {
-                        self.pending_cursor_warp = Some(remote_pos);
-                        self.last_cursor_warp_at = Some(now);
-                        self.last_local_pointer_pos = Some(remote_pos);
-                        let (nx, ny) = normalize(remote_pos);
-                        self.last_pointer_sent = Some((monitor.id, nx, ny));
-                    }
-                }
+                self.last_pointer_sent = Some((monitor.id, x, y));
             }
         }
 
@@ -4719,14 +4773,8 @@ impl AuroraApp {
             && pointer_pos.is_some_and(|pos| {
                 image_rect.contains(pos) && !blocked_rects.iter().any(|rect| rect.contains(pos))
             });
-        let hide_local_cursor = should_hide_local_cursor(
-            self.status.is_live(),
-            self.remote.texture.is_some(),
-            in_active_picture,
-            self.remote.secure_desktop,
-            self.remote.secure_interactive,
-        );
-        self.paint_remote_cursor(ui, image_rect, hide_local_cursor);
+        let cursor_mode = self.current_cursor_mode(in_active_picture);
+        self.paint_remote_cursor_layer(ui, image_rect, pointer_pos, cursor_mode);
 
         paint_hud_panel(ui, hud_left);
 
@@ -4866,11 +4914,8 @@ impl AuroraApp {
                 }
             },
         );
-        if hide_local_cursor {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
-        } else if response.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::Default);
-        }
+        let over_hud = pointer_pos.is_some_and(|pos| blocked_rects.iter().any(|rect| rect.contains(pos)));
+        self.apply_remote_cursor_icon(ctx, image_rect, cursor_mode, response.hovered() && !over_hud);
         self.handle_input(ctx, image_rect, &blocked_rects);
     }
 
@@ -5213,19 +5258,9 @@ impl AuroraApp {
             && self.remote.texture.is_some()
             && !ctx.memory(|memory| memory.any_popup_open())
             && pointer_pos.is_some_and(|pos| image_rect.contains(pos));
-        let hide_local_cursor = should_hide_local_cursor(
-            self.status.is_live(),
-            self.remote.texture.is_some(),
-            in_active_picture,
-            self.remote.secure_desktop,
-            self.remote.secure_interactive,
-        );
-        self.paint_remote_cursor(ui, image_rect, hide_local_cursor);
-        if hide_local_cursor {
-            ctx.set_cursor_icon(egui::CursorIcon::None);
-        } else if response.hovered() {
-            ctx.set_cursor_icon(egui::CursorIcon::Default);
-        }
+        let cursor_mode = self.current_cursor_mode(in_active_picture);
+        self.paint_remote_cursor_layer(ui, image_rect, pointer_pos, cursor_mode);
+        self.apply_remote_cursor_icon(ctx, image_rect, cursor_mode, response.hovered());
         self.handle_input(ctx, image_rect, &[]);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -5686,6 +5721,7 @@ impl eframe::App for AuroraApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.native_cursor_used_this_frame = false;
         self.sync_window_state();
         #[cfg(not(target_os = "android"))]
         self.fit_window_to_monitor(ctx);
@@ -5696,9 +5732,11 @@ impl eframe::App for AuroraApp {
         #[cfg(not(target_os = "android"))]
         self.poll_tray_events(ctx);
         if self.quit_requested {
+            self.native_cursor.clear_active();
             return;
         }
         if self.relay_setup_needed {
+            self.native_cursor.clear_active();
             self.show_relay_setup_dialog(ctx);
             return;
         }
@@ -5839,10 +5877,14 @@ impl eframe::App for AuroraApp {
         } else {
             1000
         };
+        if !self.native_cursor_used_this_frame {
+            self.native_cursor.clear_active();
+        }
         ctx.request_repaint_after(Duration::from_millis(refresh_ms));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.native_cursor.clear_cache();
         self.disconnect();
         #[cfg(not(target_os = "android"))]
         self.stop_host();
@@ -6387,43 +6429,46 @@ fn remote_cursor_sprite_rect(
     Rect::from_min_size(top_left, size)
 }
 
-/// 仅在已连接、已有画面且指针位于有效画面区域（非 HUD/黑边/弹窗）时隐藏本地光标。
-fn should_hide_local_cursor(
+/// 远程光标呈现模式：优先使用本地硬件光标（零网络回显延迟）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteCursorMode {
+    /// Windows 系统硬件光标平面 + 远端光标形态同步（零延迟）。
+    NativeHardware,
+    /// 非 Windows 回退：隐藏本地系统光标，在本地实时 `pointer_pos` 处绘制远端形态精灵。
+    LocalTrackedSprite,
+    /// 被控端明确隐藏了光标（`visible == false`），指针在画面内时隐藏。
+    HiddenByHost,
+    /// 画面内已烧录光标（安全桌面交互或被控端 `--record`）：仅隐藏本地光标。
+    BurnedIn,
+    /// 指针在画面外 / HUD / 弹窗上：正常显示本地 UI 光标，并在画面内被动显示远端光标位置。
+    PassiveRemote,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_remote_cursor_mode(
     live: bool,
     has_texture: bool,
     in_active_picture: bool,
     secure_desktop: bool,
     secure_interactive: bool,
-) -> bool {
-    live && has_texture && in_active_picture && (!secure_desktop || secure_interactive)
-}
-
-/// 根据当前链路 RTT 计算等待用户停手后再进行本地光标纠偏的静默阈值。
-fn cursor_sync_settle(latency_ms: Option<u32>) -> Duration {
-    let ms = latency_ms.unwrap_or(50).saturating_mul(2).clamp(80, 250);
-    Duration::from_millis(u64::from(ms))
-}
-
-/// 判断是否应将控制端隐形本地指针实时纠偏到被控端真实光标位置。
-#[allow(clippy::too_many_arguments)]
-fn should_sync_local_cursor(
-    window_focused: bool,
-    in_active_picture: bool,
-    any_button_down: bool,
-    stationary_for: Option<Duration>,
-    settle: Duration,
-    since_last_warp: Option<Duration>,
-    local_pos: egui::Pos2,
-    remote_pos: egui::Pos2,
-    image_rect: Rect,
-) -> bool {
-    window_focused
-        && in_active_picture
-        && !any_button_down
-        && image_rect.contains(remote_pos)
-        && stationary_for.is_some_and(|elapsed| elapsed >= settle)
-        && since_last_warp.is_none_or(|elapsed| elapsed >= Duration::from_millis(120))
-        && local_pos.distance(remote_pos) > 2.5
+    has_remote_cursor_meta: bool,
+    remote_cursor_visible: bool,
+    native_hardware_supported: bool,
+) -> RemoteCursorMode {
+    if !live || !has_texture || !in_active_picture || (secure_desktop && !secure_interactive) {
+        return RemoteCursorMode::PassiveRemote;
+    }
+    if secure_desktop || !has_remote_cursor_meta {
+        return RemoteCursorMode::BurnedIn;
+    }
+    if !remote_cursor_visible {
+        return RemoteCursorMode::HiddenByHost;
+    }
+    if native_hardware_supported {
+        RemoteCursorMode::NativeHardware
+    } else {
+        RemoteCursorMode::LocalTrackedSprite
+    }
 }
 
 /// 当远端光标形态 PNG 尚未到达时在热点处绘制清晰箭头兜底，避免隐藏本地光标后指针消失。
@@ -6442,35 +6487,6 @@ fn paint_fallback_cursor(painter: &egui::Painter, hotspot: egui::Pos2) {
         Color32::WHITE,
         Stroke::new(1.2_f32, Color32::from_rgb(16, 20, 28)),
     ));
-}
-
-#[cfg(windows)]
-fn warp_local_cursor(hwnd: Option<isize>, pixels_per_point: f32, pos: egui::Pos2) -> bool {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
-
-    let Some(hwnd) = hwnd else {
-        return false;
-    };
-    if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
-        return false;
-    }
-    let mut point = POINT {
-        x: (pos.x * pixels_per_point).round() as i32,
-        y: (pos.y * pixels_per_point).round() as i32,
-    };
-    unsafe {
-        if ClientToScreen(hwnd as *mut core::ffi::c_void, &mut point) == 0 {
-            return false;
-        }
-        SetCursorPos(point.x, point.y) != 0
-    }
-}
-
-#[cfg(not(windows))]
-fn warp_local_cursor(_hwnd: Option<isize>, _pixels_per_point: f32, _pos: egui::Pos2) -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -6644,177 +6660,146 @@ mod tests {
     }
 
     #[test]
-    fn hide_local_cursor_only_inside_active_live_picture() {
-        assert!(should_hide_local_cursor(true, true, true, false, false));
-        assert!(should_hide_local_cursor(true, true, true, true, true));
-        assert!(!should_hide_local_cursor(false, true, true, false, false));
-        assert!(!should_hide_local_cursor(true, false, true, false, false));
-        assert!(!should_hide_local_cursor(true, true, false, false, false));
-        assert!(!should_hide_local_cursor(true, true, true, true, false));
+    fn remote_cursor_mode_covers_all_states() {
+        // Windows 正常远控画面内：本地硬件光标 + 形态同步（保持 CursorIcon::Default）。
+        assert_eq!(
+            resolve_remote_cursor_mode(true, true, true, false, false, true, true, true),
+            RemoteCursorMode::NativeHardware
+        );
+        // 非 Windows 正常远控画面内：本地实时精灵（隐藏系统光标）。
+        assert_eq!(
+            resolve_remote_cursor_mode(true, true, true, false, false, true, true, false),
+            RemoteCursorMode::LocalTrackedSprite
+        );
+        // 被控端隐藏光标时（如全屏游戏/视频）。
+        assert_eq!(
+            resolve_remote_cursor_mode(true, true, true, false, false, true, false, true),
+            RemoteCursorMode::HiddenByHost
+        );
+        // 烧录光标路径（安全桌面交互或无光标元数据，如 --record）。
+        assert_eq!(
+            resolve_remote_cursor_mode(true, true, true, true, true, true, true, true),
+            RemoteCursorMode::BurnedIn
+        );
+        assert_eq!(
+            resolve_remote_cursor_mode(true, true, true, false, false, false, true, true),
+            RemoteCursorMode::BurnedIn
+        );
+        // 画面外 / 断连 / 无纹理 / 不可交互安全桌面：被动远端模式，保留正常 UI 光标。
+        assert_eq!(
+            resolve_remote_cursor_mode(false, true, true, false, false, true, true, true),
+            RemoteCursorMode::PassiveRemote
+        );
+        assert_eq!(
+            resolve_remote_cursor_mode(true, false, true, false, false, true, true, true),
+            RemoteCursorMode::PassiveRemote
+        );
+        assert_eq!(
+            resolve_remote_cursor_mode(true, true, false, false, false, true, true, true),
+            RemoteCursorMode::PassiveRemote
+        );
+        assert_eq!(
+            resolve_remote_cursor_mode(true, true, true, true, false, true, true, true),
+            RemoteCursorMode::PassiveRemote
+        );
     }
 
     #[test]
-    fn remote_canvas_hides_local_cursor_inside_active_picture() {
+    fn remote_canvas_keeps_os_cursor_in_native_mode_and_hides_in_fallback_mode() {
         let ctx = egui::Context::default();
         let texture = ctx.load_texture(
             "test-remote",
             egui::ColorImage::example(),
             egui::TextureOptions::LINEAR,
         );
-        let run_frame = |pos: Option<egui::Pos2>| -> (egui::CursorIcon, Rect, Rect) {
-            let mut input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    egui::pos2(0.0, 0.0),
-                    Vec2::new(800.0, 600.0),
-                )),
-                ..Default::default()
-            };
-            if let Some(pos) = pos {
-                input.events.push(egui::Event::PointerMoved(pos));
-            }
-            let mut image_rect = Rect::NOTHING;
-            let mut blocked = Rect::NOTHING;
-            let output = ctx.run(input, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ctx, |ui| {
-                        let (canvas, response) =
-                            ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-                        image_rect =
-                            Rect::from_center_size(canvas.center(), Vec2::new(600.0, 400.0));
-                        blocked = Rect::from_min_size(
-                            image_rect.left_top() + Vec2::new(10.0, 10.0),
-                            Vec2::new(120.0, 40.0),
-                        );
-                        ui.painter().image(
-                            texture.id(),
-                            image_rect,
-                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                        let pointer_pos = ctx.input(|input| {
-                            input
-                                .pointer
-                                .hover_pos()
-                                .or_else(|| input.pointer.interact_pos())
-                        });
-                        let in_active_picture = (response.hovered() || response.dragged())
-                            && !ctx.memory(|memory| memory.any_popup_open())
-                            && pointer_pos.is_some_and(|p| {
-                                image_rect.contains(p) && !blocked.contains(p)
+        let run_frame =
+            |pos: Option<egui::Pos2>, native_supported: bool| -> (egui::CursorIcon, Rect, Rect) {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        Vec2::new(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                if let Some(pos) = pos {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                }
+                let mut image_rect = Rect::NOTHING;
+                let mut blocked = Rect::NOTHING;
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let (canvas, response) =
+                                ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+                            image_rect =
+                                Rect::from_center_size(canvas.center(), Vec2::new(600.0, 400.0));
+                            blocked = Rect::from_min_size(
+                                image_rect.left_top() + Vec2::new(10.0, 10.0),
+                                Vec2::new(120.0, 40.0),
+                            );
+                            ui.painter().image(
+                                texture.id(),
+                                image_rect,
+                                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            let pointer_pos = ctx.input(|input| {
+                                input
+                                    .pointer
+                                    .hover_pos()
+                                    .or_else(|| input.pointer.interact_pos())
                             });
-                        let hide_local_cursor =
-                            should_hide_local_cursor(true, true, in_active_picture, false, false);
-                        if hide_local_cursor {
-                            ctx.set_cursor_icon(egui::CursorIcon::None);
-                        } else if response.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::Default);
-                        }
-                    });
-            });
-            (output.platform_output.cursor_icon, image_rect, blocked)
-        };
+                            let in_active_picture = (response.hovered() || response.dragged())
+                                && !ctx.memory(|memory| memory.any_popup_open())
+                                && pointer_pos.is_some_and(|p| {
+                                    image_rect.contains(p) && !blocked.contains(p)
+                                });
+                            let mode = resolve_remote_cursor_mode(
+                                true,
+                                true,
+                                in_active_picture,
+                                false,
+                                false,
+                                true,
+                                true,
+                                native_supported,
+                            );
+                            match mode {
+                                RemoteCursorMode::NativeHardware => {
+                                    ctx.set_cursor_icon(egui::CursorIcon::Default);
+                                }
+                                RemoteCursorMode::LocalTrackedSprite
+                                | RemoteCursorMode::HiddenByHost
+                                | RemoteCursorMode::BurnedIn => {
+                                    ctx.set_cursor_icon(egui::CursorIcon::None);
+                                }
+                                RemoteCursorMode::PassiveRemote => {
+                                    if response.hovered()
+                                        && !pointer_pos.is_some_and(|p| blocked.contains(p))
+                                    {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Default);
+                                    }
+                                }
+                            }
+                        });
+                });
+                (output.platform_output.cursor_icon, image_rect, blocked)
+            };
 
-        let (_, image_rect, blocked) = run_frame(None);
-        let (inside_icon, _, _) = run_frame(Some(image_rect.center()));
-        assert_eq!(inside_icon, egui::CursorIcon::None);
+        let (_, image_rect, blocked) = run_frame(None, false);
+        let (inside_fallback, _, _) = run_frame(Some(image_rect.center()), false);
+        assert_eq!(inside_fallback, egui::CursorIcon::None);
 
-        let (blocked_icon, _, _) = run_frame(Some(blocked.center()));
+        let (inside_native, _, _) = run_frame(Some(image_rect.center()), true);
+        assert_eq!(inside_native, egui::CursorIcon::Default);
+
+        let (blocked_icon, _, _) = run_frame(Some(blocked.center()), false);
         assert_eq!(blocked_icon, egui::CursorIcon::Default);
 
         let outside = egui::pos2(10.0, 10.0);
         assert!(!image_rect.contains(outside));
-        let (outside_icon, _, _) = run_frame(Some(outside));
+        let (outside_icon, _, _) = run_frame(Some(outside), false);
         assert_eq!(outside_icon, egui::CursorIcon::Default);
-    }
-
-    #[test]
-    fn cursor_sync_respects_settle_throttle_focus_and_buttons() {
-        let image_rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1000.0, 600.0));
-        let local = egui::pos2(200.0, 200.0);
-        let remote = egui::pos2(220.0, 200.0);
-        let settle = cursor_sync_settle(Some(40));
-        assert_eq!(settle, Duration::from_millis(80));
-        assert_eq!(cursor_sync_settle(Some(200)), Duration::from_millis(250));
-
-        // 正常静止超阈值且偏差大于 2.5px 时应纠偏。
-        assert!(should_sync_local_cursor(
-            true,
-            true,
-            false,
-            Some(Duration::from_millis(120)),
-            settle,
-            None,
-            local,
-            remote,
-            image_rect,
-        ));
-        // 正在移动 / 失焦 / 按键拖动 / 节流期内 / 偏差过小 / 远端坐标越界都不纠偏。
-        assert!(!should_sync_local_cursor(
-            true,
-            true,
-            false,
-            Some(Duration::from_millis(30)),
-            settle,
-            None,
-            local,
-            remote,
-            image_rect,
-        ));
-        assert!(!should_sync_local_cursor(
-            false,
-            true,
-            false,
-            Some(Duration::from_millis(200)),
-            settle,
-            None,
-            local,
-            remote,
-            image_rect,
-        ));
-        assert!(!should_sync_local_cursor(
-            true,
-            true,
-            true,
-            Some(Duration::from_millis(200)),
-            settle,
-            None,
-            local,
-            remote,
-            image_rect,
-        ));
-        assert!(!should_sync_local_cursor(
-            true,
-            true,
-            false,
-            Some(Duration::from_millis(200)),
-            settle,
-            Some(Duration::from_millis(50)),
-            local,
-            remote,
-            image_rect,
-        ));
-        assert!(!should_sync_local_cursor(
-            true,
-            true,
-            false,
-            Some(Duration::from_millis(200)),
-            settle,
-            None,
-            local,
-            egui::pos2(201.5, 200.5),
-            image_rect,
-        ));
-        assert!(!should_sync_local_cursor(
-            true,
-            true,
-            false,
-            Some(Duration::from_millis(200)),
-            settle,
-            None,
-            local,
-            egui::pos2(1200.0, 200.0),
-            image_rect,
-        ));
     }
 }

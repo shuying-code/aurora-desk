@@ -26,7 +26,7 @@ use std::{
 const UAC_CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One input event forwarded from the non-elevated host to the elevated helper.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) enum AdminEvent {
     Pointer {
         x: i32,
@@ -53,19 +53,19 @@ enum State {
     /// The helper was launched; waiting for it to connect back and
     /// authenticate. Events keep being applied locally until then.
     Pending {
-        sender: mpsc::Sender<String>,
+        sender: mpsc::Sender<AdminEvent>,
         ready: Arc<AtomicBool>,
         alive: Arc<AtomicBool>,
     },
     /// Helper connected and authenticated; relay everything to it.
-    Ready { sender: mpsc::Sender<String> },
+    Ready { sender: mpsc::Sender<AdminEvent> },
     /// Elevation was declined or the helper died; inject locally forever.
     Disabled,
 }
 
 enum ForwardAction {
     Wait,
-    Send(mpsc::Sender<String>),
+    Send(mpsc::Sender<AdminEvent>),
     Disabled,
 }
 
@@ -109,9 +109,6 @@ impl AdminBridge {
     /// Returns `true` when the event was consumed by the helper; the caller
     /// falls back to local injection on `false`.
     pub(crate) fn forward(&self, event: &AdminEvent) -> bool {
-        let Ok(line) = serde_json::to_string(event) else {
-            return false;
-        };
         let action = {
             let mut state = self.state.lock();
             match &*state {
@@ -143,7 +140,7 @@ impl AdminBridge {
         match action {
             ForwardAction::Wait | ForwardAction::Disabled => false,
             ForwardAction::Send(sender) => {
-                if sender.send(line).is_ok() {
+                if sender.send(event.clone()).is_ok() {
                     return true;
                 }
                 log::warn!("管理员输入助手已退出，恢复本进程直接注入");
@@ -156,12 +153,12 @@ impl AdminBridge {
     /// Binds the loopback listener, launches the elevated helper and spawns
     /// the relay writer thread. Returns the event queue plus the handshake
     /// flags shared with the writer thread.
-    fn start() -> Option<(mpsc::Sender<String>, Arc<AtomicBool>, Arc<AtomicBool>)> {
+    fn start() -> Option<(mpsc::Sender<AdminEvent>, Arc<AtomicBool>, Arc<AtomicBool>)> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
         let port = listener.local_addr().ok()?.port();
         let token = format!("{:032x}", rand::random::<u128>());
         let user_sid = crate::secure::current_user_sid().ok();
-        let (sender, receiver) = mpsc::channel::<String>();
+        let (sender, receiver) = mpsc::channel::<AdminEvent>();
         let ready = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let (ready_clone, alive_clone) = (ready.clone(), alive.clone());
@@ -230,18 +227,40 @@ impl Drop for AliveGuard {
     }
 }
 
+/// Coalesces consecutive queued `AdminEvent::Pointer` events into the latest
+/// pointer position while keeping any subsequent non-pointer event (`Button`,
+/// `Wheel`, `Key`) buffered for the next turn so ordering stays exact.
+fn coalesce_pointer(
+    first: AdminEvent,
+    mut next: impl FnMut() -> Option<AdminEvent>,
+) -> (AdminEvent, Option<AdminEvent>) {
+    if !matches!(first, AdminEvent::Pointer { .. }) {
+        return (first, None);
+    }
+    let mut latest = first;
+    while let Some(candidate) = next() {
+        if matches!(candidate, AdminEvent::Pointer { .. }) {
+            latest = candidate;
+        } else {
+            return (latest, Some(candidate));
+        }
+    }
+    (latest, None)
+}
+
 /// Accepts the elevated helper's connection, authenticates its token, then
 /// streams every queued event to it until the channel closes.
 fn relay_writer(
     listener: TcpListener,
     token: String,
-    receiver: mpsc::Receiver<String>,
+    receiver: mpsc::Receiver<AdminEvent>,
     ready: Arc<AtomicBool>,
 ) {
     let Some(mut stream) = accept_with_timeout(&listener, UAC_CONSENT_TIMEOUT) else {
         log::warn!("等待管理员输入助手连接超时");
         return;
     };
+    let _ = stream.set_nodelay(true);
     let mut reader = match stream.try_clone() {
         Ok(clone) => BufReader::new(clone),
         Err(_) => return,
@@ -259,8 +278,22 @@ fn relay_writer(
     }
     ready.store(true, Ordering::Release);
     log::info!("管理员输入助手已就绪，键鼠事件改由提权进程注入");
-    while let Ok(line) = receiver.recv() {
-        if stream.write_all(line.as_bytes()).is_err() || stream.write_all(b"\n").is_err() {
+    let mut buffered: Option<AdminEvent> = None;
+    loop {
+        let first = match buffered.take() {
+            Some(event) => event,
+            None => match receiver.recv() {
+                Ok(event) => event,
+                Err(_) => break,
+            },
+        };
+        let (event, pending) = coalesce_pointer(first, || receiver.try_recv().ok());
+        buffered = pending;
+        let Ok(mut payload) = serde_json::to_string(&event) else {
+            continue;
+        };
+        payload.push('\n');
+        if stream.write_all(payload.as_bytes()).is_err() {
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
@@ -303,6 +336,7 @@ pub fn run_input_helper(port: u16, token: &str, user_sid: Option<&str>) -> Resul
     }
     let stream =
         TcpStream::connect(("127.0.0.1", port)).context("无法连接主进程的管理员输入通道")?;
+    let _ = stream.set_nodelay(true);
     let mut stream = BufReader::new(stream);
     stream
         .get_mut()
@@ -357,6 +391,33 @@ fn apply(injector: &mut crate::input::InputInjector, event: AdminEvent) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesce_pointer_keeps_latest_move_and_preserves_button_order() {
+        let mut queue = std::collections::VecDeque::from([
+            AdminEvent::Pointer { x: 2, y: 2 },
+            AdminEvent::Pointer { x: 3, y: 3 },
+            AdminEvent::Button {
+                button: MouseButton::Left,
+                action: MouseEventKind::Down,
+            },
+            AdminEvent::Pointer { x: 4, y: 4 },
+        ]);
+        let (event, buffered) = coalesce_pointer(
+            AdminEvent::Pointer { x: 1, y: 1 },
+            || queue.pop_front(),
+        );
+        assert_eq!(event, AdminEvent::Pointer { x: 3, y: 3 });
+        assert_eq!(
+            buffered,
+            Some(AdminEvent::Button {
+                button: MouseButton::Left,
+                action: MouseEventKind::Down,
+            })
+        );
+        // Remaining pointer after button stays queued untouched.
+        assert_eq!(queue.len(), 1);
+    }
 
     #[test]
     fn admin_events_roundtrip_through_json() {

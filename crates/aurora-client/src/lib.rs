@@ -5,6 +5,7 @@ pub mod background;
 pub mod input;
 #[cfg(not(target_os = "android"))]
 pub mod logging;
+pub(crate) mod native_cursor;
 pub mod session;
 pub mod settings;
 pub mod theme;

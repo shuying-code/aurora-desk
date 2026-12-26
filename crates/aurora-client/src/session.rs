@@ -30,7 +30,7 @@ use crate::transport::{connect_relay_with_preference, join_room, RelayWire};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const COMMAND_QUEUE: usize = 64;
-const EVENT_QUEUE: usize = 32;
+const EVENT_QUEUE: usize = 128;
 const FRAME_EVENT_QUEUE: usize = 3;
 const FRAME_DECODE_QUEUE: usize = 3;
 const RECONNECT_BASE: Duration = Duration::from_secs(1);
@@ -353,6 +353,7 @@ pub struct ControllerSession {
 
 pub struct ControllerEvents {
     control: mpsc::Receiver<ControllerEvent>,
+    cursor: aurora_net::latest::Receiver<CursorState>,
     frames: mpsc::Receiver<RemoteFrame>,
 }
 
@@ -361,6 +362,7 @@ impl ControllerEvents {
         tokio::select! {
             biased;
             Some(event) = self.control.recv() => Some(event),
+            Some(cursor) = self.cursor.recv() => Some(ControllerEvent::Cursor(cursor)),
             Some(frame) = self.frames.recv() => Some(ControllerEvent::Frame(frame)),
             else => None,
         }
@@ -369,10 +371,13 @@ impl ControllerEvents {
     pub fn try_recv(&mut self) -> Result<ControllerEvent, mpsc::error::TryRecvError> {
         match self.control.try_recv() {
             Ok(event) => Ok(event),
-            Err(control_state) => match self.frames.try_recv() {
-                Ok(frame) => Ok(ControllerEvent::Frame(frame)),
-                Err(mpsc::error::TryRecvError::Empty) => Err(mpsc::error::TryRecvError::Empty),
-                Err(mpsc::error::TryRecvError::Disconnected) => Err(control_state),
+            Err(control_state) => match self.cursor.try_recv() {
+                Ok(cursor) => Ok(ControllerEvent::Cursor(cursor)),
+                Err(_) => match self.frames.try_recv() {
+                    Ok(frame) => Ok(ControllerEvent::Frame(frame)),
+                    Err(mpsc::error::TryRecvError::Empty) => Err(mpsc::error::TryRecvError::Empty),
+                    Err(mpsc::error::TryRecvError::Disconnected) => Err(control_state),
+                },
             },
         }
     }
@@ -396,18 +401,20 @@ impl ControllerSession {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_QUEUE);
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
+        let (cursor_tx, cursor_rx) = aurora_net::latest::channel();
         let (frame_tx, frame_rx) = mpsc::channel(FRAME_EVENT_QUEUE);
         let output = FrameOutput {
             tx: frame_tx,
             repaint: Arc::new(repaint),
         };
         let task = runtime.spawn(async move {
-            run_controller(config, cmd_rx, event_tx, output).await;
+            run_controller(config, cmd_rx, event_tx, cursor_tx, output).await;
         });
         Self {
             commands: cmd_tx,
             events: ControllerEvents {
                 control: event_rx,
+                cursor: cursor_rx,
                 frames: frame_rx,
             },
             task,
@@ -491,6 +498,7 @@ async fn run_controller(
     mut config: ControllerConfig,
     mut commands: mpsc::Receiver<ControllerCommand>,
     events: mpsc::Sender<ControllerEvent>,
+    cursor_tx: aurora_net::latest::Sender<CursorState>,
     frames: FrameOutput,
 ) {
     let mut reconnect = ReconnectState::default();
@@ -498,8 +506,16 @@ async fn run_controller(
         if reconnect.attempt == 0 {
             emit_status(&events, ControllerStatus::Connecting);
         }
-        let reason =
-            match connect_once(&config, &mut commands, &events, &frames, &mut reconnect).await {
+        let reason = match connect_once(
+            &config,
+            &mut commands,
+            &events,
+            &cursor_tx,
+            &frames,
+            &mut reconnect,
+        )
+        .await
+        {
                 Ok(()) => {
                     emit_status(&events, ControllerStatus::Stopped("远程会话已结束".into()));
                     return;
@@ -575,6 +591,7 @@ async fn connect_once(
     config: &ControllerConfig,
     commands: &mut mpsc::Receiver<ControllerCommand>,
     events: &mpsc::Sender<ControllerEvent>,
+    cursor_tx: &aurora_net::latest::Sender<CursorState>,
     frames: &FrameOutput,
     reconnect: &mut ReconnectState,
 ) -> Result<(), Failure> {
@@ -657,8 +674,8 @@ async fn connect_once(
         .map_err(|_| Failure::Stopped)?;
 
     match connected_loop(
-        config, session, &mut wire, commands, events, frames, p2p_server, &code, route, endpoint,
-        session_id, ffmpeg,
+        config, session, &mut wire, commands, events, cursor_tx, frames, p2p_server, &code, route,
+        endpoint, session_id, ffmpeg,
     )
     .await
     {
@@ -980,6 +997,7 @@ async fn connected_loop(
     wire: &mut RelayWire,
     commands: &mut mpsc::Receiver<ControllerCommand>,
     events: &mpsc::Sender<ControllerEvent>,
+    cursor_tx: &aurora_net::latest::Sender<CursorState>,
     frames: &FrameOutput,
     p2p_server: Option<SocketAddr>,
     code: &str,
@@ -1114,6 +1132,7 @@ async fn connected_loop(
             return Err(Failure::Network("中继连接已中断".into()));
         }
         tokio::select! {
+            biased;
             fallback = &mut fallback_rx, if fallback_pending => {
                 fallback_pending = false;
                 if fallback.is_ok() {
@@ -1443,14 +1462,14 @@ async fn connected_loop(
                         visible,
                         hash,
                     } => {
-                        if events
-                            .try_send(ControllerEvent::Cursor(CursorState {
+                        if cursor_tx
+                            .replace(CursorState {
                                 monitor_id,
                                 x,
                                 y,
                                 visible,
                                 hash,
-                            }))
+                            })
                             .is_ok()
                         {
                             (frames.repaint)();
@@ -1939,7 +1958,7 @@ async fn connected_loop(
                         }
                     }
                     Some(P2pClientEvent::Cursor(cursor)) => {
-                        if events.try_send(ControllerEvent::Cursor(cursor)).is_ok() {
+                        if cursor_tx.replace(cursor).is_ok() {
                             (frames.repaint)();
                         }
                     }
@@ -2667,9 +2686,12 @@ mod tests {
     async fn controller_events_preserve_every_queued_frame_in_order() {
         let (control_tx, control_rx) = mpsc::channel(1);
         drop(control_tx);
+        let (cursor_tx, cursor_rx) = aurora_net::latest::channel();
+        drop(cursor_tx);
         let (frame_tx, frame_rx) = mpsc::channel(FRAME_EVENT_QUEUE);
         let mut events = ControllerEvents {
             control: control_rx,
+            cursor: cursor_rx,
             frames: frame_rx,
         };
 
@@ -2684,6 +2706,53 @@ mod tests {
             assert_eq!(frame.seq, seq);
         }
         assert!(events.recv().await.is_none());
+    }
+
+    #[test]
+    fn cursor_updates_coalesce_without_filling_control_event_queue() {
+        let (control_tx, control_rx) = mpsc::channel(4);
+        let (cursor_tx, cursor_rx) = aurora_net::latest::channel();
+        let (_frame_tx, frame_rx) = mpsc::channel(FRAME_EVENT_QUEUE);
+        let mut events = ControllerEvents {
+            control: control_rx,
+            cursor: cursor_rx,
+            frames: frame_rx,
+        };
+
+        for i in 0..500_i32 {
+            assert!(cursor_tx
+                .replace(CursorState {
+                    monitor_id: 1,
+                    x: i,
+                    y: i * 2,
+                    visible: true,
+                    hash: 42,
+                })
+                .is_ok());
+        }
+        control_tx
+            .try_send(ControllerEvent::CursorShape(CursorShapeInfo {
+                hash: 42,
+                width: 16,
+                height: 16,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                png: vec![1, 2, 3],
+            }))
+            .expect("control queue must remain unaffected by cursor bursts");
+
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ControllerEvent::CursorShape(shape)) if shape.hash == 42
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ControllerEvent::Cursor(cursor)) if cursor.x == 499 && cursor.y == 998
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]
