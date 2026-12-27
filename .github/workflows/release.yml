@@ -100,7 +100,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Rebuild WASM core for relay embedding
@@ -130,11 +130,11 @@ jobs:
             Copy-Item -Recurse docs "$dir/docs"
             Compress-Archive -Path "$dir/*" -DestinationPath "dist/$($pkg.Name).zip" -Force
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-server-windows
           path: dist/aurora-server-windows-x64.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-client-windows
           path: dist/aurora-client-windows-x64.zip
@@ -146,7 +146,7 @@ jobs:
     timeout-minutes: 45
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -176,12 +176,12 @@ jobs:
             Copy-Item -Recurse docs "$dir/docs"
             Compress-Archive -Path "$dir/*" -DestinationPath "dist/$($pkg.Name).zip" -Force
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-server-windows-arm64
           path: dist/aurora-server-windows-arm64.zip
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-client-windows-arm64
           path: dist/aurora-client-windows-arm64.zip
@@ -195,7 +195,7 @@ jobs:
     timeout-minutes: 60
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -256,12 +256,12 @@ jobs:
           cp -R docs "$client/docs"
           tar -czf dist/aurora-server-macos-universal.tar.gz -C dist aurora-server-macos-universal
           tar -czf dist/aurora-client-macos-universal.tar.gz -C dist aurora-client-macos-universal
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-server-macos
           path: dist/aurora-server-macos-universal.tar.gz
           if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-client-macos
           path: dist/aurora-client-macos-universal.tar.gz
@@ -271,16 +271,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build and package (amd64, client / server split)
         run: bash scripts/ci-build-linux.sh linux-x64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-server-linux-x64
           path: dist/aurora-server-linux-x64.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-client-linux-x64
           path: dist/aurora-client-linux-x64.tar.gz
@@ -292,7 +292,7 @@ jobs:
     timeout-minutes: 30
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -317,7 +317,7 @@ jobs:
           cp README.md "dist/$pkg/"
           cp -R docs "dist/$pkg/docs"
           tar -czf "dist/$pkg.tar.gz" -C dist "$pkg"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-server-linux-x64-musl
           path: dist/aurora-server-linux-x64-musl.tar.gz
@@ -330,14 +330,14 @@ jobs:
     timeout-minutes: 30
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
       - name: Build and package (arm64, server-only cross-compile)
         run: bash scripts/ci-cross-build-linux.sh aarch64-unknown-linux-gnu aurora-server-linux-arm64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-server-linux-arm64
           path: dist/aurora-server-linux-arm64.tar.gz
@@ -350,14 +350,16 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
           sudo dpkg --add-architecture arm64
-          # Ubuntu 24.04 默认源仅提供 amd64/i386，arm64 包需从 ports.ubuntu.com 拉取。
+          # Ubuntu 26.04 (resolute) 默认启用 amd64v3 变体，直接写 Architectures: amd64
+          # 会丢掉 amd64v3 并触发宿主机包大面积降级（exit 100）。改用 Architectures-Remove: arm64
+          # 仅排除 arm64，arm64 包统一从 ports.ubuntu.com 拉取。
           if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-            if ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
-              sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+            if ! grep -q '^Architectures-Remove:.*arm64' /etc/apt/sources.list.d/ubuntu.sources; then
+              sudo sed -i '/^Types:/a Architectures-Remove: arm64' /etc/apt/sources.list.d/ubuntu.sources
             fi
           fi
           if [ -f /etc/apt/sources.list ]; then
-            sudo sed -i 's/^deb http/deb [arch=amd64] http/' /etc/apt/sources.list
+            sudo sed -i 's/^deb http/deb [arch-=arm64] http/' /etc/apt/sources.list
           fi
           sudo tee /etc/apt/sources.list.d/ubuntu-ports.sources >/dev/null <<EOF
           Types: deb
@@ -368,24 +370,25 @@ jobs:
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           EOF
           sudo apt-get update || true
-          sudo apt-get install -y --no-install-recommends clang libclang-dev \
+          sudo apt-get install -y --allow-downgrades --no-install-recommends clang libclang-dev \
             g++-aarch64-linux-gnu \
             libglib2.0-dev:arm64 \
             libx11-dev:arm64 libxcb1-dev:arm64 libxrandr-dev:arm64 \
             libxkbcommon-dev:arm64 libxdo-dev:arm64 libgtk-3-dev:arm64 \
-            libpipewire-0.3-dev:arm64 libdbus-1-dev:arm64 libgbm-dev:arm64 \
+            libpipewire-0.3-dev:arm64 libdbus-1-dev:arm64 libgbm-dev:arm64 libdrm-dev:arm64 \
             libgl1-mesa-dev:arm64 libegl1-mesa-dev:arm64 libgles2-mesa-dev:arm64 \
             libxi-dev:arm64 libxcursor-dev:arm64 libxinerama-dev:arm64 \
             libwayland-dev:arm64 libatk1.0-dev:arm64 libpango1.0-dev:arm64 \
             libcairo2-dev:arm64 libgdk-pixbuf-2.0-dev:arm64
           PKG_CONFIG_LIBDIR="/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig" \
-            pkg-config --modversion glib-2.0 gobject-2.0 gtk+-3.0 libpipewire-0.3
+            pkg-config --modversion glib-2.0 gobject-2.0 gio-2.0 gdk-3.0 gtk+-3.0 libpipewire-0.3 libspa-0.2
       - name: Build client binaries (arm64, experimental)
         continue-on-error: true
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           PKG_CONFIG_ALLOW_CROSS: "1"
           PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
           PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig
@@ -413,7 +416,7 @@ jobs:
           cp README.md "dist/$pkg/"
           cp -R docs "dist/$pkg/docs"
           tar -czf "dist/$pkg.tar.gz" -C dist "$pkg"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: aurora-client-linux-arm64
@@ -426,14 +429,14 @@ jobs:
     timeout-minutes: 30
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: "true"
       - name: Build and package (armv7, server-only cross-compile)
         run: bash scripts/ci-cross-build-linux.sh armv7-unknown-linux-gnueabihf aurora-server-linux-armv7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-server-linux-armv7
           path: dist/aurora-server-linux-armv7.tar.gz
@@ -445,14 +448,16 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
           sudo dpkg --add-architecture armhf
-          # Ubuntu 24.04 默认源仅提供 amd64/i386，armhf 包需从 ports.ubuntu.com 拉取。
+          # Ubuntu 26.04 (resolute) 默认启用 amd64v3 变体，直接写 Architectures: amd64
+          # 会丢掉 amd64v3 并触发宿主机包大面积降级（exit 100）。改用 Architectures-Remove: armhf
+          # 仅排除 armhf，armhf 包统一从 ports.ubuntu.com 拉取。
           if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
-            if ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
-              sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+            if ! grep -q '^Architectures-Remove:.*armhf' /etc/apt/sources.list.d/ubuntu.sources; then
+              sudo sed -i '/^Types:/a Architectures-Remove: armhf' /etc/apt/sources.list.d/ubuntu.sources
             fi
           fi
           if [ -f /etc/apt/sources.list ]; then
-            sudo sed -i 's/^deb http/deb [arch=amd64] http/' /etc/apt/sources.list
+            sudo sed -i 's/^deb http/deb [arch-=armhf] http/' /etc/apt/sources.list
           fi
           sudo tee /etc/apt/sources.list.d/ubuntu-ports.sources >/dev/null <<EOF
           Types: deb
@@ -463,24 +468,25 @@ jobs:
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           EOF
           sudo apt-get update || true
-          sudo apt-get install -y --no-install-recommends clang libclang-dev \
+          sudo apt-get install -y --allow-downgrades --no-install-recommends clang libclang-dev \
             g++-arm-linux-gnueabihf \
             libglib2.0-dev:armhf \
             libx11-dev:armhf libxcb1-dev:armhf libxrandr-dev:armhf \
             libxkbcommon-dev:armhf libxdo-dev:armhf libgtk-3-dev:armhf \
-            libpipewire-0.3-dev:armhf libdbus-1-dev:armhf libgbm-dev:armhf \
+            libpipewire-0.3-dev:armhf libdbus-1-dev:armhf libgbm-dev:armhf libdrm-dev:armhf \
             libgl1-mesa-dev:armhf libegl1-mesa-dev:armhf libgles2-mesa-dev:armhf \
             libxi-dev:armhf libxcursor-dev:armhf libxinerama-dev:armhf \
             libwayland-dev:armhf libatk1.0-dev:armhf libpango1.0-dev:armhf \
             libcairo2-dev:armhf libgdk-pixbuf-2.0-dev:armhf
           PKG_CONFIG_LIBDIR="/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig" \
-            pkg-config --modversion glib-2.0 gobject-2.0 gtk+-3.0 libpipewire-0.3
+            pkg-config --modversion glib-2.0 gobject-2.0 gio-2.0 gdk-3.0 gtk+-3.0 libpipewire-0.3 libspa-0.2
       - name: Build client binaries (armv7, experimental)
         continue-on-error: true
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
           CXX_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-g++
+          AR_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-ar
           PKG_CONFIG_ALLOW_CROSS: "1"
           PKG_CONFIG_LIBDIR: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
           PKG_CONFIG_PATH: /usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
@@ -508,7 +514,7 @@ jobs:
           cp README.md "dist/$pkg/"
           cp -R docs "dist/$pkg/docs"
           tar -czf "dist/$pkg.tar.gz" -C dist "$pkg"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         continue-on-error: true
         with:
           name: aurora-client-linux-armv7
@@ -525,8 +531,8 @@ jobs:
       ANDROID_API_LEVEL: "34"
       ANDROID_BUILD_TOOLS_VERSION: "34.0.0"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -535,7 +541,7 @@ jobs:
           targets: aarch64-linux-android,armv7-linux-androideabi
       - uses: Swatinem/rust-cache@v2
       - name: Install Android SDK, build tools and NDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: "platforms;android-34 build-tools;34.0.0 ndk;26.1.10909125"
       - name: Configure NDK toolchain
@@ -615,7 +621,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum dist/android/*.apk > dist/android/SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-android
           path: dist/android
@@ -624,7 +630,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -638,7 +644,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           (cd crates/aurora-relay && zip -qr ../../dist/aurora-web-mobile.zip assets)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-web
           path: dist/aurora-web-mobile.zip
@@ -655,14 +661,14 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Download relay binaries (x64)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: aurora-server-linux-x64
           path: linux-x64
       - name: Download relay binaries (arm64)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: aurora-server-linux-arm64
           path: linux-arm64
@@ -679,25 +685,25 @@ jobs:
             -C docker/bins/arm64 \
             aurora-server-linux-arm64/aurora-relay
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
       - name: Log in to ghcr.io
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}/aurora-relay
           tags: |
             type=raw,value=${{ needs.version.outputs.tag }}
             type=raw,value=latest
       - name: Build and push multi-arch image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile.release
@@ -708,14 +714,14 @@ jobs:
       - name: Export OCI archive for release
         # buildx 不允许 `push` 与 `outputs` 同时使用；第二步复用第一步的构建缓存，
         # 仅为发布归档导出 OCI 镜像，不重复推送。
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: false
           outputs: type=oci,dest=${{ github.workspace }}/aurora-relay-image.tar
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aurora-docker
           path: aurora-relay-image.tar
@@ -748,7 +754,7 @@ jobs:
         if: needs.macos.result != 'success'
         run: |
           echo "::warning::macOS 构建未成功（状态: ${{ needs.macos.result }}），本次 Release 暂不含 macOS 产物"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: assets
           merge-multiple: true
@@ -757,7 +763,7 @@ jobs:
         run: |
           cd assets
           find . -type f ! -path '*/SHA256SUMS.txt' | sort | xargs sha256sum > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           name: ${{ needs.version.outputs.tag }}
