@@ -5,4 +5,4 @@
 dist/
 work/
 *.jks
-
+.idea/

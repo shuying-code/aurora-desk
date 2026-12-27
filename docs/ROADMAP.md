@@ -31,7 +31,7 @@
 
 ### Relay
 
-- [x] `aurora-relay` 入口、`AURORA_BIND`、`AURORA_MAX_ROOMS`。
+- [x] `aurora-server` 入口、`AURORA_BIND`、`AURORA_MAX_ROOMS`。
 - [x] `/`、`/health`、WebSocket `/ws`。
 - [x] `create` / `join` / `payload` / `leave` / `ping`。
 - [x] 1 host + 1 controller、重复创建冲突、满房拒绝。
@@ -53,8 +53,8 @@
 - [x] 新增 `aurora-p2p` crate：固定 29 字节 UDP 探测帧、JSON peer 回复、nonce 校验。
 - [x] UDP rendezvous 服务端：按会话码维护 host/controller endpoint，房间 120 秒过期、房间上限、按来源 IP 探测限流、畸形包丢弃。
 - [x] 打洞客户端与 `aurora-p2p-probe` CLI，同 socket 收发 punch 包，兼容 Windows `WSAECONNRESET`/`WSAEMSGSIZE`。
-- [x] `aurora-p2p-server` 独立进程；`aurora-relay` 可通过 `AURORA_P2P_BIND` 同进程启动，`/health` 返回 `p2p` 状态。
-- [x] P2P rendezvous 服务已内置在 `aurora-relay` 中（默认启用，`AURORA_P2P_BIND` 覆盖地址，`AURORA_P2P_ENABLED=0` 关闭），`/health` 返回 `p2p` 状态。
+- [x] `aurora-p2p-server` 独立进程；`aurora-server` 可通过 `AURORA_P2P_BIND` 同进程启动，`/health` 返回 `p2p` 状态。
+- [x] P2P rendezvous 服务已内置在 `aurora-server` 中（默认启用，`AURORA_P2P_BIND` 覆盖地址，`AURORA_P2P_ENABLED=0` 关闭），`/health` 返回 `p2p` 状态。
 - [x] 19 个自动测试；Windows 本机连续 3 轮双进程 `punch_ok`，并新增 QUIC + Noise 打洞后往返、错误 session id 拒绝、60 KiB 多 UDP datagram 分片测试。
 - [x] 基础 STUN Binding（RFC 5389）兼容：同一 UDP 端口返回 XOR-MAPPED-ADDRESS，无认证。
 - [ ] TURN/中继回退。
@@ -101,7 +101,7 @@
 
 ### 服务端界面与浏览器客户端
 
-- [x] `aurora-relay` 同源托管 `/`、`/admin`、`/app`、`/assets/*` 与 `/api/status`，所有资源内嵌、离线可运行、无外部 CDN。
+- [x] `aurora-server` 同源托管 `/`、`/admin`、`/app`、`/assets/*` 与 `/api/status`，所有资源内嵌、离线可运行、无外部 CDN。
 - [x] 服务端控制台只读、3 秒自动刷新，展示服务/版本/协议/运行时长/房间/host/controller/P2P 统计/最近活动；不显示密码、PSK、密钥或完整会话码。
 - [x] `aurora-web-core` WASM crate：复用 `aurora-proto` 的 snow Noise、Argon2id、bincode、`FrameGate`、`FrameAssembler`，导出裸 C ABI 给 `/app`。
 - [x] 浏览器 `/app` controller：真实 JPEG 显示、鼠标移动/点击/滚轮、键盘 down/up、8 秒 Ping/30 秒心跳。

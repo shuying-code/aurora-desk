@@ -9,7 +9,7 @@
 | 检查 | 结果 |
 | --- | --- |
 | `cargo check --workspace --offline` | 通过；0 个项目代码警告，仅本机 LNK4044 链接器选项警告 |
-| `cargo test -p aurora-relay --offline` | 通过：23/23；新增管理员登录、限流、Cookie、在线成员与 Secure Cookie 测试 |
+| `cargo test -p aurora-server --offline` | 通过：23/23；新增管理员登录、限流、Cookie、在线成员与 Secure Cookie 测试 |
 | `cargo fmt --all -- --check` | 通过 |
 | `cargo build --workspace --release --offline` | 通过 |
 | 真实 relay + host + controller 回环 | 通过（Windows 本机） |
@@ -53,7 +53,7 @@ cargo build --workspace --release --offline
 ```text
 aurora-proto      21 passed
 aurora-file        8 passed
-aurora-relay      22 passed
+aurora-server      22 passed
 aurora-p2p        19 passed
 aurora-clipboard   1 passed
 aurora-host       15 passed
@@ -68,7 +68,7 @@ aurora-web-core    3 passed
 ```powershell
 $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 cargo test -p aurora-proto --offline
-cargo test -p aurora-relay --offline
+cargo test -p aurora-server --offline
 cargo test -p aurora-p2p --offline
 cargo test -p aurora-host --offline
 cargo test -p aurora-client --offline
@@ -127,7 +127,7 @@ $env:AURORA_MAX_ROOMS = '32'
 # 仅当 relay 只接受可信反向代理访问时启用，本机回环不要设置
 # $env:AURORA_TRUST_PROXY = '1'
 $env:RUST_LOG = 'aurora_relay=info,warn'
-cargo run -p aurora-relay --offline
+cargo run -p aurora-server --offline
 ```
 
 未设置 `AURORA_BIND` 时，relay 默认监听 `0.0.0.0:8765`（便于局域网客户端按 IP 直连），启动会打印明文监听警告；公网部署必须显式设为 `127.0.0.1:8765` 或私网地址并通过 TLS 反向代理暴露。
@@ -281,8 +281,8 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-reconnect-frame
 $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'
 $env:AURORA_P2P_BIND = '127.0.0.1:18766'
 $env:AURORA_P2P_MAX_ROOMS = '8'
-# P2P rendezvous is now built into aurora-relay; start relay with P2P enabled:
-cargo run -p aurora-relay --release --offline
+# P2P rendezvous is now built into aurora-server; start relay with P2P enabled:
+cargo run -p aurora-server --release --offline
 ```
 
 终端 2 和终端 3 分别运行 host/controller 探测（先启动哪个都行）：
@@ -304,10 +304,10 @@ punch_ok source=127.0.0.1:<port>
 
 `2026-12-04` 实测连续 3 轮均是 host/controller 双端 `exit=0` 且 `punch_ok=True`。这只是同机回环 UDP，不证明真实 NAT 穿越。
 
-relay 内嵌模式：设置 `AURORA_BIND=127.0.0.1:18775` 与 `AURORA_P2P_BIND=127.0.0.1:18776` 启动 `aurora-relay`，对 `http://127.0.0.1:18775/health` 请求应看到：
+relay 内嵌模式：设置 `AURORA_BIND=127.0.0.1:18775` 与 `AURORA_P2P_BIND=127.0.0.1:18776` 启动 `aurora-server`，对 `http://127.0.0.1:18775/health` 请求应看到：
 
 ```json
-{"service":"aurora-desk-relay","version":"0.1.0","protocol":3,"rooms":0,"max_rooms":8,"p2p":{"enabled":true,"rooms":1,"max_rooms":8,"probes":6,"rejected":0,"rate_limited":0}}
+{"service":"aurora-server","version":"0.1.0","protocol":3,"rooms":0,"max_rooms":8,"p2p":{"enabled":true,"rooms":1,"max_rooms":8,"probes":6,"rejected":0,"rate_limited":0}}
 ```
 
 证据文件：
@@ -329,12 +329,12 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-evidence-20
 ```powershell
 # 终端 1：p2p rendezvous
 $env:AURORA_P2P_BIND = '127.0.0.1:18766'
-# P2P rendezvous is now built into aurora-relay; start relay with P2P enabled:
-cargo run -p aurora-relay --release --offline
+# P2P rendezvous is now built into aurora-server; start relay with P2P enabled:
+cargo run -p aurora-server --release --offline
 
 # 终端 2：relay
 $env:AURORA_BIND = '127.0.0.1:18765'
-cargo run -p aurora-relay --release --offline
+cargo run -p aurora-server --release --offline
 
 # 终端 3：host（密码用 --password-file 或 --password-stdin，避免命令行泄漏）
 cargo run -p aurora-host --release --offline -- `
@@ -376,7 +376,7 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-data-frame-
 
 启动 relay 后打开 `http://127.0.0.1:18765/admin`（或 `/`）。确认：
 
-- 服务名 `aurora-desk-relay`、版本 `0.1.0`、协议 `v3`。
+- 服务名 `aurora-server`、版本 `0.1.0`、协议 `v3`。
 - 运行时长每秒变化，`/api/status` 每 3 秒被请求一次。
 - 房间数/上限、活跃 host/controller、P2P rooms/probes/rejected/rate_limited 正常显示。
 - 页面无密码、PSK、密钥或完整会话码；所有动态文本通过 `textContent` 写入。
@@ -385,8 +385,8 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-p2p-data-frame-
 `2026-12-04` 实测：
 
 ```text
-Chromium/Edge 1280×900：uptime 1 分 37 秒 → 1 分 40 秒，service=aurora-desk-relay，protocol=v3
-Firefox 161.0.1 390×844：uptime 1 分 39 秒 → 1 分 42 秒，service=aurora-desk-relay，protocol=v3
+Chromium/Edge 1280×900：uptime 1 分 37 秒 → 1 分 40 秒，service=aurora-server，protocol=v3
+Firefox 161.0.1 390×844：uptime 1 分 39 秒 → 1 分 42 秒，service=aurora-server，protocol=v3
 两个独立 Edge 实例同时打开：均显示 2 / 512 rooms、2 / 2 host/controller、P2P 已启用
 无 console error，无 123456789 房间码泄漏
 ```
@@ -512,7 +512,7 @@ E:\Codex\2026-12-04\curl-https-api-moark-com-v1-2\outputs\aurora-final-acceptanc
 
 目标：确认协议 v3 的 `FileOffer.sha256` 待定哨兵、`FileDigest` 传后校验、接收端 512 MiB 剩余空间保护与 host 接收目录 16 GiB 配额没有破坏基础双向文件传输。
 
-准备：`receive/` 空目录、`share/shared-report.bin` 500035 字节、`upload-src.bin` 800033 字节、`download/` 空目录；host 加 `--receive-quota-gb 16`。命令与 3.11 相同（relay 18765），使用最新构建的 `aurora-relay`、`aurora-host`、`aurora-smoke`。
+准备：`receive/` 空目录、`share/shared-report.bin` 500035 字节、`upload-src.bin` 800033 字节、`download/` 空目录；host 加 `--receive-quota-gb 16`。命令与 3.11 相同（relay 18765），使用最新构建的 `aurora-server`、`aurora-host`、`aurora-smoke`。
 
 结果：
 
@@ -634,7 +634,7 @@ AURORA_MASK_SECRETS=1
 
 ```powershell
 $env:RUST_LOG = 'aurora_relay=info,aurora_host=info,aurora_client=info'
-cargo run -p aurora-relay --offline 2>&1 | Tee-Object -FilePath E:\Codex\2026-11-28\f-codex\work\relay.log
+cargo run -p aurora-server --offline 2>&1 | Tee-Object -FilePath E:\Codex\2026-11-28\f-codex\work\relay.log
 ```
 
 日志可以记录：

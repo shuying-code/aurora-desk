@@ -296,136 +296,52 @@ name = "aurora-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "async-trait",
- "aurora-clipboard",
- "aurora-file",
- "aurora-host",
- "aurora-net",
- "aurora-p2p",
- "aurora-proto",
- "aurora-video",
+ "aurora-common",
  "auto-launch",
  "axum",
- "base64 0.22.1",
- "bytes",
- "clap",
- "eframe",
- "egui",
- "env_logger",
- "futures-util",
- "hex",
- "image",
- "log",
- "rand 0.8.8",
- "raw-window-handle",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
- "tracing-subscriber",
- "tray-icon",
- "wgpu",
- "windows-sys 0.59.0",
- "winit",
- "zeroize",
- "zune-jpeg 0.4.21",
-]
-
-[[package]]
-name = "aurora-clipboard"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "aurora-proto",
- "image",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "aurora-file"
-version = "0.1.0"
-dependencies = [
- "aurora-proto",
- "libc",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "uuid",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "aurora-host"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "aurora-clipboard",
- "aurora-file",
- "aurora-net",
- "aurora-p2p",
- "aurora-proto",
- "aurora-video",
  "base64 0.22.1",
  "bincode",
  "bytes",
  "clap",
  "core-foundation-sys",
+ "eframe",
+ "egui",
  "enigo",
  "env_logger",
  "fast_image_resize",
  "futures-util",
+ "hex",
  "image",
+ "libc",
  "log",
  "mozjpeg",
  "parking_lot",
  "rand 0.8.8",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-subscriber",
+ "tray-icon",
  "uuid",
+ "wgpu",
  "windows 0.62.2",
  "windows-sys 0.59.0",
+ "winit",
  "xcap",
  "zeroize",
+ "zune-jpeg 0.4.21",
 ]
 
 [[package]]
-name = "aurora-net"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "log",
- "tokio",
- "tokio-tungstenite 0.30.0",
-]
-
-[[package]]
-name = "aurora-p2p"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "aurora-proto",
- "quinn",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "aurora-proto"
+name = "aurora-common"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -435,6 +351,7 @@ dependencies = [
  "bincode",
  "bytes",
  "hex",
+ "quinn",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -443,16 +360,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 
 [[package]]
-name = "aurora-relay"
+name = "aurora-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aurora-p2p",
- "aurora-proto",
+ "aurora-common",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -472,19 +390,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "aurora-video"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aurora-proto",
- "log",
-]
-
-[[package]]
 name = "aurora-web-core"
 version = "0.1.0"
 dependencies = [
- "aurora-proto",
+ "aurora-common",
  "base64 0.22.1",
  "getrandom 0.2.17",
  "getrandom 0.3.4",

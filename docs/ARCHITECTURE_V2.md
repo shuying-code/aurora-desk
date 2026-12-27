@@ -10,11 +10,11 @@
 
 | # | 模块与文件 | 问题现象 / 关键参数 | 对延迟与卡顿的影响 |
 | --- | --- | --- | --- |
-| 1 | `crates/aurora-video/src/lib.rs` | FFmpeg 编码参数硬编码 `-g 1`（QSV 额外带 `-forced_idr 1 -idr_interval 0`），默认码率上限 `27_000_000` bps；`Encoder` 启动 `preroll = 4`，`Decoder` 启动 `preroll = 2` | **最大带宽与延迟杀手**：每帧都是全 I 帧（IDR），完全放弃 P 帧帧间压缩，单帧体积膨胀 10–30 倍；4K RGBA 经跨进程管道拷贝且同步停等，`preroll` 叠加天然带来 3–6 帧管线滞后 |
-| 2 | `crates/aurora-relay/src/main.rs` | `run_peer` 每转发一个 60 KiB 视频分片都要 3 次获取全局 `Mutex<RelayState>`（`target_peer`、`touch_room`、`peer_is_present`）；`OUTBOUND_QUEUE = 32`；视频与控制指令共用单条 TCP/WebSocket | **中继锁争用 + Bufferbloat**：高帧率并发下所有房间争抢同一把全局互斥锁；队列过深导致弱网下中继缓存大量过期画面帧，拖慢后续控制指令 |
-| 3 | `crates/aurora-p2p/src/lib.rs` & 配置 | `RendezvousClient::punch()` 只发 3 个包（共 120 ms）即结束发包并傻等 3 秒；`aurora-relay` 默认 UDP 端口 `8765` 与 `aurora-p2p::DEFAULT_P2P_PORT` (`8766`) 不一致；Host/Client 默认 `p2p_server` 为空 | **P2P 几乎不可用**：两端 `rendezvous` 轮询间隔 350 ms，极易错过 120 ms 的打洞窗口；用户不手动填端口则根本不会触发 P2P，所有流量被迫走中继 |
-| 4 | `crates/aurora-client/src/app.rs` | H.264 整帧分支无条件执行 `self.remote.canvas.clone_from(&frame.rgba)`（4K 单帧约 33 MB） | **UI 线程抖动**：即使未启用本地 `web_ui_enabled`，渲染线程仍每帧执行一次 33 MB 内存分配与深拷贝 |
-| 5 | 巨石文件结构 | `app.rs` (6332 行)、`aurora-host/src/lib.rs` (3510 行)、`aurora-relay/src/main.rs` (2866 行)、`session.rs` (2732 行) | **可维护性差**：配置、领域模型、仓储、网络传输、业务编排、HTTP 控制器混在单文件中，难以定位性能瓶颈与独立演进 |
+| 1 | `aurora-client/src/infrastructure/video/src/lib.rs` | FFmpeg 编码参数硬编码 `-g 1`（QSV 额外带 `-forced_idr 1 -idr_interval 0`），默认码率上限 `27_000_000` bps；`Encoder` 启动 `preroll = 4`，`Decoder` 启动 `preroll = 2` | **最大带宽与延迟杀手**：每帧都是全 I 帧（IDR），完全放弃 P 帧帧间压缩，单帧体积膨胀 10–30 倍；4K RGBA 经跨进程管道拷贝且同步停等，`preroll` 叠加天然带来 3–6 帧管线滞后 |
+| 2 | `crates/aurora-server/src/main.rs` | `run_peer` 每转发一个 60 KiB 视频分片都要 3 次获取全局 `Mutex<RelayState>`（`target_peer`、`touch_room`、`peer_is_present`）；`OUTBOUND_QUEUE = 32`；视频与控制指令共用单条 TCP/WebSocket | **中继锁争用 + Bufferbloat**：高帧率并发下所有房间争抢同一把全局互斥锁；队列过深导致弱网下中继缓存大量过期画面帧，拖慢后续控制指令 |
+| 3 | `aurora-common/src/p2p/src/lib.rs` & 配置 | `RendezvousClient::punch()` 只发 3 个包（共 120 ms）即结束发包并傻等 3 秒；`aurora-server` 默认 UDP 端口 `8765` 与 `aurora-p2p::DEFAULT_P2P_PORT` (`8766`) 不一致；Host/Client 默认 `p2p_server` 为空 | **P2P 几乎不可用**：两端 `rendezvous` 轮询间隔 350 ms，极易错过 120 ms 的打洞窗口；用户不手动填端口则根本不会触发 P2P，所有流量被迫走中继 |
+| 4 | `aurora-client/src/app.rs` | H.264 整帧分支无条件执行 `self.remote.canvas.clone_from(&frame.rgba)`（4K 单帧约 33 MB） | **UI 线程抖动**：即使未启用本地 `web_ui_enabled`，渲染线程仍每帧执行一次 33 MB 内存分配与深拷贝 |
+| 5 | 巨石文件结构 | `app.rs` (6332 行)、`aurora-host/src/lib.rs` (3510 行)、`aurora-server/src/main.rs` (2866 行)、`session.rs` (2732 行) | **可维护性差**：配置、领域模型、仓储、网络传输、业务编排、HTTP 控制器混在单文件中，难以定位性能瓶颈与独立演进 |
 
 ---
 
@@ -64,7 +64,7 @@ aurora-p2p/src/
     ├── mod.rs
     └── quic.rs         # P2pSession（Quinn QUIC + Noise_XXpsk3 数据通道）
 
-aurora-relay/src/
+aurora-server/src/
 ├── main.rs             # 启动入口（读取 Config -> 组装 Store/Service/Router）
 ├── config.rs           # RelayConfig（环境变量集中解析与校验）
 ├── model.rs            # Room, SharedRoom, PeerHandle, PeerOutbound, HTTP/Admin DTO
@@ -105,7 +105,7 @@ flowchart TB
         CDEC["NativeDecoder\n低 preroll H.264 / zune-jpeg"]
     end
 
-    subgraph Relay["中继与信令服务 (aurora-relay)"]
+    subgraph Relay["中继与信令服务 (aurora-server)"]
         WS["ws_handler\n无锁缓存对端句柄 + 节流 touch"]
         RS["RelayService & RoomStore\n低水位队列 OUTBOUND_QUEUE=16"]
         WEB["web controllers\n/admin /app /api/status"]
@@ -203,10 +203,10 @@ sequenceDiagram
 3. **自动 P2P 地址推导**：
    - 在 `HostConfig` 和 `ControllerConfig` 中新增 `derive_p2p_endpoint(relay_url, configured)`：
      - 若显式配置了 `p2p_server`，优先使用显式地址；
-     - 若未配置且未设置 `AURORA_AUTO_P2P=0`，当 `relay_url` 的主机是 IP 字面量（或可解析的 `host:port`）时，自动推导同主机同端口（对应 `aurora-relay` 默认监听的同端口 UDP 8765）；
+     - 若未配置且未设置 `AURORA_AUTO_P2P=0`，当 `relay_url` 的主机是 IP 字面量（或可解析的 `host:port`）时，自动推导同主机同端口（对应 `aurora-server` 默认监听的同端口 UDP 8765）；
      - 推导失败或 UDP 打洞不可达时自动静默回退至中继链路，不破坏现有单测与纯中继部署。
 
-### 4.3 高并发低延迟中继转发（`aurora-relay`）
+### 4.3 高并发低延迟中继转发（`aurora-server`）
 1. **热路径无锁缓存对端句柄**：
    - 在 `ws_handler::run_peer` 中维护连接本地变量 `cached_target: Option<PeerHandle>`。转发视频分片时优先直接向 `cached_target.tx.send(...)` 投递；仅在首次或发送失败（对端重连/离开）时回源 `RoomStore::target_peer` 刷新缓存，把“每分片 3 次全局锁”降为稳态“0 次查表锁”。
 2. **活跃时间节流更新**：

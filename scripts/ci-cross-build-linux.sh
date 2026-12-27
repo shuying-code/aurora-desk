@@ -4,7 +4,7 @@
 #   bash scripts/ci-cross-build-linux.sh <target> <包名>
 #   <target> = aarch64-unknown-linux-gnu | armv7-unknown-linux-gnueabihf
 #
-# 产物为服务端单程序包：aurora-relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous/probe 子命令）。
+# 产物为服务端单程序包：aurora-server（内嵌 Web 控制台/浏览器客户端/P2P rendezvous/probe 子命令）。
 # 包名建议传入 aurora-server-linux-arm64 / aurora-server-linux-armv7。
 set -euo pipefail
 
@@ -53,17 +53,17 @@ case "$target" in
     ;;
 esac
 
-# relay 内嵌最新的 aurora-core WASM，先重建再编译 relay，避免打包过期的浏览器客户端
+# 服务端内嵌最新的 aurora-core WASM，先重建再编译，避免打包过期的浏览器客户端
 rustup target add wasm32-unknown-unknown
 cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
-cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
+cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm aurora-server/assets/aurora_core.wasm
 
-# 编译单个服务端二进制 aurora-relay（已内嵌 P2P rendezvous 与 probe 子命令）
+# 编译单个服务端二进制 aurora-server（已内嵌 P2P rendezvous 与 probe 子命令）
 cargo build --release --target "$target" \
-  -p aurora-relay --bin aurora-relay
+  -p aurora-server --bin aurora-server
 
 mkdir -p "dist/$pkg"
-cp "target/$target/release/aurora-relay" "dist/$pkg/"
+cp "target/$target/release/aurora-server" "dist/$pkg/"
 chmod +x "dist/$pkg"/*
 cp README.md "dist/$pkg/"
 cp -R docs "dist/$pkg/docs"

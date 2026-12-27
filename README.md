@@ -1,6 +1,16 @@
 # Aurora Desk
 
-Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应用同时提供「连接远程」「允许被控」「设置」三个入口。`0.1.0` 已在 Windows 本机跑通一条真实核心闭环：中继配对、被控端屏幕采集、JPEG 帧传输、主控端显示、键鼠回注和错误密码拒绝均有对应实现或可复现验证。服务端由 `aurora-relay`（WebSocket 中继 + 同源 Web 控制台 + 浏览器客户端）和 `aurora-relay` 内置 P2P rendezvous（默认启用，无需独立进程）组成；屏幕数据面支持 P2P 直连优先，失败自动回退 relay。
+> **架构重构说明**：仓库已按 Java 三层架构精简重组为 **3 个模块**（并完成全部 Rust 源码注释中文化）：
+>
+> | 模块 | 路径 | 职责 | 产物 |
+> | --- | --- | --- | --- |
+> | **公共基础包** | `aurora-common/` | 线协议、加密握手、P2P 打洞与 QUIC 传输（原 `aurora-proto` + `aurora-p2p`） | 库依赖 |
+> | **服务端** | `aurora-server/` | WebSocket 中继、P2P 会合信令、管理台与内嵌 WASM 浏览器端（`aurora-server/web-core/`） | `aurora-server` |
+> | **客户端** | `aurora-client/` | 控制端 GUI、被控端 Host、视频编解码、文件/剪贴板同步与双栈网络层 | `aurora-client`、`aurora-smoke` |
+>
+> 详见各模块 `README.md`：`aurora-common/README.md`、`aurora-server/README.md`、`aurora-client/README.md`。
+
+Aurora Desk 是一个 Rust 远程桌面项目，目标形态是单个桌面应用同时提供「连接远程」「允许被控」「设置」三个入口。`0.1.0` 已在 Windows 本机跑通一条真实核心闭环：中继配对、被控端屏幕采集、JPEG 帧传输、主控端显示、键鼠回注和错误密码拒绝均有对应实现或可复现验证。服务端由 `aurora-server`（WebSocket 中继 + 同源 Web 控制台 + 浏览器客户端 + 内置 P2P rendezvous，默认启用，无需独立进程）组成；屏幕数据面支持 P2P 直连优先，失败自动回退中继。
 
 这不是生产版，也不是“完整支持 Windows/macOS/Linux”。当前真实实机验证只在 Windows 完成；macOS 和 Linux 只保留了跨平台代码路径，尚未验收。
 

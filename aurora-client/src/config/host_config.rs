@@ -1,0 +1,142 @@
+//! 被控端运行配置与 P2P 端点推导（对应 Java 工程中的 `com.aurora.client.config` 包）。
+
+//! 被控端配置层（对应 Java 工程中的 `config` 包）。
+
+use std::{fmt, net::SocketAddr, path::PathBuf};
+
+use anyhow::{anyhow, bail, Result};
+pub use aurora_common::p2p::derive_p2p_endpoint;
+use aurora_common::proto::{generate_password, generate_session_code, normalize_code, DEFAULT_PORT};
+
+#[derive(Clone)]
+pub struct HostConfig {
+    pub relay_url: String,
+    pub code: Option<String>,
+    pub password: Option<String>,
+    pub device_name: String,
+    pub monitor_id: Option<u32>,
+    pub quality: u8,
+    pub max_width: u32,
+    pub target_fps: u8,
+    pub allow_input: bool,
+    /// 允许被控端在程序启动时通过 Windows UAC 预启动提权输入助手，以便
+    /// 远程键鼠能操作任务管理器等管理员窗口。`--no-elevate-input` 可关闭。
+    pub elevate_input: bool,
+    pub allow_clipboard: bool,
+    /// 可选的本地 MJPEG 会话录像目录。JPEG 编解码会话会在此记录完整帧
+    /// 并合成局部更新。
+    pub record_dir: Option<PathBuf>,
+    /// 写入控制端上传文件的目录。为 `None` 时禁用接收文件传输。
+    pub file_receive_dir: Option<PathBuf>,
+    /// 向控制端提供其顶层常规文件的目录。为 `None` 时禁用发出文件传输。
+    pub file_share_dir: Option<PathBuf>,
+    /// `file_receive_dir` 允许存放常规文件的最大总字节数。
+    /// 为 `None` 时禁用总配额（仍保留可用空间预留检查）。
+    pub file_receive_quota_bytes: Option<u64>,
+    /// 可选的 UDP 打洞会合地址。为空或 `None` 时将从 `relay_url` 自动推导，
+    /// 除非设置了 `AURORA_AUTO_P2P=0`。
+    pub p2p_server: Option<String>,
+}
+
+impl fmt::Debug for HostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostConfig")
+            .field("relay_url", &self.relay_url)
+            .field("code", &self.code)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("device_name", &self.device_name)
+            .field("monitor_id", &self.monitor_id)
+            .field("quality", &self.quality)
+            .field("max_width", &self.max_width)
+            .field("target_fps", &self.target_fps)
+            .field("allow_input", &self.allow_input)
+            .field("elevate_input", &self.elevate_input)
+            .field("allow_clipboard", &self.allow_clipboard)
+            .field("record_dir", &self.record_dir)
+            .field("file_receive_dir", &self.file_receive_dir)
+            .field("file_share_dir", &self.file_share_dir)
+            .field("file_receive_quota_bytes", &self.file_receive_quota_bytes)
+            .field("p2p_server", &self.p2p_server)
+            .finish()
+    }
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            relay_url: format!("ws://127.0.0.1:{DEFAULT_PORT}"),
+            code: None,
+            password: None,
+            device_name: default_device_name(),
+            monitor_id: None,
+            quality: 95,
+            max_width: 7680,
+            target_fps: 60,
+            allow_input: true,
+            elevate_input: true,
+            allow_clipboard: false,
+            record_dir: None,
+            file_receive_dir: None,
+            file_share_dir: None,
+            file_receive_quota_bytes: Some(16 * 1024 * 1024 * 1024),
+            p2p_server: None,
+        }
+    }
+}
+
+impl HostConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.relay_url.trim().is_empty() {
+            bail!("中继地址不能为空");
+        }
+        if let Some(code) = &self.code {
+            normalize_code(code).map_err(|_| anyhow!("会话码格式不正确"))?;
+        }
+        if let Some(password) = &self.password {
+            aurora_common::proto::validate_password(password)
+                .map_err(|_| anyhow!("密码至少 12 位，且不能全是数字或重复字符"))?;
+        }
+        if let Some(server) = self.p2p_server.as_deref().map(str::trim) {
+            if !server.is_empty() {
+                server
+                    .parse::<SocketAddr>()
+                    .map_err(|_| anyhow!("P2P 服务地址必须是 IP:PORT"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn p2p_endpoint(&self) -> Result<Option<SocketAddr>> {
+        derive_p2p_endpoint(&self.relay_url, self.p2p_server.as_deref())
+    }
+
+    pub fn effective_code(&self) -> String {
+        self.code
+            .as_deref()
+            .and_then(|code| normalize_code(code).ok())
+            .unwrap_or_else(generate_session_code)
+    }
+
+    pub fn effective_password(&self) -> String {
+        self.password
+            .clone()
+            .filter(|password| aurora_common::proto::validate_password(password).is_ok())
+            .unwrap_or_else(generate_password)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum HostStatus {
+    Starting,
+    WaitingPeer { code: String },
+    Connected { peer: String },
+    Locked { remaining_secs: u64 },
+    Error(String),
+    Stopped,
+}
+
+pub fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Aurora Host".into())
+}

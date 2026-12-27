@@ -22,7 +22,7 @@ try {
     }
 
     $source = Join-Path $TargetDir "wasm32-unknown-unknown\release\aurora_web_core.wasm"
-    $destination = Join-Path $repoRoot "crates\aurora-relay\assets\aurora_core.wasm"
+    $destination = Join-Path $repoRoot "aurora-server\assets\aurora_core.wasm"
     Copy-Item -LiteralPath $source -Destination $destination -Force
     $bytes = (Get-Item -LiteralPath $destination).Length
     Write-Host "aurora_core.wasm copied to $destination ($bytes bytes)"

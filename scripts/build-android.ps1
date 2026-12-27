@@ -11,7 +11,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$clientDir = Join-Path $repoRoot 'crates\aurora-client'
+$clientDir = Join-Path $repoRoot 'aurora-client'
 $distDir = Join-Path $repoRoot 'dist\android'
 
 # ---- Android SDK / NDK 探测（常见安装位置，可按需改写） ----

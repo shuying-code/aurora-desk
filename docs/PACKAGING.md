@@ -18,9 +18,9 @@
 | Linux ARM 客户端（实验性） | `aurora-client-linux-arm64.tar.gz`、`aurora-client-linux-armv7.tar.gz` | aarch64 / armv7 | 交叉编译 GUI（host / probe 为子命令）；缺 arm 交叉 GUI 库则缺席，不阻塞发布 |
 | Android 手机 / Android TV 盒子 | `aurora-desk-viewer-arm64.apk`、`aurora-desk-viewer-armeabi-v7a.apk` | arm64-v8a / armeabi-v7a | controller 端（查看并控制其他设备），不能作为被控端 |
 | iOS / iPadOS / 任意带浏览器的电视盒子 | `aurora-web-mobile.zip`（PWA） | 浏览器 | Safari「添加到主屏幕」安装，浏览器 controller |
-| 服务器 / NAS | `ghcr.io/<owner>/<repo>/aurora-relay:latest` | linux/amd64 + linux/arm64 | relay 常驻服务，含同源 Web 控制台与 `/app` |
+| 服务器 / NAS | `ghcr.io/<owner>/<repo>/aurora-server:latest` | linux/amd64 + linux/arm64 | relay 常驻服务，含同源 Web 控制台与 `/app` |
 
-服务端包 = `aurora-relay`（内嵌 Web 控制台、浏览器客户端与 P2P rendezvous）；
+服务端包 = `aurora-server`（内嵌 Web 控制台、浏览器客户端与 P2P rendezvous）；
 ARM 服务端包额外附 `aurora-p2p-probe`，便于在无头设备上诊断 NAT 打洞连通性。
 客户端包只包含一个 `aurora-client`（桌面 GUI）：被控端与 P2P 诊断分别通过
 `aurora-client host` / `aurora-client probe` 子命令启动，不再单独发布
@@ -50,7 +50,7 @@ linux-arm64 / linux-armv7 / android / web / docker + release 各 job 完成。
   （`aarch64-unknown-linux-gnu` / `armv7-unknown-linux-gnueabihf`），
   编译时间从 2 小时以上降到几分钟。
 - X64 平台分 `aurora-server-*` / `aurora-client-*` 两个包；ARM 只出服务端包，
-  内容为 `aurora-relay` + `aurora-p2p-probe`：
+  内容为 `aurora-server` + `aurora-p2p-probe`：
   ARM 定位是无头 relay 常驻设备
   （NAS/电视盒子/服务器），被控端（`aurora-client host`）依赖 xcap/enigo
   （X11/Wayland/pipewire 系统库）难以可靠交叉编译，且无头设备也用不到屏幕采集；
@@ -67,7 +67,7 @@ Windows（PowerShell）：
 $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'  # 可选
 cargo build --workspace --release --offline
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
-cargo build -p aurora-relay --release --offline
+cargo build -p aurora-server --release --offline
 ```
 
 Windows 分仓打包（服务端 / 客户端两个独立 zip）：
@@ -77,7 +77,7 @@ $env:CARGO_TARGET_DIR = 'E:\Codex\2026-11-28\f-codex\work\aurora-build'  # 可�
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-all-split.ps1
 ```
 
-- `dist\aurora-server-windows-x64.zip`：服务端，`aurora-relay.exe`（内嵌 Web 控制台、
+- `dist\aurora-server-windows-x64.zip`：服务端，`aurora-server.exe`（内嵌 Web 控制台、
   浏览器客户端与 P2P rendezvous）。
 - `dist\aurora-client-windows-x64.zip`：客户端，包含 `aurora-client.exe`
   和 `aurora-secure-service.exe`（控制端 GUI；被控端用
@@ -98,7 +98,7 @@ adb install dist\android\aurora-desk-viewer-arm64.apk
 ```
 
 脚本自动探测 SDK/NDK/JDK（本机验证 NDK r26 可用），缺失开发 keystore 时自动生成；
-`crates/aurora-client/android/aurora-desk.jks` 被 `*.jks` 规则 ignore，CI runner
+`aurora-client/android/aurora-desk.jks` 被 `*.jks` 规则 ignore，CI runner
 每次重新生成。开发 keystore 密码 `aurora-desk-dev` 只用于测试签名，正式发布
 必须替换为私有 release keystore（生成与重签步骤见下文）。
 
@@ -106,7 +106,7 @@ Web PWA bundle：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
-Compress-Archive -Path .\crates\aurora-relay\assets\* -DestinationPath .\dist\aurora-web-mobile.zip -Force
+Compress-Archive -Path .\crates\aurora-server\assets\* -DestinationPath .\dist\aurora-web-mobile.zip -Force
 ```
 
 Linux（x64 本机或 qemu 模拟的 arm 容器）：
@@ -119,7 +119,7 @@ Docker 多架构镜像（需要 buildx + qemu）：
 
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t ghcr.io/<owner>/<repo>/aurora-relay:latest -f docker/Dockerfile .
+  -t ghcr.io/<owner>/<repo>/aurora-server:latest -f docker/Dockerfile .
 ```
 
 ## 安装与运行
@@ -129,7 +129,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 解压 `aurora-client-windows-x64.zip` 后直接运行 `aurora-client.exe`（控制端）；
 同一目录的 `aurora-secure-service.exe` 不要删除，锁屏/管理员输入依赖它。
 被控端用 `aurora-client.exe host ...`，P2P 诊断用 `aurora-client.exe probe ...`；
-`aurora-server-windows-x64.zip` 是服务端包，内含 `aurora-relay.exe`。
+`aurora-server-windows-x64.zip` 是服务端包，内含 `aurora-server.exe`。
 二进制未签名，SmartScreen 可能拦截，需手动"仍要运行"。
 
 ### macOS
@@ -144,7 +144,7 @@ xattr -dr com.apple.quarantine aurora-client-macos-universal  # 未公证产物�
 控制端通过 `aurora-client-macos-universal/Aurora Desk.app` 运行（`.app` bundle 与
 ad-hoc 签名可让 macOS 的屏幕录制/辅助功能授权稳定绑定到应用）；客户端包只含这一个
 可执行文件，headless 被控端用 `Aurora Desk.app/Contents/MacOS/aurora-client host ...`，
-P2P 诊断用同目录下的 `aurora-client probe ...`；`aurora-relay` 在服务端包。
+P2P 诊断用同目录下的 `aurora-client probe ...`；`aurora-server` 在服务端包。
 首次启动会集中请求「屏幕录制」与「辅助功能」权限，授权后重启应用；
 运行期间不会再次请求这两项授权。未用 Developer ID 签名未公证，替代分发的安装体验不可承诺。
 
@@ -177,10 +177,10 @@ APK 已声明 `LEANBACK_LAUNCHER`，sideload 后出现在 TV 主屏。TV 遥控�
 ### Docker relay
 
 ```bash
-docker run -d --name aurora-relay --restart unless-stopped \
+docker run -d --name aurora-server --restart unless-stopped \
   -p 127.0.0.1:8765:8765 \
   -e AURORA_P2P_BIND=0.0.0.0:8766 \
-  ghcr.io/<owner>/<repo>/aurora-relay:latest
+  ghcr.io/<owner>/<repo>/aurora-server:latest
 ```
 
 relay 自身不终止 TLS，公网必须放在 Caddy/Nginx 后面并只发布

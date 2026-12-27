@@ -3,7 +3,7 @@
 # （同样适用于 qemu 模拟的 arm64 / armv7 容器）。用法：
 #   bash scripts/ci-build-linux.sh [平台后缀]
 # 平台后缀默认取 uname -m，例如 linux-x64 / linux-arm64。产物：
-#   dist/aurora-server-<平台>.tar.gz   aurora-relay（内嵌 Web/P2P rendezvous/probe 子命令）
+#   dist/aurora-server-<平台>.tar.gz   aurora-server（内嵌 Web/P2P rendezvous/probe 子命令）
 #   dist/aurora-client-<平台>.tar.gz   aurora-client（host / probe 为子命令；ARM 默认不产出）
 set -euo pipefail
 
@@ -50,26 +50,25 @@ $APT install -y --no-install-recommends \
     libxinerama-dev \
     libxdo-dev
 
-# relay 内嵌最新的 aurora-core WASM，先重建再编译 relay，避免打包过期的浏览器客户端
+# relay 内嵌最新的 aurora-core WASM，先重建再编译服务端，避免打包过期的浏览器客户端
 rustup target add wasm32-unknown-unknown
 cargo build -p aurora-web-core --target wasm32-unknown-unknown --release
-cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm crates/aurora-relay/assets/aurora_core.wasm
+cp target/wasm32-unknown-unknown/release/aurora_web_core.wasm aurora-server/assets/aurora_core.wasm
 
 # 把所有二进制放进同一次 cargo build：逐个 `-p` 编译会让 Cargo 每次重新解析并统一
-# feature，导致 tokio/serde/quinn/aurora-proto 等共享依赖在不同包之间被重复编译。
-# 在 QEMU 模拟下，这种重复编译正是 ARM 任务超时（2 小时以上）的主因。
+# feature，导致 tokio/serde/quinn/aurora-common 等共享依赖在不同包之间被重复编译。
 if [ "$skip_client" = "0" ]; then
   cargo build --release \
-    -p aurora-relay --bin aurora-relay \
+    -p aurora-server --bin aurora-server \
     -p aurora-client --bin aurora-client
 else
   cargo build --release \
-    -p aurora-relay --bin aurora-relay
+    -p aurora-server --bin aurora-server
 fi
 
-# 服务端包：单个 aurora-relay（内嵌 Web 控制台/浏览器客户端/P2P rendezvous/probe 子命令）。
+# 服务端包：单个 aurora-server（内嵌 Web 控制台/浏览器客户端/P2P rendezvous/probe 子命令）。
 mkdir -p "dist/$server_pkg"
-cp target/release/aurora-relay "dist/$server_pkg/"
+cp target/release/aurora-server "dist/$server_pkg/"
 chmod +x "dist/$server_pkg"/*
 cp README.md "dist/$server_pkg/"
 cp -R docs "dist/$server_pkg/docs"

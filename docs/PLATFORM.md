@@ -116,7 +116,7 @@ H.264 需要被控端和客户端共同协商。驱动、硬件或 FFmpeg 能力
 
 ### 已验证
 
-- `aurora-relay` 同源控制台 `/admin`：Chromium/Edge 与 Firefox 161.0.1 均实测渲染、3 秒自动刷新、窄屏可用、无 console error、无完整房间码泄漏。
+- `aurora-server` 同源控制台 `/admin`：Chromium/Edge 与 Firefox 161.0.1 均实测渲染、3 秒自动刷新、窄屏可用、无 console error、无完整房间码泄漏。
 - 浏览器客户端 `/app`：Edge 与 Firefox 161.0.1 均完成 WASM 自检并收到真实 `1600×900` JPEG 帧；Edge 还验证了鼠标移动、左键 down/up、Shift down/up 真实注入和 35 秒静置不断线。
 - 两个独立 Edge 进程同时打开控制台正常；桌面 + 浏览器两种客户端可连接不同 host 并行运行。
 - Safari 未实机验收。

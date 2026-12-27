@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    # skip WASM rebuild (safe when crates/aurora-relay/assets/aurora_core.wasm is already fresh)
+    # skip WASM rebuild (safe when aurora-server/assets/aurora_core.wasm is already fresh)
     [switch]$SkipWebCore,
     # build offline using only the local dependency cache
     [switch]$Offline,
@@ -31,8 +31,8 @@ try {
         }
     }
     else {
-        Write-Host "==> cargo build --release (aurora-client, aurora-relay)"
-        cargo build --release -p aurora-client --bin aurora-client -p aurora-relay --bin aurora-relay @offlineArgs
+        Write-Host "==> cargo build --release (aurora-client, aurora-server)"
+        cargo build --release -p aurora-client --bin aurora-client -p aurora-server --bin aurora-server @offlineArgs
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
@@ -40,10 +40,10 @@ try {
         if (-not $SkipWebCore) {
             Write-Host "==> build-web-core.ps1"
             & (Join-Path $PSScriptRoot "build-web-core.ps1") -TargetDir $TargetDir -Offline:$Offline
-            Write-Host "==> rebuild aurora-relay to embed the new WASM"
-            cargo build -p aurora-relay --release @offlineArgs
+            Write-Host "==> rebuild aurora-server to embed the new WASM"
+            cargo build -p aurora-server --release @offlineArgs
             if ($LASTEXITCODE -ne 0) {
-                throw "cargo build (relay) failed with exit code $LASTEXITCODE"
+                throw "cargo build (server) failed with exit code $LASTEXITCODE"
             }
         }
     }
@@ -52,7 +52,7 @@ try {
     $serverPackage = @{
         Dir = Join-Path $repoRoot "dist\aurora-server-windows-x64"
         Zip = Join-Path $repoRoot "dist\aurora-server-windows-x64.zip"
-        Bins = @("aurora-relay.exe")
+        Bins = @("aurora-server.exe")
     }
     # client: single unified binary (GUI, host, probe, and Windows secure desktop service)
     $clientPackage = @{
@@ -77,6 +77,9 @@ try {
         }
         Copy-Item (Join-Path $repoRoot "README.md") $package.Dir
         Copy-Item -Recurse (Join-Path $repoRoot "docs") (Join-Path $package.Dir "docs")
+        if ($package.Bins -contains "aurora-server.exe" -and (Test-Path (Join-Path $repoRoot "start-server.bat"))) {
+            Copy-Item (Join-Path $repoRoot "start-server.bat") $package.Dir
+        }
 
         if (Test-Path $package.Zip) {
             Remove-Item -LiteralPath $package.Zip -Force

@@ -17,16 +17,16 @@
 
 | 方式 | 说明 |
 | --- | --- |
-| Docker 镜像（推荐） | `docker pull ghcr.io/<owner>/<repo>/aurora-relay:latest`；linux/amd64 + linux/arm64 双架构，镜像内置同源 Web 控制台、`/app` 与 `/health` 健康检查，非 root 运行 |
-| Release 产物包 | GitHub Actions 手动触发 `Release Build` 后下载 `aurora-server-linux-x64.tar.gz`（arm64/armv7 对应 `-arm64`/`-armv7`），内含 `aurora-relay` 与 `P2P rendezvous（已内置在 aurora-relay 中）`；客户端包只有 `aurora-client`（`host` / `probe` 子命令），ARM 仅有服务端包（附 `aurora-p2p-probe`），产物矩阵见 PACKAGING.md |
+| Docker 镜像（推荐） | `docker pull ghcr.io/<owner>/<repo>/aurora-server:latest`；linux/amd64 + linux/arm64 双架构，镜像内置同源 Web 控制台、`/app` 与 `/health` 健康检查，非 root 运行 |
+| Release 产物包 | GitHub Actions 手动触发 `Release Build` 后下载 `aurora-server-linux-x64.tar.gz`（arm64/armv7 对应 `-arm64`/`-armv7`），内含 `aurora-server` 与 `P2P rendezvous（已内置在 aurora-server 中）`；客户端包只有 `aurora-client`（`host` / `probe` 子命令），ARM 仅有服务端包（附 `aurora-p2p-probe`），产物矩阵见 PACKAGING.md |
 | 本地编译 | 改过 `aurora-proto`/`aurora-web-core` 时先重建 WASM，再编译 relay |
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
-cargo build -p aurora-relay --release --offline
+cargo build -p aurora-server --release --offline
 ```
 
-只把 `aurora-relay` 这单个二进制拷贝到服务器运行目录，不要把 `target` 目录或源码带上服务器。
+只把 `aurora-server` 这单个二进制拷贝到服务器运行目录，不要把 `target` 目录或源码带上服务器。
 
 ### 第 2 步：启动 relay
 
@@ -46,7 +46,7 @@ RUST_LOG=aurora_relay=info,warn
 方式 A：systemd 托管裸二进制（无 Docker 的主机）。
 
 ```ini
-# /etc/systemd/system/aurora-relay.service
+# /etc/systemd/system/aurora-server.service
 [Unit]
 Description=Aurora Desk relay
 After=network-online.target
@@ -56,7 +56,7 @@ Wants=network-online.target
 Type=simple
 User=aurora
 EnvironmentFile=/etc/aurora-desk/relay.env
-ExecStart=/opt/aurora-desk/aurora-relay
+ExecStart=/opt/aurora-desk/aurora-server
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -71,24 +71,24 @@ WantedBy=multi-user.target
 ```bash
 sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin aurora
 sudo mkdir -p /opt/aurora-desk /etc/aurora-desk
-sudo install -m 0755 aurora-relay /opt/aurora-desk/aurora-relay
+sudo install -m 0755 aurora-server /opt/aurora-desk/aurora-server
 sudo install -m 0600 relay.env /etc/aurora-desk/relay.env
 sudo systemctl daemon-reload
-sudo systemctl enable --now aurora-relay
-systemctl status aurora-relay
+sudo systemctl enable --now aurora-server
+systemctl status aurora-server
 ```
 
 方式 B：Docker 容器。
 
 ```bash
-docker run -d --name aurora-relay --restart unless-stopped \
+docker run -d --name aurora-server --restart unless-stopped \
   --env-file /etc/aurora-desk/relay.env \
   -p 127.0.0.1:8765:8765 \
   -p 8766:8766/udp \
-  ghcr.io/<owner>/<repo>/aurora-relay:latest
+  ghcr.io/<owner>/<repo>/aurora-server:latest
 ```
 
-`8766/udp` 仅在启用 P2P 时发布，且必须对双方客户端可达；与反向代理同网络的完整 compose 见下文「Docker 多架构部署」小节。Windows 服务器没有 Docker 时可直接跑 `aurora-relay.exe` 并用任务计划程序或 NSSM 托管开机自启。
+`8766/udp` 仅在启用 P2P 时发布，且必须对双方客户端可达；与反向代理同网络的完整 compose 见下文「Docker 多架构部署」小节。Windows 服务器没有 Docker 时可直接跑 `aurora-server.exe` 并用任务计划程序或 NSSM 托管开机自启。
 
 relay 全部环境变量（同一份适用于裸二进制与容器）：
 
@@ -103,7 +103,7 @@ relay 全部环境变量（同一份适用于裸二进制与容器）：
 | `AURORA_P2P_BIND` | 未设置 | 设为 `0.0.0.0:8766` 时同进程启动 UDP rendezvous；不需要 P2P 就保持未设置 |
 | `AURORA_P2P_MAX_ROOMS` | `1024` | 打洞房间上限 |
 | `AURORA_P2P_ROOM_TTL_SECS` | `120` | 打洞房间过期秒数 |
-| `RUST_LOG` | `aurora_relay=info,warn` | 日志过滤（独立 `P2P rendezvous（已内置在 aurora-relay 中）` 默认 `aurora_p2p=info,warn`） |
+| `RUST_LOG` | `aurora_relay=info,warn` | 日志过滤（独立 `P2P rendezvous（已内置在 aurora-server 中）` 默认 `aurora_p2p=info,warn`） |
 
 启动后先确认端口归属：公网部署时 `8765` 应只有回环/私网监听；默认 `0.0.0.0:8765` 只适合可信局域网。UDP 在需要 P2P 时才存在。
 
@@ -117,7 +117,7 @@ sudo ufw allow 443/tcp
 sudo ufw allow 8766/udp   # 仅启用 P2P rendezvous 时
 ```
 
-完成后 `https://desk.example.com/health` 应返回 200。Docker compose 场景中反代 upstream 是服务名 `aurora-relay:8765`，不是宿主机回环地址，见下文 compose 示例。
+完成后 `https://desk.example.com/health` 应返回 200。Docker compose 场景中反代 upstream 是服务名 `aurora-server:8765`，不是宿主机回环地址，见下文 compose 示例。
 
 ### 第 4 步：健康检查与管理员登录
 
@@ -154,14 +154,14 @@ curl -s https://desk.example.com/api/status
 
 ```text
 Controller ── wss://desk.example.com/ws ──┐
-                                          ├─ Caddy/Nginx（TLS 终止）── 127.0.0.1:8765 ── aurora-relay
+                                          ├─ Caddy/Nginx（TLS 终止）── 127.0.0.1:8765 ── aurora-server
 Host       ── wss://desk.example.com/ws ──┘
 
 Browser Controller ── https://desk.example.com/app + wss://desk.example.com/ws
                       （页面/WASM 与 WebSocket 均由同一个 relay 同源提供）
 
 Controller ── UDP 公网:8766 ──┐
-                              ├─ P2P rendezvous（已内置在 aurora-relay 中）（或 relay 内嵌 AURORA_P2P_BIND）
+                              ├─ P2P rendezvous（已内置在 aurora-server 中）（或 relay 内嵌 AURORA_P2P_BIND）
 Host       ── UDP 公网:8766 ──┘
 
 Controller ══ QUIC over punched UDP（随机源端口，P2P 优先）══ Host
@@ -240,7 +240,7 @@ $env:AURORA_P2P_ROOM_TTL_SECS = '120'
 # 仅当 8765 只接受可信反向代理访问时才启用
 $env:AURORA_TRUST_PROXY = '1'
 $env:RUST_LOG = 'aurora_relay=info,warn'
-cargo run -p aurora-relay --release --offline
+cargo run -p aurora-server --release --offline
 ```
 
 `AURORA_ADMIN_PASSWORD` 未设置时 `/admin` 只显示“管理员登录未配置”，受保护接口全部拒绝。管理员密码用于登录控制台，不是 host 配对密码；两者必须不同。反向代理启用 `AURORA_TRUST_PROXY=1` 时，relay 使用 `X-Real-IP`/`X-Forwarded-For` 做限流，并用 `X-Forwarded-Proto: https` 给管理员 Cookie 加 `Secure`。不要在没有可信代理保护时启用该开关。
@@ -257,13 +257,13 @@ Get-NetTCPConnection -LocalPort 8765 -State Listen |
 两种启动方式，任选其一：
 
 1. relay 内嵌：按上一节设置 `AURORA_P2P_BIND=0.0.0.0:8766`，relay 日志会出现 `Aurora P2P rendezvous listening`，`/health` 会出现 `p2p` 字段。
-2. （P2P 已默认内置于 aurora-relay，无需独立启动）：
+2. （P2P 已默认内置于 aurora-server，无需独立启动）：
 
 ```powershell
 $env:AURORA_P2P_BIND = '0.0.0.0:8766'
 $env:AURORA_P2P_MAX_ROOMS = '1024'
 $env:AURORA_P2P_ROOM_TTL_SECS = '120'
-cargo run -p aurora-p2p --bin P2P rendezvous（已内置在 aurora-relay 中） --release --offline
+cargo run -p aurora-p2p --bin P2P rendezvous（已内置在 aurora-server 中） --release --offline
 ```
 
 防火墙需要放行 **UDP 8766**（或自定义端口）用于 rendezvous；打洞后的 QUIC 数据流使用双方 peer 的临时 UDP 源端口，而不是固定 8766，因此两端主机防火墙/nat 设备必须允许出站 UDP 和返回流量。服务端会向探测方回复其公网 UDP endpoint 与同房间 peer 地址，不转发屏幕内容；同一端口也回答基础 STUN Binding 请求，但它不是 TURN，不能保证对称 NAT 可直连。跨公网使用前至少用两台不同网络的机器运行 `aurora-p2p-probe` 和 `aurora-smoke --p2p --require-p2p` 验收。
@@ -295,7 +295,7 @@ Invoke-RestMethod http://127.0.0.1:8765/health
 
 ## 6. Web 控制台与浏览器客户端
 
-`aurora-relay` 内置同源 Web 资源，部署时不需要额外的静态站点、Node 进程或外部 CDN：
+`aurora-server` 内置同源 Web 资源，部署时不需要额外的静态站点、Node 进程或外部 CDN：
 
 | 路径 | 说明 |
 | --- | --- |
@@ -305,7 +305,7 @@ Invoke-RestMethod http://127.0.0.1:8765/health
 | `https://desk.example.com/api/admin/session`、`/api/admin/login`、`/api/admin/logout`、`/api/admin/overview` | 管理员会话与受保护在线成员接口 |
 | `https://desk.example.com/assets/app.css`、`admin.js`、`app.js`、`aurora_core.wasm` | 内嵌静态资源 |
 
-反向代理必须把 `/`、`/admin`、`/app`、`/assets/*`、`/api/*`、`/health` 和 `/ws` 都转发到同一个 `aurora-relay`。不要另设静态文件服务器，否则浏览器无法保证 WASM 与 relay 同源，且 WebSocket 相对地址会失效。
+反向代理必须把 `/`、`/admin`、`/app`、`/assets/*`、`/api/*`、`/health` 和 `/ws` 都转发到同一个 `aurora-server`。不要另设静态文件服务器，否则浏览器无法保证 WASM 与 relay 同源，且 WebSocket 相对地址会失效。
 
 浏览器客户端的安全边界：
 
@@ -317,11 +317,11 @@ Invoke-RestMethod http://127.0.0.1:8765/health
 - 浏览器当前只支持 relay 数据面，不支持 P2P、剪贴板、文件传输和显示器选择；使用更新后的 host 和 relay 时，同一会话最多 4 个客户端同时连接，其中 1 个可控制，其他只读观看。桌面和浏览器客户端可以混用。
 - 已实测 Chromium（Chrome/Edge）与 Firefox 161.0.1；Safari 未实机验收。不要宣传未验证的浏览器兼容性。
 
-WASM 资源已随仓库提供，正常部署直接用 `cargo build -p aurora-relay --release --offline` 即可。修改 `aurora-proto`/`aurora-web-core` 后必须先重建 WASM：
+WASM 资源已随仓库提供，正常部署直接用 `cargo build -p aurora-server --release --offline` 即可。修改 `aurora-proto`/`aurora-web-core` 后必须先重建 WASM：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-web-core.ps1
-cargo build -p aurora-relay --release --offline
+cargo build -p aurora-server --release --offline
 ```
 
 ## 7. 客户端与 host
@@ -348,16 +348,16 @@ GUI 在「设置」页填写 relay 地址、可选 P2P 服务地址（`IP:PORT`�
 ## 9. Docker 多架构部署（relay）
 
 仓库提供 `docker/Dockerfile`，构建产物是含内置 Web 控制台与 `/app` 的
-`aurora-relay` 镜像。CI release job 会推送双架构镜像
-`ghcr.io/<owner>/<repo>/aurora-relay:latest`（linux/amd64 + linux/arm64），
+`aurora-server` 镜像。CI release job 会推送双架构镜像
+`ghcr.io/<owner>/<repo>/aurora-server:latest`（linux/amd64 + linux/arm64），
 并把 OCI 归档作为 artifact 一并发布；amd64 服务器与 arm64 NAS/盒子都能直接 pull。
 
 ```bash
-docker run -d --name aurora-relay --restart unless-stopped \
+docker run -d --name aurora-server --restart unless-stopped \
   -p 127.0.0.1:8765:8765 \
   -e AURORA_MAX_ROOMS=512 \
   -e AURORA_ADMIN_PASSWORD='<至少 12 位的管理员密码>' \
-  ghcr.io/<owner>/<repo>/aurora-relay:latest
+  ghcr.io/<owner>/<repo>/aurora-server:latest
 ```
 
 - 镜像内 `AURORA_BIND` 默认 `0.0.0.0:8765`；示例只把端口绑定到宿主回环，
@@ -370,8 +370,8 @@ docker run -d --name aurora-relay --restart unless-stopped \
 
 ```yaml
 services:
-  aurora-relay:
-    image: ghcr.io/<owner>/<repo>/aurora-relay:latest
+  aurora-server:
+    image: ghcr.io/<owner>/<repo>/aurora-server:latest
     restart: unless-stopped
     ports:
       - "127.0.0.1:8765:8765"

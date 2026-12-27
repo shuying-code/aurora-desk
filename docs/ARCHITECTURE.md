@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | `aurora-proto` | library | 消息枚举、Noise、Argon2id、分片、代际去重、路径净化、常量 | 已实现，22 个测试 |
 | `aurora-file` | library | 文件接收/发送状态机：安全文件名、临时文件、长度与 SHA-256 校验、原子改名、共享目录扫描、单遍摘要与磁盘配额 | 已实现，11 个测试；relay 回环双向文件 smoke 通过 |
-| `aurora-relay` | binary | WebSocket 房间、密文转发、按房间/按来源 IP 限流、背压、房间清理；管理员登录、受保护在线成员快照、浏览器远控入口；可选内嵌 UDP rendezvous | 已实现，24 个测试，含真实 WebSocket、管理员 Cookie/限流/登录态、在线成员与 Secure Cookie、`/health` P2P 字段、同源 HTML/CSS/JS/WASM/PWA 资源与公开状态泄漏检查 |
+| `aurora-server` | binary | WebSocket 房间、密文转发、按房间/按来源 IP 限流、背压、房间清理；管理员登录、受保护在线成员快照、浏览器远控入口；可选内嵌 UDP rendezvous | 已实现，24 个测试，含真实 WebSocket、管理员 Cookie/限流/登录态、在线成员与 Secure Cookie、`/health` P2P 字段、同源 HTML/CSS/JS/WASM/PWA 资源与公开状态泄漏检查 |
 | `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-server` / `aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
 | `aurora-p2p` | library + binary | UDP rendezvous、基础 STUN Binding、打洞探测、QUIC + Noise P2P 数据通道、`aurora-p2p-probe` | 已实现，19 个测试；同机真实 1600×900 P2P 数据流已验收，跨公网 NAT 未验收 |
 | `aurora-clipboard` | library | 独立阻塞线程上的文本剪贴板桥接 | 已实现，1 个测试；待双机实机验收 |
@@ -25,7 +25,7 @@ flowchart LR
     P2["aurora-p2p"]
     B["aurora-clipboard"]
     P2 --> P
-    R["aurora-relay"] --> P2
+    R["aurora-server"] --> P2
     H["aurora-host"] --> P
     H --> F
     H --> P2
@@ -78,7 +78,7 @@ flowchart LR
 
 ### 2.4 P2P rendezvous 与数据面
 
-- `aurora-relay` 内置 P2P rendezvous 服务（默认 `0.0.0.0:8766`），按会话码维护 host/controller 的最新公网 endpoint 与 nonce。可通过 `AURORA_P2P_ENABLED=0` 关闭、`AURORA_P2P_BIND` 覆盖绑定地址。
+- `aurora-server` 内置 P2P rendezvous 服务（默认 `0.0.0.0:8766`），按会话码维护 host/controller 的最新公网 endpoint 与 nonce。可通过 `AURORA_P2P_ENABLED=0` 关闭、`AURORA_P2P_BIND` 覆盖绑定地址。
 - 每个探测包是固定 29 字节二进制帧；服务端只回复 JSON 的 `observed`/`peer` 地址，不转发任何屏幕、密码或 Noise 数据。
 - 同一 UDP 端口兼容 RFC 5389 基础 STUN Binding，返回 `XOR-MAPPED-ADDRESS`；无认证、无 TURN。
 - 房间默认 120 秒无探测后过期；有总房间上限和按来源 IP 的探测令牌桶，畸形/超长包直接丢弃。
@@ -87,7 +87,7 @@ flowchart LR
 - 打洞成功后，`aurora-p2p::data` 把同一个已打洞 UDP socket 直接交给 Quinn（不重新绑定端口），建立一条 QUIC 双向流；屏幕帧分片经 QUIC 可靠有序流发送。QUIC 负责重传、拥塞控制、路径 MTU 发现和 keep-alive，应用层不再手写 UDP 重传协议。
 - 每一条 P2P 应用消息仍在 QUIC 之上再套一层 Noise transport：使用 `Noise_XXpsk3` 以相同密码/会话码完成双向认证，握手 prologue 为 `aurora-p2p-data/v1/` + `session_id`。`session_id` 由会话码、client token、host token 经 SHA-256 派生，两个 token 只通过 relay 的 Noise 会话交换，因此旧会话、旁路 UDP 注入或错误 session id 都不能通过 P2P Noise 握手。
 - P2P 只承载 host→controller 的 `FrameChunk`/`FrameRect` 与 `P2pHeartbeat`；控制消息（键鼠、画质、剪贴板等）始终走 relay 的可靠有序 Noise 通道。relay 控制面不会因为 P2P 建立而关闭。
-- QUIC 使用仓库内置的静态自签 TLS 证书（`crates/aurora-p2p/certs/`，私钥会随 `include_bytes!` 编译进库）。该证书**不是信任锚**，客户端明确跳过证书链/主机名校验；真正的身份认证、消息机密性和完整性来自内层 Noise。不要把 P2P 描述为“证书校验通过”或“PKI 认证”。
+- QUIC 使用仓库内置的静态自签 TLS 证书（`aurora-common/src/p2p/certs/`，私钥会随 `include_bytes!` 编译进库）。该证书**不是信任锚**，客户端明确跳过证书链/主机名校验；真正的身份认证、消息机密性和完整性来自内层 Noise。不要把 P2P 描述为“证书校验通过”或“PKI 认证”。
 - `accept_host` 只接受来源地址与 rendezvous peer 一致的 QUIC 连接；来源不匹配的连接会被忽略并继续等待，避免先到的扫描连接造成拒绝服务。
 
 **P2P 数据面状态机（host 侧）**
@@ -108,13 +108,13 @@ flowchart LR
 
 ### 2.5 Web 控制台与浏览器客户端
 
-- `aurora-relay` 通过 `include_str!`/`include_bytes!` 内嵌 `admin.html`、`admin.js`、`app.html`、`app.css`、`app.js` 和 `aurora_core.wasm`，同源提供 `/`、`/admin`、`/app`、`/assets/*`、公共 `/api/status` 与受保护 `/api/admin/*`；不依赖外部 CDN、npm 运行时或外部服务，离线可运行。
+- `aurora-server` 通过 `include_str!`/`include_bytes!` 内嵌 `admin.html`、`admin.js`、`app.html`、`app.css`、`app.js` 和 `aurora_core.wasm`，同源提供 `/`、`/admin`、`/app`、`/assets/*`、公共 `/api/status` 与受保护 `/api/admin/*`；不依赖外部 CDN、npm 运行时或外部服务，离线可运行。
 - `/admin` 先校验管理员登录态；登录成功后每 3 秒轮询 `/api/admin/overview`，展示服务概览、在线 host/controller、完整会话码、来源 IP、连接时长与可接管状态。管理员 Cookie 为随机 32 字节令牌，服务端只保存 SHA-256 摘要，30 分钟滑动过期；所有动态文本通过 `textContent` 写入。
 - 管理员页面的远控表单把 host 会话码与密码一次性交接给同标签页 `/app`；配对密码不进入 URL 或 relay，浏览器仍在 WASM 内完成 Argon2id/Noise。`can_control` 仅在 host 存在且 controller 为空时为真。
 - 浏览器客户端 `/app` 是独立 controller：`app.js` 加载同源 WASM，WASM 内复用 `aurora-proto` 的 snow Noise、Argon2id PSK、bincode 与 `FrameAssembler`。密码只进入 WASM 的 Argon2id 调用，随后输入框清空；relay 的 `join/payload` JSON 中看不到密码或 PSK，只有 Noise 密文。
 - WASM 通过两个 JS import 与宿主交互：`aurora_random_fill`（`crypto.getRandomValues`）和 `aurora_now_ms`（`Date.now`）。不能在 WASM 内调用 `std::time::SystemTime::now()`，否则 wasm32-unknown-unknown 上会 trap；帧重组的时间戳由 JS 时钟提供。
 - 浏览器一期只实现 relay 数据面；不请求 P2P，不实现剪贴板、文件传输与显示器选择，默认使用 `monitors[0]`。同一房间可混用浏览器和桌面客户端，1 个席位可控制，其余席位只读观看。
-- `aurora_core.wasm` 可由 `scripts/build-web-core.ps1` 离线重建；脚本使用 `wasm32-unknown-unknown` target，构建后复制到 `crates/aurora-relay/assets/`。修改 `aurora-proto`/`aurora-web-core` 后必须重建 WASM 再构建 relay。
+- `aurora_core.wasm` 可由 `scripts/build-web-core.ps1` 离线重建；脚本使用 `wasm32-unknown-unknown` target，构建后复制到 `crates/aurora-server/assets/`。修改 `aurora-proto`/`aurora-web-core` 后必须重建 WASM 再构建 relay。
 - Web 信任边界：页面与 WASM 由 relay 同源提供，被攻陷的 relay 可以篡改 JS/WASM 或返回恶意页面。浏览器内 Noise 能防止 relay 解密数据，但不能防止 relay 主动投毒前端代码；正式部署应使用受控静态资源与 TLS 反向代理。
 
 ## 3. 数据流

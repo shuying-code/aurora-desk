@@ -1,6 +1,6 @@
 # Aurora Desk 协议契约
 
-本文固定 Aurora Desk `0.1.0` 的线上协议。字段、长度和顺序以 `crates/aurora-proto/src/lib.rs` 为准；本文区分已经实现的行为与仍未补齐的边界检查。
+本文固定 Aurora Desk `0.1.0` 的线上协议。字段、长度和顺序以 `aurora-common/src/lib.rs` 为准；本文区分已经实现的行为与仍未补齐的边界检查。
 
 协议版本：`7`。所有整数使用 little-endian 的 bincode 表示；relay 外层 JSON 不受此影响。版本 `2` → `3` 新增双向 `FileDigest` 并允许 `FileOffer.sha256` 使用全零待定哨兵；版本 `4` → `5` 把双向 `ClipboardImage` 重定义为分片 PNG 载荷，并让 responder 以 `AuthFailed` 区分“错误密码”与其他握手错误；版本 `5` → `6` 新增 `HostMessage::SecureDesktop`，用于报告 Windows Winlogon 安全桌面；版本 `6` → `7` 为该消息增加 `interactive`，表示 LocalSystem 安全桌面助手是否已接入并允许远程键鼠。
 
@@ -140,14 +140,14 @@ ControlMessage::P2pAck { generation: u32, seq: u64 }
 - `FrameChunk.generation` 与 relay 共用同一 frame 序列空间。客户端 `FrameGate` 按 `(generation, seq, offset)` 丢弃重复、旧 generation、乱序分片；relay 与 P2P 双路径不会重复注入同一帧。
 - QUIC 的 `P2P_IDLE_TIMEOUT` 为 5 秒、keep-alive 1 秒；P2P 应用层心跳每 2 秒，host ACK 超时 4 秒，client 数据超时 5 秒。
 
-服务端约束：总房间数默认 1024（`AURORA_P2P_MAX_ROOMS`），房间 120 秒无探测后清理，按来源 IP 令牌桶限流（默认 40 突发、20 个/秒），畸形或超长 UDP 包静默丢弃。`aurora-relay` 设置 `AURORA_P2P_BIND` 时会在同一进程启动该服务；也可以独立运行 `aurora-p2p-server`。
-服务端约束：总房间数默认 1024（`AURORA_P2P_MAX_ROOMS`），房间 120 秒无探测后清理，按来源 IP 令牌桶限流（默认 40 突发、20 个/秒），畸形或超长 UDP 包静默丢弃。P2P rendezvous 服务已内置在 `aurora-relay` 中，默认启动；可通过 `AURORA_P2P_ENABLED=0` 关闭。
+服务端约束：总房间数默认 1024（`AURORA_P2P_MAX_ROOMS`），房间 120 秒无探测后清理，按来源 IP 令牌桶限流（默认 40 突发、20 个/秒），畸形或超长 UDP 包静默丢弃。`aurora-server` 设置 `AURORA_P2P_BIND` 时会在同一进程启动该服务；也可以独立运行 `aurora-p2p-server`。
+服务端约束：总房间数默认 1024（`AURORA_P2P_MAX_ROOMS`），房间 120 秒无探测后清理，按来源 IP 令牌桶限流（默认 40 突发、20 个/秒），畸形或超长 UDP 包静默丢弃。P2P rendezvous 服务已内置在 `aurora-server` 中，默认启动；可通过 `AURORA_P2P_ENABLED=0` 关闭。
 
 同一 UDP 端口还兼容 RFC 5389 的基础 STUN Binding 请求：识别 `0x0001` Binding Request 和 `0x2112A442` magic cookie，返回 `0x0101` Binding Success，并带 `XOR-MAPPED-ADDRESS` 属性。该实现没有 STUN 认证、MESSAGE-INTEGRITY、TURN Allocation 或中继能力，不能当作完整 STUN/TURN 服务。
 
 ### 2.5 Relay HTTP 页面与浏览器客户端
 
-`aurora-relay` 同源提供以下 HTTP 资源，全部由二进制内嵌，不依赖外部 CDN：
+`aurora-server` 同源提供以下 HTTP 资源，全部由二进制内嵌，不依赖外部 CDN：
 
 | 路径 | 内容 |
 | --- | --- |

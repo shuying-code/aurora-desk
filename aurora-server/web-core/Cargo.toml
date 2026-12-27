@@ -1,0 +1,20 @@
+[package]
+name = "aurora-web-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Aurora Desk 浏览器端 WASM 协议核心（服务端内嵌私有子模块）"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# 关闭原生 p2p 特性，仅复用 aurora-common 中的线协议与加密核心
+aurora-common = { path = "../../aurora-common", default-features = false }
+base64 = "0.22"
+getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+getrandom03 = { package = "getrandom", version = "0.3" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+snow = "0.10.2"
