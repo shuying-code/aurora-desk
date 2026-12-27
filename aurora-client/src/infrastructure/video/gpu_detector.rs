@@ -562,7 +562,7 @@ mod platform {
 
 /// 某张显卡对应的 DRM 渲染节点，供编解码路径中的 VAAPI 设备选择使用。
 #[cfg(target_os = "linux")]
-pub(super) fn render_node(card_index: u32) -> Option<std::path::PathBuf> {
+pub(crate) fn render_node(card_index: u32) -> Option<std::path::PathBuf> {
     platform::render_node(card_index)
 }
 

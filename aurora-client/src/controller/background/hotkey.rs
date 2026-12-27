@@ -6,11 +6,12 @@
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        Arc, Mutex,
     },
     thread::JoinHandle,
-    time::Duration,
 };
+#[cfg(target_os = "windows")]
+use std::{sync::mpsc, time::Duration};
 
 const HOTKEY_ID: i32 = 0x4155; // "AU"（Aurora 缩写）
 const MOD_ALT: u32 = 0x0001;
