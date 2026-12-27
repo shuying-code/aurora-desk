@@ -188,7 +188,7 @@ impl CapturedImage {
 #[cfg(windows)]
 struct RecorderState {
     monitor_id: u32,
-    recorder: crate::infrastructure::system::wgc_capture::WgcMonitorRecorder,
+    recorder: crate::infrastructure::system::dxgi_capture::DxgiMonitorRecorder,
     last: Option<CapturedImage>,
 }
 
@@ -335,70 +335,127 @@ impl CaptureCache {
         overlay_cursor: bool,
         prefer_nv12: bool,
     ) -> Result<CapturedImage> {
-        if self
-            .recorder
-            .as_ref()
-            .is_none_or(|state| state.monitor_id != monitor_id)
-        {
-            self.stop_recorder();
-            let recorder = crate::infrastructure::system::wgc_capture::WgcMonitorRecorder::start(
-                monitor_id,
-                self.frame_notify.clone(),
-            )?;
-            self.recorder = Some(RecorderState {
-                monitor_id,
-                recorder,
-                last: None,
-            });
-        }
-        let (origin_x, origin_y) = self
-            .origin(monitor_id)
-            .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
-        let state = self
-            .recorder
-            .as_mut()
-            .ok_or_else(|| anyhow!("持续屏幕采集器未初始化"))?;
-        let wrap = |frame: crate::infrastructure::system::wgc_capture::WgcFrame| match frame {
-            crate::infrastructure::system::wgc_capture::WgcFrame::Rgba(img) => CapturedImage::Rgba(img),
-            crate::infrastructure::system::wgc_capture::WgcFrame::Nv12 {
-                width,
-                height,
-                data,
-            } => CapturedImage::Nv12 {
-                width,
-                height,
-                data,
-            },
-        };
-        match state.recorder.try_take_latest(prefer_nv12)? {
-            Some(frame) => {
-                state.last = Some(wrap(frame));
+        let mut retried_reconnect = false;
+        loop {
+            if self
+                .recorder
+                .as_ref()
+                .is_none_or(|state| state.monitor_id != monitor_id)
+            {
+                self.stop_recorder();
+                let recorder = crate::infrastructure::system::dxgi_capture::DxgiMonitorRecorder::start(
+                    monitor_id,
+                    self.frame_notify.clone(),
+                )?;
+                self.recorder = Some(RecorderState {
+                    monitor_id,
+                    recorder,
+                    last: None,
+                });
             }
-            None if state.last.is_some() => {}
-            None => {
-                let deadline = Instant::now() + Duration::from_millis(500);
-                let frame = loop {
-                    if let Some(frame) = state.recorder.try_take_latest(prefer_nv12)? {
-                        break frame;
+            let (origin_x, origin_y) = self
+                .origin(monitor_id)
+                .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
+            let wrap = |frame: crate::infrastructure::system::dxgi_capture::DxgiFrame| match frame {
+                crate::infrastructure::system::dxgi_capture::DxgiFrame::Rgba(img) => {
+                    CapturedImage::Rgba(img)
+                }
+                crate::infrastructure::system::dxgi_capture::DxgiFrame::Nv12 {
+                    width,
+                    height,
+                    data,
+                } => CapturedImage::Nv12 {
+                    width,
+                    height,
+                    data,
+                },
+            };
+            let take_res = {
+                let state = self
+                    .recorder
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("持续屏幕采集器未初始化"))?;
+                let had_last = state.last.is_some();
+                match state.recorder.try_take_latest(prefer_nv12) {
+                    Ok(Some(frame)) => {
+                        state.last = Some(wrap(frame));
+                        Ok(None)
                     }
-                    if Instant::now() >= deadline {
-                        return Err(anyhow!("持续屏幕采集首帧超时"));
+                    Ok(None) if had_last => Ok(None),
+                    Ok(None) => {
+                        let deadline = Instant::now() + Duration::from_millis(250);
+                        loop {
+                            if state.recorder.is_closed() {
+                                break Err(anyhow!("DXGI 桌面复制会话已中断"));
+                            }
+                            match state.recorder.try_take_latest(prefer_nv12) {
+                                Ok(Some(frame)) => {
+                                    state.last = Some(wrap(frame));
+                                    break Ok(None);
+                                }
+                                Ok(None) => {
+                                    if Instant::now() >= deadline {
+                                        // 桌面完全静止时 DXGI 不会主动产生新呈现帧；
+                                        // 保留健康的 DXGI 会话，先借一次 GDI 静态帧作为初始画面。
+                                        break Ok(Some(()));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                Err(err) => break Err(err),
+                            }
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(5));
-                };
-                state.last = Some(wrap(frame));
+                    Err(err) => Err(err),
+                }
+            };
+            match take_res {
+                Ok(None) => {
+                    let pixels = self
+                        .recorder
+                        .as_ref()
+                        .and_then(|state| state.last.clone())
+                        .ok_or_else(|| anyhow!("持续屏幕采集没有可用帧"))?;
+                    if overlay_cursor {
+                        let mut overlaid = (*pixels.to_rgba()?).clone();
+                        crate::infrastructure::system::host_cursor::overlay(
+                            &mut overlaid,
+                            origin_x,
+                            origin_y,
+                        );
+                        return Ok(CapturedImage::Rgba(Arc::new(overlaid)));
+                    }
+                    return Ok(pixels);
+                }
+                Ok(Some(())) => {
+                    let gdi_frame = self.capture_single(monitor_id, false)?;
+                    if let Some(state) = self.recorder.as_mut() {
+                        state.last = Some(CapturedImage::Rgba(gdi_frame.clone()));
+                    }
+                    if overlay_cursor {
+                        let mut overlaid = (*gdi_frame).clone();
+                        crate::infrastructure::system::host_cursor::overlay(
+                            &mut overlaid,
+                            origin_x,
+                            origin_y,
+                        );
+                        return Ok(CapturedImage::Rgba(Arc::new(overlaid)));
+                    }
+                    return Ok(CapturedImage::Rgba(gdi_frame));
+                }
+                Err(err) => {
+                    let had_last = self
+                        .recorder
+                        .as_ref()
+                        .is_some_and(|state| state.last.is_some());
+                    self.stop_recorder();
+                    if had_last && !retried_reconnect {
+                        tracing::info!(%err, "DXGI 采集会话中断，尝试立即重建");
+                        retried_reconnect = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
-        }
-        let pixels = state
-            .last
-            .clone()
-            .ok_or_else(|| anyhow!("持续屏幕采集没有可用帧"))?;
-        if overlay_cursor {
-            let mut overlaid = (*pixels.to_rgba()?).clone();
-            crate::infrastructure::system::host_cursor::overlay(&mut overlaid, origin_x, origin_y);
-            Ok(CapturedImage::Rgba(Arc::new(overlaid)))
-        } else {
-            Ok(pixels)
         }
     }
 

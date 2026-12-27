@@ -13,7 +13,7 @@ pub mod secure;
 #[path = "secure_stub.rs"]
 pub mod secure;
 #[cfg(windows)]
-pub mod wgc_capture;
+pub mod dxgi_capture;
 
 #[cfg(windows)]
 pub use elevated as elevated_reexport;

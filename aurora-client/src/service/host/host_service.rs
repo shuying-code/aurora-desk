@@ -77,9 +77,9 @@ const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(2);
 const CURSOR_ACTIVE_INTERVAL: Duration = Duration::from_millis(8);
 const CURSOR_IDLE_INTERVAL: Duration = Duration::from_millis(50);
 const CURSOR_IDLE_AFTER: Duration = Duration::from_millis(500);
-/// 事件驱动的 WGC 会在新帧到达时立即唤醒采集；该看门狗仅在桌面完全静止时
+/// 事件驱动的 DXGI 采集会在新帧到达时立即唤醒采集；该看门狗仅在桌面完全静止时
 /// 检查停滞或遗漏的通知。
-const WGC_IDLE_WATCHDOG: Duration = Duration::from_millis(250);
+const CAPTURE_IDLE_WATCHDOG: Duration = Duration::from_millis(250);
 /// 至少每隔这么多个局部更新发送一次完整关键帧。下方的有序投递已确保局部补丁完整，
 /// 因此周期性重同步仅用于防备解码丢失或中途加入的对端。阈值过低会迫使 4K JPEG 会话
 /// 每几百毫秒就执行一次昂贵的整帧编码。
@@ -2200,7 +2200,7 @@ fn capture_stage(
         };
         if *secure.borrow_and_update() {
             // 普通用户会话采集路径无法读取 Winlogon。此标志置位期间由 stream_loop
-            // 的 LocalSystem 辅助进程负责画面与输入投递；同时释放 WGC，以便解锁后
+            // 的 LocalSystem 辅助进程负责画面与输入投递；同时释放持续采集器，以便解锁后
             // 重建干净的新会话而非停留在冻结画面。
             if !was_secure {
                 was_secure = true;
@@ -2245,7 +2245,7 @@ fn capture_stage(
         let capped_fps = quality.target_fps.clamp(1, MAX_TARGET_FPS);
         let interval = Duration::from_secs_f64(1.0 / f64::from(capped_fps));
         let now = tokio::time::Instant::now();
-        // 事件驱动采集：WGC 新帧到达或输入唤醒时若已满足最小帧间隔则立即采集，
+        // 事件驱动采集：新帧到达或输入唤醒时若已满足最小帧间隔则立即采集，
         // 否则把 `next_slot` 排到 `last_capture_at + interval`，避免超过目标帧率（上限 120 FPS）。
         if matches!(wake, CaptureWake::Timer | CaptureWake::Input) {
             if let Some(last) = last_capture_at {
@@ -2269,7 +2269,7 @@ fn capture_stage(
             next_slot = Some(
                 tick_start
                     + if event_driven_idle {
-                        WGC_IDLE_WATCHDOG
+                        CAPTURE_IDLE_WATCHDOG
                     } else {
                         paced
                     },
@@ -2392,7 +2392,7 @@ fn capture_stage(
             }
         };
         // H.264 无法携带 JPEG 式的局部矩形，但也无需为静止桌面发送新的 IDR。
-        // 即便每个像素完全一致，WGC 也可能返回新的 Arc，因此仅靠上方指针比较不够；
+        // 即便每个像素完全一致，采集后端也可能返回新的 Arc，因此仅靠上方指针比较不够；
         // 这里使用快速字节比较跳过静止帧。
         if codec == Codec::H264
             && previous.is_some()
