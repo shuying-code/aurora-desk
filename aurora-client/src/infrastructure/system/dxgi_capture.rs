@@ -2,30 +2,30 @@
 //!
 //! - 替代 Windows Graphics Capture (WGC)，彻底避免 Windows 10/11（含管理员提权运行）
 //!   下被控端屏幕外圈出现黄色采集边框；
-//! - 绑定到目标显示器所属的真实 GPU 适配器创建 D3D11 设备，避免跨卡拷贝；
-//! - 后台采集线程通过 `IDXGIOutputDuplication::AcquireNextFrame` 事件驱动等待新帧，
-//!   在 GPU 端直接 `CopyResource` 到内部纹理后立即 `ReleaseFrame`，不阻塞 DWM；
-//! - 优先使用 GPU `D3D11VideoProcessor` 把 BGRA 纹理转为 BT.709 limited-range NV12，
-//!   回读体积减少 62.5% 且零 CPU 色彩/通道重排开销；若驱动不支持或显示器旋转则自动回退 RGBA 回读；
-//! - 当显示器处于旋转模式（90/180/270）时自动对 RGBA 画面做反向旋转矫正。
+//! - 所有 COM / D3D11 / DXGI 对象严格归属于单个后台采集线程 `aurora-dxgi-capture`，
+//!   杜绝跨线程并发调用 `ID3D11DeviceContext` 与 `IDXGIOutputDuplication`；
+//! - 消费者与后台线程仅通过纯 CPU 帧槽位、原子标志与背压条件变量通信；
+//! - 在 `ReleaseFrame()` 归还桌面共享表面之前强制 `context.Flush()` 并释放源纹理，
+//!   防止在旧版集显驱动上出现 `Map` 失败、显存耗尽或 TDR 设备移除。
 
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use anyhow::{anyhow, Context, Result};
 use image::RgbaImage;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use windows::{
     core::{BOOL, Interface},
     Win32::{
         Foundation::{HMODULE, LPARAM, RECT, TRUE},
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN},
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource,
                 ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
@@ -50,8 +50,8 @@ use windows::{
                     DXGI_SAMPLE_DESC,
                 },
                 CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
-                IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT,
-                DXGI_OUTDUPL_FRAME_INFO,
+                IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+                DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
             },
             Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
         },
@@ -59,6 +59,7 @@ use windows::{
 };
 
 const ACQUIRE_TIMEOUT_MS: u32 = 50;
+const BACKPRESSURE_WAIT: Duration = Duration::from_millis(20);
 
 pub(crate) enum DxgiFrame {
     Rgba(Arc<RgbaImage>),
@@ -69,29 +70,87 @@ pub(crate) enum DxgiFrame {
     },
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DxgiFailure {
+    pub(crate) recoverable: bool,
+    pub(crate) message: String,
+}
+
+struct SharedSlot {
+    frame: Mutex<Option<DxgiFrame>>,
+    consumed: Condvar,
+    prefer_nv12: AtomicBool,
+    has_pending: AtomicBool,
+    closed: AtomicBool,
+    failure: Mutex<Option<DxgiFailure>>,
+    stop: AtomicBool,
+}
+
+impl SharedSlot {
+    fn new(initial_prefer_nv12: bool) -> Self {
+        Self {
+            frame: Mutex::new(None),
+            consumed: Condvar::new(),
+            prefer_nv12: AtomicBool::new(initial_prefer_nv12),
+            has_pending: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            failure: Mutex::new(None),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    fn record_failure(&self, failure: DxgiFailure, notify: Option<&Arc<tokio::sync::Notify>>) {
+        *self.failure.lock() = Some(failure);
+        self.closed.store(true, Ordering::Release);
+        self.consumed.notify_all();
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    fn publish_frame(&self, frame: DxgiFrame, notify: Option<&Arc<tokio::sync::Notify>>) {
+        *self.frame.lock() = Some(frame);
+        self.has_pending.store(true, Ordering::Release);
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+}
+
+struct RgbaStaging {
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
 struct Nv12GpuConverter {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
-    enumerator: ID3D11VideoProcessorEnumerator,
+    _enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
+    bgra_in: ID3D11Texture2D,
+    input_view: ID3D11VideoProcessorInputView,
     nv12_rt: ID3D11Texture2D,
     nv12_staging: ID3D11Texture2D,
     output_view: ID3D11VideoProcessorOutputView,
-    width: u32,
-    height: u32,
+    src_width: u32,
+    src_height: u32,
+    nv12_width: u32,
+    nv12_height: u32,
 }
 
 impl Nv12GpuConverter {
     fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        width: u32,
-        height: u32,
+        src_width: u32,
+        src_height: u32,
     ) -> Result<Self> {
-        let even_w = width & !1;
-        let even_h = height & !1;
+        let even_w = src_width & !1;
+        let even_h = src_height & !1;
         if even_w < 2 || even_h < 2 {
-            return Err(anyhow!("NV12 尺寸过小: {width}x{height}"));
+            return Err(anyhow!("NV12 尺寸过小: {src_width}x{src_height}"));
         }
         unsafe {
             let video_device: ID3D11VideoDevice =
@@ -140,6 +199,50 @@ impl Nv12GpuConverter {
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect));
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
 
+            let bgra_desc = D3D11_TEXTURE2D_DESC {
+                Width: src_width,
+                Height: src_height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut bgra_in = None;
+            device
+                .CreateTexture2D(&bgra_desc, None, Some(&mut bgra_in))
+                .context("创建 NV12 BGRA 输入纹理失败")?;
+            let bgra_in = bgra_in.ok_or_else(|| anyhow!("NV12 BGRA 输入纹理为空"))?;
+
+            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous:
+                    windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+            };
+            let bgra_res: ID3D11Resource = bgra_in.cast().context("转换 BGRA 输入资源失败")?;
+            let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+            video_device
+                .CreateVideoProcessorInputView(
+                    &bgra_res,
+                    &enumerator,
+                    &in_view_desc,
+                    Some(&mut input_view),
+                )
+                .context("创建 VideoProcessor 输入视图失败")?;
+            let input_view = input_view.ok_or_else(|| anyhow!("VideoProcessor 输入视图为空"))?;
+
             let rt_desc = D3D11_TEXTURE2D_DESC {
                 Width: even_w,
                 Height: even_h,
@@ -173,9 +276,10 @@ impl Nv12GpuConverter {
 
             let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
+                Anonymous:
+                    windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
             };
             let rt_res: ID3D11Resource = nv12_rt.cast().context("转换 NV12 RT 资源失败")?;
             let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
@@ -192,45 +296,24 @@ impl Nv12GpuConverter {
             Ok(Self {
                 video_device,
                 video_context,
-                enumerator,
+                _enumerator: enumerator,
                 processor,
+                bgra_in,
+                input_view,
                 nv12_rt,
                 nv12_staging,
                 output_view,
-                width: even_w,
-                height: even_h,
+                src_width,
+                src_height,
+                nv12_width: even_w,
+                nv12_height: even_h,
             })
         }
     }
 
-    fn convert_and_readback(
-        &self,
-        context: &ID3D11DeviceContext,
-        source: &ID3D11Texture2D,
-    ) -> Result<Vec<u8>> {
+    fn convert_and_readback(&self, context: &ID3D11DeviceContext) -> Result<Vec<u8>> {
+        let _ = &self.video_device;
         unsafe {
-            let src_res: ID3D11Resource = source.cast().context("转换源纹理资源失败")?;
-            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
-                    },
-                },
-            };
-            let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
-            self.video_device
-                .CreateVideoProcessorInputView(
-                    &src_res,
-                    &self.enumerator,
-                    &in_view_desc,
-                    Some(&mut input_view),
-                )
-                .context("创建 VideoProcessor 输入视图失败")?;
-            let input_view = input_view.ok_or_else(|| anyhow!("VideoProcessor 输入视图为空"))?;
-
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: TRUE,
                 OutputIndex: 0,
@@ -238,7 +321,7 @@ impl Nv12GpuConverter {
                 PastFrames: 0,
                 FutureFrames: 0,
                 ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: core::mem::ManuallyDrop::new(Some(input_view)),
+                pInputSurface: core::mem::ManuallyDrop::new(Some(self.input_view.clone())),
                 ppFutureSurfaces: std::ptr::null_mut(),
                 ppPastSurfacesRight: std::ptr::null_mut(),
                 pInputSurfaceRight: core::mem::ManuallyDrop::new(None),
@@ -250,7 +333,7 @@ impl Nv12GpuConverter {
                 0,
                 std::slice::from_ref(&stream),
             );
-            // 在 VideoProcessorBlt 调用结束后显式释放 ManuallyDrop 输入视图。
+            // 无论 Blt 成功或失败都立即释放临时 COM 引用，防止泄漏。
             let _ = core::mem::ManuallyDrop::take(&mut stream.pInputSurface);
             blt_res.context("D3D11 VideoProcessorBlt BGRA->NV12 失败")?;
 
@@ -264,8 +347,8 @@ impl Nv12GpuConverter {
                 .Map(Some(&staging_res), 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .context("映射 NV12 staging 纹理失败")?;
 
-            let w = self.width as usize;
-            let h = self.height as usize;
+            let w = self.nv12_width as usize;
+            let h = self.nv12_height as usize;
             let pitch = mapped.RowPitch as usize;
             let src_ptr = mapped.pData as *const u8;
             if src_ptr.is_null() || pitch < w {
@@ -291,37 +374,30 @@ impl Nv12GpuConverter {
     }
 }
 
-struct GpuState {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    latest_bgra: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)>,
-    staging: Option<(ID3D11Texture2D, u32, u32)>,
-    nv12_converter: Option<Nv12GpuConverter>,
-    nv12_supported: bool,
+struct ReleaseFrameGuard<'a>(Option<&'a IDXGIOutputDuplication>);
+
+impl<'a> ReleaseFrameGuard<'a> {
+    fn new(duplication: &'a IDXGIOutputDuplication) -> Self {
+        Self(Some(duplication))
+    }
+
+    fn release(mut self) {
+        if let Some(duplication) = self.0.take() {
+            let _ = unsafe { duplication.ReleaseFrame() };
+        }
+    }
 }
-
-// D3D11 多线程设备与立即上下文在 `Mutex<GpuState>` 互斥保护下跨线程访问是安全的；
-// `ID3D11Device` / `ID3D11DeviceContext` / `ID3D11Texture2D` 等 COM 指针均支持自由线程。
-unsafe impl Send for GpuState {}
-
-struct SendDuplication(IDXGIOutputDuplication);
-// `IDXGIOutputDuplication` 创建后仅被移交至单个后台采集线程独占使用，直至该线程退出并释放。
-unsafe impl Send for SendDuplication {}
-
-struct ReleaseFrameGuard<'a>(&'a IDXGIOutputDuplication);
 
 impl Drop for ReleaseFrameGuard<'_> {
     fn drop(&mut self) {
-        let _ = unsafe { self.0.ReleaseFrame() };
+        if let Some(duplication) = self.0.take() {
+            let _ = unsafe { duplication.ReleaseFrame() };
+        }
     }
 }
 
 pub(crate) struct DxgiMonitorRecorder {
-    gpu: Arc<Mutex<GpuState>>,
-    rotation: DXGI_MODE_ROTATION,
-    has_pending: Arc<AtomicBool>,
-    closed: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    shared: Arc<SharedSlot>,
     worker: Option<JoinHandle<()>>,
     _frame_notify: Option<Arc<tokio::sync::Notify>>,
 }
@@ -330,131 +406,109 @@ impl DxgiMonitorRecorder {
     pub(crate) fn start(
         monitor_id: u32,
         frame_notify: Option<Arc<tokio::sync::Notify>>,
+        initial_prefer_nv12: bool,
     ) -> Result<Self> {
-        let h_monitor = find_hmonitor(monitor_id)
-            .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
-        let (adapter, output1) = find_adapter_and_output_for_monitor(h_monitor)
-            .ok_or_else(|| anyhow!("未找到显示器 {monitor_id} 对应的 DXGI 输出"))?;
-        let (device, context) =
-            create_d3d_device_for_adapter(&adapter).context("创建 D3D11 采集设备失败")?;
-        let duplication = unsafe {
-            output1
-                .DuplicateOutput(&device)
-                .context("创建 DXGI Desktop Duplication 失败")?
-        };
-        let rotation = unsafe { duplication.GetDesc() }.Rotation;
-        let is_identity_rotation = is_identity_rotation(rotation);
-
-        let gpu = Arc::new(Mutex::new(GpuState {
-            device,
-            context,
-            latest_bgra: None,
-            staging: None,
-            nv12_converter: None,
-            nv12_supported: is_identity_rotation,
-        }));
-        let has_pending = Arc::new(AtomicBool::new(false));
-        let closed = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let send_dupl = SendDuplication(duplication);
-        let worker_gpu = gpu.clone();
-        let worker_pending = has_pending.clone();
-        let worker_closed = closed.clone();
-        let worker_stop = stop.clone();
+        let shared = Arc::new(SharedSlot::new(initial_prefer_nv12));
+        let worker_shared = shared.clone();
         let worker_notify = frame_notify.clone();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
+
         let worker = thread::Builder::new()
             .name("aurora-dxgi-capture".into())
             .spawn(move || {
-                capture_loop(
-                    send_dupl,
-                    worker_gpu,
-                    worker_pending,
-                    worker_closed,
-                    worker_stop,
-                    worker_notify,
-                );
+                capture_thread(monitor_id, worker_shared, worker_notify, init_tx);
             })
             .context("创建 DXGI 采集线程失败")?;
 
-        Ok(Self {
-            gpu,
-            rotation,
-            has_pending,
-            closed,
-            stop,
-            worker: Some(worker),
-            _frame_notify: frame_notify,
-        })
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                shared,
+                worker: Some(worker),
+                _frame_notify: frame_notify,
+            }),
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err(anyhow!("DXGI 采集线程初始化时意外退出"))
+            }
+        }
     }
 
     pub(crate) fn has_pending_frame(&self) -> bool {
-        self.has_pending.load(Ordering::Acquire)
+        self.shared.has_pending.load(Ordering::Acquire)
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
+    pub(crate) fn try_take_latest(
+        &mut self,
+        prefer_nv12: bool,
+    ) -> std::result::Result<Option<DxgiFrame>, DxgiFailure> {
+        self.shared.prefer_nv12.store(prefer_nv12, Ordering::Release);
 
-    pub(crate) fn try_take_latest(&mut self, prefer_nv12: bool) -> Result<Option<DxgiFrame>> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(anyhow!("DXGI 桌面复制会话已中断"));
-        }
-        if !self.has_pending.swap(false, Ordering::AcqRel) {
-            return Ok(None);
-        }
-
-        let mut state = self.gpu.lock();
-        let Some((source_texture, _width, _height, format)) = state.latest_bgra.clone() else {
-            return Ok(None);
-        };
-
-        let can_nv12 = prefer_nv12
-            && state.nv12_supported
-            && is_identity_rotation(self.rotation)
-            && format == DXGI_FORMAT_B8G8R8A8_UNORM;
-        if can_nv12 {
-            match copy_texture_to_nv12(&mut state, &source_texture) {
-                Ok((width, height, data)) => {
-                    return Ok(Some(DxgiFrame::Nv12 {
-                        width,
-                        height,
-                        data: Arc::new(data),
-                    }));
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "GPU BGRA->NV12 转换不可用，回退 RGBA 回读");
-                    state.nv12_converter = None;
-                    state.nv12_supported = false;
-                }
-            }
+        let frame = self.shared.frame.lock().take();
+        if let Some(frame) = frame {
+            self.shared.has_pending.store(false, Ordering::Release);
+            self.shared.consumed.notify_one();
+            return Ok(Some(frame));
         }
 
-        let image = copy_texture_to_rgba(&mut state, &source_texture)?;
-        let image = apply_rotation(image, self.rotation);
-        Ok(Some(DxgiFrame::Rgba(Arc::new(image))))
+        if self.shared.closed.load(Ordering::Acquire) {
+            let failure = self.shared.failure.lock().clone().unwrap_or_else(|| DxgiFailure {
+                recoverable: false,
+                message: "DXGI 桌面复制会话已中断".into(),
+            });
+            return Err(failure);
+        }
+
+        Ok(None)
     }
 }
 
 impl Drop for DxgiMonitorRecorder {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.consumed.notify_all();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
-fn capture_loop(
-    duplication: SendDuplication,
-    gpu: Arc<Mutex<GpuState>>,
-    has_pending: Arc<AtomicBool>,
-    closed: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+fn capture_thread(
+    monitor_id: u32,
+    shared: Arc<SharedSlot>,
     frame_notify: Option<Arc<tokio::sync::Notify>>,
+    init_tx: mpsc::SyncSender<Result<()>>,
 ) {
-    let duplication = duplication.0;
-    while !stop.load(Ordering::Acquire) {
+    // 严格按依赖顺序声明所有 COM 对象，确保线程退出时按逆序释放：
+    // nv12_converter / rgba_staging -> duplication -> context -> device。
+    let (device, context, duplication, rotation) = match init_dxgi_on_thread(monitor_id) {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    let _ = init_tx.send(Ok(()));
+
+    let mut rgba_staging: Option<RgbaStaging> = None;
+    let mut nv12_converter: Option<Nv12GpuConverter> = None;
+    let mut nv12_supported = is_identity_rotation(rotation);
+
+    while !shared.stop.load(Ordering::Acquire) {
+        // 背压：等待上一帧被消费者取走，防止静止或慢消费时无节制堆积 GPU 拷贝命令。
+        {
+            let mut guard = shared.frame.lock();
+            while guard.is_some() && !shared.stop.load(Ordering::Acquire) {
+                shared.consumed.wait_for(&mut guard, BACKPRESSURE_WAIT);
+            }
+        }
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         let acquire_res = unsafe {
@@ -464,14 +518,30 @@ fn capture_loop(
             if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
                 continue;
             }
-            tracing::warn!(%err, "DXGI AcquireNextFrame 失败，采集会话将重连");
-            closed.store(true, Ordering::Release);
-            if let Some(notify) = frame_notify.as_ref() {
-                notify.notify_one();
+            if err.code() == DXGI_ERROR_ACCESS_LOST {
+                let message = "DXGI 桌面复制会话失效 (DXGI_ERROR_ACCESS_LOST)".to_string();
+                tracing::warn!("{message}");
+                shared.record_failure(
+                    DxgiFailure {
+                        recoverable: true,
+                        message,
+                    },
+                    frame_notify.as_ref(),
+                );
+                break;
             }
-            return;
+            let message = format_device_error(&device, "DXGI AcquireNextFrame 失败", &err);
+            tracing::warn!("{message}");
+            shared.record_failure(
+                DxgiFailure {
+                    recoverable: false,
+                    message,
+                },
+                frame_notify.as_ref(),
+            );
+            break;
         }
-        let _guard = ReleaseFrameGuard(&duplication);
+        let guard = ReleaseFrameGuard::new(&duplication);
 
         let has_image_update = frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
         if !has_image_update {
@@ -491,71 +561,365 @@ fn capture_loop(
         if src_desc.Width == 0 || src_desc.Height == 0 {
             continue;
         }
-
-        let copy_ok = {
-            let mut state = gpu.lock();
-            let needs_new = !matches!(
-                &state.latest_bgra,
-                Some((_, w, h, fmt))
-                    if *w == src_desc.Width && *h == src_desc.Height && *fmt == src_desc.Format
+        if src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            let message = format!(
+                "DXGI 桌面纹理格式不受支持 (format={}), 回退 GDI 采集",
+                src_desc.Format.0
             );
-            let ready = if needs_new {
-                let dst_desc = D3D11_TEXTURE2D_DESC {
-                    Width: src_desc.Width,
-                    Height: src_desc.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: src_desc.Format,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut tex = None;
-                let created =
-                    unsafe { state.device.CreateTexture2D(&dst_desc, None, Some(&mut tex)) };
-                if created.is_err() {
-                    false
-                } else if let Some(tex) = tex {
-                    state.latest_bgra =
-                        Some((tex, src_desc.Width, src_desc.Height, src_desc.Format));
-                    state.staging = None;
-                    state.nv12_converter = None;
-                    true
-                } else {
-                    false
+            tracing::warn!("{message}");
+            shared.record_failure(
+                DxgiFailure {
+                    recoverable: false,
+                    message,
+                },
+                frame_notify.as_ref(),
+            );
+            break;
+        }
+
+        let want_nv12 = shared.prefer_nv12.load(Ordering::Acquire)
+            && nv12_supported
+            && is_identity_rotation(rotation);
+
+        if want_nv12 {
+            // 切到 NV12 路径时释放 RGBA staging 以节约集显共享内存。
+            rgba_staging = None;
+            let needs_new = !matches!(
+                &nv12_converter,
+                Some(conv) if conv.src_width == src_desc.Width && conv.src_height == src_desc.Height
+            );
+            if needs_new {
+                nv12_converter = None;
+                match Nv12GpuConverter::new(&device, &context, src_desc.Width, src_desc.Height) {
+                    Ok(conv) => nv12_converter = Some(conv),
+                    Err(error) => {
+                        tracing::warn!(error = %format!("{error:#}"), "GPU BGRA->NV12 转换不可用，回退 RGBA 回读");
+                        nv12_supported = false;
+                    }
                 }
-            } else {
-                true
-            };
-            ready
-                && if let Some((dst_tex, _, _, _)) = &state.latest_bgra {
+            }
+
+            if let Some(conv) = nv12_converter.as_ref() {
+                unsafe {
                     if let (Ok(dst_res), Ok(src_res)) = (
-                        dst_tex.cast::<ID3D11Resource>(),
+                        conv.bgra_in.cast::<ID3D11Resource>(),
                         source_texture.cast::<ID3D11Resource>(),
                     ) {
-                        unsafe {
-                            state.context.CopyResource(Some(&dst_res), Some(&src_res));
-                        }
-                        true
-                    } else {
-                        false
+                        context.CopyResource(Some(&dst_res), Some(&src_res));
+                        context.Flush();
                     }
-                } else {
-                    false
                 }
-        };
+                // 先释放源纹理引用并归还桌面帧，再执行可能阻塞的 GPU Blt 与 Map。
+                drop(source_texture);
+                drop(resource);
+                guard.release();
 
-        if copy_ok {
-            has_pending.store(true, Ordering::Release);
-            if let Some(notify) = frame_notify.as_ref() {
-                notify.notify_one();
+                match conv.convert_and_readback(&context) {
+                    Ok(data) => {
+                        shared.publish_frame(
+                            DxgiFrame::Nv12 {
+                                width: conv.nv12_width,
+                                height: conv.nv12_height,
+                                data: Arc::new(data),
+                            },
+                            frame_notify.as_ref(),
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        if let Some(reason) = device_removed_reason(&device) {
+                            let message = format!(
+                                "GPU BGRA->NV12 转换失败且设备已移除: {error:#}; {reason}"
+                            );
+                            tracing::warn!("{message}");
+                            shared.record_failure(
+                                DxgiFailure {
+                                    recoverable: false,
+                                    message,
+                                },
+                                frame_notify.as_ref(),
+                            );
+                            break;
+                        }
+                        tracing::warn!(error = %format!("{error:#}"), "GPU BGRA->NV12 转换失败，回退 RGBA 回读");
+                        let fallback_bgra = conv.bgra_in.clone();
+                        nv12_converter = None;
+                        nv12_supported = false;
+
+                        match copy_texture_to_rgba_via_staging(
+                            &device,
+                            &context,
+                            &mut rgba_staging,
+                            &fallback_bgra,
+                            src_desc,
+                            rotation,
+                        ) {
+                            Ok(image) => {
+                                shared.publish_frame(
+                                    DxgiFrame::Rgba(Arc::new(image)),
+                                    frame_notify.as_ref(),
+                                );
+                            }
+                            Err(rgba_err) => {
+                                let message = format_device_error_anyhow(
+                                    &device,
+                                    "NV12 回退 RGBA 拷贝/映射失败",
+                                    &rgba_err,
+                                );
+                                tracing::warn!("{message}");
+                                shared.record_failure(
+                                    DxgiFailure {
+                                        recoverable: false,
+                                        message,
+                                    },
+                                    frame_notify.as_ref(),
+                                );
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
         }
+
+        // RGBA 单跳直拷路径：释放 NV12 转换器节约显存，不再维护额外的 latest_bgra 默认纹理。
+        nv12_converter = None;
+        let staging_res = match ensure_rgba_staging(
+            &device,
+            &mut rgba_staging,
+            src_desc.Width,
+            src_desc.Height,
+            src_desc.Format,
+        ) {
+            Ok(res) => res,
+            Err(error) => {
+                let message =
+                    format_device_error_anyhow(&device, "创建 DXGI staging 纹理失败", &error);
+                tracing::warn!("{message}");
+                shared.record_failure(
+                    DxgiFailure {
+                        recoverable: false,
+                        message,
+                    },
+                    frame_notify.as_ref(),
+                );
+                break;
+            }
+        };
+
+        let src_res = match source_texture.cast::<ID3D11Resource>() {
+            Ok(res) => res,
+            Err(err) => {
+                let message = format_device_error(&device, "转换 DXGI 源纹理资源失败", &err);
+                tracing::warn!("{message}");
+                shared.record_failure(
+                    DxgiFailure {
+                        recoverable: false,
+                        message,
+                    },
+                    frame_notify.as_ref(),
+                );
+                break;
+            }
+        };
+
+        unsafe {
+            context.CopyResource(Some(&staging_res), Some(&src_res));
+            context.Flush();
+        }
+        // 在 CPU 等待 GPU Map 前先释放源纹理并归还 DWM 桌面帧。
+        drop(src_res);
+        drop(source_texture);
+        drop(resource);
+        guard.release();
+
+        match map_staging_to_rgba(&context, &staging_res, src_desc.Width, src_desc.Height) {
+            Ok(image) => {
+                let image = apply_rotation(image, rotation);
+                shared.publish_frame(DxgiFrame::Rgba(Arc::new(image)), frame_notify.as_ref());
+            }
+            Err(error) => {
+                let message =
+                    format_device_error_anyhow(&device, "映射 DXGI staging 纹理失败", &error);
+                tracing::warn!("{message}");
+                shared.record_failure(
+                    DxgiFailure {
+                        recoverable: false,
+                        message,
+                    },
+                    frame_notify.as_ref(),
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn init_dxgi_on_thread(
+    monitor_id: u32,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIOutputDuplication, DXGI_MODE_ROTATION)> {
+    let h_monitor = find_hmonitor(monitor_id).ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
+    let (adapter, output1) = find_adapter_and_output_for_monitor(h_monitor)
+        .ok_or_else(|| anyhow!("未找到显示器 {monitor_id} 对应的 DXGI 输出"))?;
+    let (device, context) =
+        create_d3d_device_for_adapter(&adapter).context("创建 D3D11 采集设备失败")?;
+    let duplication = unsafe {
+        output1
+            .DuplicateOutput(&device)
+            .context("创建 DXGI Desktop Duplication 失败")?
+    };
+    let rotation = unsafe { duplication.GetDesc() }.Rotation;
+    Ok((device, context, duplication, rotation))
+}
+
+fn copy_texture_to_rgba_via_staging(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    rgba_staging: &mut Option<RgbaStaging>,
+    source: &ID3D11Texture2D,
+    src_desc: D3D11_TEXTURE2D_DESC,
+    rotation: DXGI_MODE_ROTATION,
+) -> Result<RgbaImage> {
+    let staging_res =
+        ensure_rgba_staging(device, rgba_staging, src_desc.Width, src_desc.Height, src_desc.Format)?;
+    let src_res: ID3D11Resource = source.cast().context("转换源纹理资源失败")?;
+    unsafe {
+        context.CopyResource(Some(&staging_res), Some(&src_res));
+        context.Flush();
+    }
+    let image = map_staging_to_rgba(context, &staging_res, src_desc.Width, src_desc.Height)?;
+    Ok(apply_rotation(image, rotation))
+}
+
+fn ensure_rgba_staging(
+    device: &ID3D11Device,
+    slot: &mut Option<RgbaStaging>,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Resource> {
+    let needs_new = !matches!(
+        slot.as_ref(),
+        Some(st) if st.width == width && st.height == height && st.format == format
+    );
+    if needs_new {
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        unsafe {
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .context("创建 DXGI staging 纹理失败")?;
+        }
+        let texture = staging.ok_or_else(|| anyhow!("CreateTexture2D 返回空"))?;
+        *slot = Some(RgbaStaging {
+            texture,
+            width,
+            height,
+            format,
+        });
+    }
+    slot.as_ref()
+        .expect("staging ready")
+        .texture
+        .cast::<ID3D11Resource>()
+        .context("转换 staging 资源失败")
+}
+
+fn map_staging_to_rgba(
+    context: &ID3D11DeviceContext,
+    staging_res: &ID3D11Resource,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage> {
+    unsafe {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(Some(staging_res), 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .context("Map(D3D11_MAP_READ) 失败")?;
+
+        let row_bytes = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| {
+                context.Unmap(Some(staging_res), 0);
+                anyhow!("DXGI 纹理宽度溢出")
+            })?;
+        let total_bytes = row_bytes
+            .checked_mul(height as usize)
+            .ok_or_else(|| {
+                context.Unmap(Some(staging_res), 0);
+                anyhow!("DXGI 纹理大小溢出")
+            })?;
+        let src_ptr = mapped.pData as *const u8;
+        let row_pitch = mapped.RowPitch as usize;
+
+        if src_ptr.is_null() || row_pitch < row_bytes {
+            context.Unmap(Some(staging_res), 0);
+            return Err(anyhow!("DXGI 映射内存无效"));
+        }
+
+        let mut rgba = vec![0u8; total_bytes];
+        for row in 0..height as usize {
+            let src_row = std::slice::from_raw_parts(src_ptr.add(row * row_pitch), row_bytes);
+            let dst_row = &mut rgba[row * row_bytes..(row + 1) * row_bytes];
+            // 小端序 BGRA (0xAA_RR_GG_BB) -> RGBA (0xFF_BB_GG_RR)，便于 LLVM 自动向量化。
+            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let px = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
+                let rgba_px = (px & 0x0000_FF00)
+                    | ((px & 0x00FF_0000) >> 16)
+                    | ((px & 0x0000_00FF) << 16)
+                    | 0xFF00_0000;
+                dst.copy_from_slice(&rgba_px.to_ne_bytes());
+            }
+        }
+
+        context.Unmap(Some(staging_res), 0);
+        RgbaImage::from_raw(width, height, rgba).ok_or_else(|| anyhow!("构造 DXGI RgbaImage 失败"))
+    }
+}
+
+fn device_removed_reason(device: &ID3D11Device) -> Option<String> {
+    match unsafe { device.GetDeviceRemovedReason() } {
+        Ok(()) => None,
+        Err(err) => Some(format!(
+            "DeviceRemovedReason=0x{:08X} ({})",
+            err.code().0 as u32,
+            err.message()
+        )),
+    }
+}
+
+fn format_device_error(device: &ID3D11Device, prefix: &str, err: &windows::core::Error) -> String {
+    let base = format!(
+        "{prefix}: 0x{:08X} ({})",
+        err.code().0 as u32,
+        err.message()
+    );
+    match device_removed_reason(device) {
+        Some(reason) => format!("{base}; {reason}"),
+        None => base,
+    }
+}
+
+fn format_device_error_anyhow(device: &ID3D11Device, prefix: &str, err: &anyhow::Error) -> String {
+    let base = format!("{prefix}: {err:#}");
+    match device_removed_reason(device) {
+        Some(reason) => format!("{base}; {reason}"),
+        None => base,
     }
 }
 
@@ -572,114 +936,6 @@ fn apply_rotation(image: RgbaImage, rotation: DXGI_MODE_ROTATION) -> RgbaImage {
         image::imageops::rotate90(&image)
     } else {
         image
-    }
-}
-
-fn copy_texture_to_nv12(
-    state: &mut GpuState,
-    source: &ID3D11Texture2D,
-) -> Result<(u32, u32, Vec<u8>)> {
-    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe {
-        source.GetDesc(&mut src_desc);
-    }
-    let even_w = src_desc.Width & !1;
-    let even_h = src_desc.Height & !1;
-    if even_w < 2 || even_h < 2 {
-        return Err(anyhow!("DXGI NV12 纹理尺寸无效"));
-    }
-    let needs_new = !matches!(
-        &state.nv12_converter,
-        Some(conv) if conv.width == even_w && conv.height == even_h
-    );
-    if needs_new {
-        let conv = Nv12GpuConverter::new(&state.device, &state.context, even_w, even_h)?;
-        state.nv12_converter = Some(conv);
-    }
-    let conv = state.nv12_converter.as_ref().expect("nv12 converter ready");
-    let data = conv.convert_and_readback(&state.context, source)?;
-    Ok((conv.width, conv.height, data))
-}
-
-fn copy_texture_to_rgba(state: &mut GpuState, source: &ID3D11Texture2D) -> Result<RgbaImage> {
-    unsafe {
-        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-        source.GetDesc(&mut src_desc);
-        let width = src_desc.Width;
-        let height = src_desc.Height;
-        if width == 0 || height == 0 {
-            return Err(anyhow!("DXGI 纹理尺寸为空"));
-        }
-
-        let needs_staging = !matches!(
-            &state.staging,
-            Some((_, cached_w, cached_h)) if *cached_w == width && *cached_h == height
-        );
-        if needs_staging {
-            let mut staging_desc = src_desc;
-            staging_desc.MipLevels = 1;
-            staging_desc.ArraySize = 1;
-            staging_desc.SampleDesc.Count = 1;
-            staging_desc.SampleDesc.Quality = 0;
-            staging_desc.BindFlags = 0;
-            staging_desc.MiscFlags = 0;
-            staging_desc.Usage = D3D11_USAGE_STAGING;
-            staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-
-            let mut staging = None;
-            state
-                .device
-                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                .context("创建 DXGI staging 纹理失败")?;
-            let staging = staging.ok_or_else(|| anyhow!("CreateTexture2D 返回空"))?;
-            state.staging = Some((staging, width, height));
-        }
-
-        let staging = &state.staging.as_ref().expect("staging ready").0;
-        let dst_resource: ID3D11Resource = staging.cast().context("转换 staging 资源失败")?;
-        let src_resource: ID3D11Resource = source.cast().context("转换 source 资源失败")?;
-        state
-            .context
-            .CopyResource(Some(&dst_resource), Some(&src_resource));
-
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        state
-            .context
-            .Map(Some(&dst_resource), 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .context("映射 DXGI staging 纹理失败")?;
-
-        let row_bytes = (width as usize)
-            .checked_mul(4)
-            .ok_or_else(|| anyhow!("DXGI 纹理宽度溢出"))?;
-        let total_bytes = row_bytes
-            .checked_mul(height as usize)
-            .ok_or_else(|| anyhow!("DXGI 纹理大小溢出"))?;
-        let mut rgba = vec![0u8; total_bytes];
-        let src_ptr = mapped.pData as *const u8;
-        let row_pitch = mapped.RowPitch as usize;
-
-        if src_ptr.is_null() || row_pitch < row_bytes {
-            state.context.Unmap(Some(&dst_resource), 0);
-            return Err(anyhow!("DXGI 映射内存无效"));
-        }
-
-        for row in 0..height as usize {
-            let src_row = std::slice::from_raw_parts(src_ptr.add(row * row_pitch), row_bytes);
-            let dst_row = &mut rgba[row * row_bytes..(row + 1) * row_bytes];
-            // 小端序 BGRA (0xAA_RR_GG_BB) -> RGBA (0xFF_BB_GG_RR)，便于 LLVM 自动向量化。
-            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                let px = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
-                let rgba_px = (px & 0x0000_FF00)
-                    | ((px & 0x00FF_0000) >> 16)
-                    | ((px & 0x0000_00FF) << 16)
-                    | 0xFF00_0000;
-                dst.copy_from_slice(&rgba_px.to_ne_bytes());
-            }
-        }
-
-        state.context.Unmap(Some(&dst_resource), 0);
-        RgbaImage::from_raw(width, height, rgba)
-            .ok_or_else(|| anyhow!("构造 DXGI RgbaImage 失败"))
     }
 }
 

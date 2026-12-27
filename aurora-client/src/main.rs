@@ -240,11 +240,39 @@ fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         Ok(best)
     }));
 
+    setup.device_descriptor = std::sync::Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::default()
+        };
+        let max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d.min(8192);
+        wgpu::DeviceDescriptor {
+            label: Some("aurora wgpu device"),
+            required_features: wgpu::Features::default(),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d,
+                ..base_limits
+            },
+            // 优先控制集显共享显存占用，避免多任务/采集并存时触发 0x8007000E。
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+        }
+    });
+
     eframe::egui_wgpu::WgpuConfiguration {
         present_mode: wgpu::PresentMode::AutoNoVsync,
         desired_maximum_frame_latency: Some(1),
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
-        ..Default::default()
+        on_surface_error: std::sync::Arc::new(|err| match err {
+            wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                log::warn!("wgpu surface error ({err:?}); recreating surface");
+                eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+            }
+            other => {
+                log::warn!("wgpu surface error ({other:?}); skipping frame");
+                eframe::egui_wgpu::SurfaceErrorAction::SkipFrame
+            }
+        }),
     }
 }
 

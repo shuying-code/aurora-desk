@@ -97,6 +97,10 @@ pub struct CaptureCache {
     recorder: Option<RecorderState>,
     #[cfg(windows)]
     recorder_retry_at: Option<Instant>,
+    #[cfg(windows)]
+    last_reconnect_at: Option<Instant>,
+    #[cfg(windows)]
+    consecutive_recorder_failures: u32,
 }
 
 /// 平台显示器句柄及其物理像素原点，缓存后光标叠加层无需每帧重新读取 DEVMODE。
@@ -190,6 +194,16 @@ struct RecorderState {
     monitor_id: u32,
     recorder: crate::infrastructure::system::dxgi_capture::DxgiMonitorRecorder,
     last: Option<CapturedImage>,
+    delivered_dxgi_frame: bool,
+}
+
+#[cfg(any(windows, test))]
+fn recorder_backoff_duration(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => Duration::from_secs(15),
+        2 => Duration::from_secs(60),
+        _ => Duration::from_secs(300),
+    }
 }
 
 impl CaptureCache {
@@ -201,6 +215,10 @@ impl CaptureCache {
             recorder: None,
             #[cfg(windows)]
             recorder_retry_at: None,
+            #[cfg(windows)]
+            last_reconnect_at: None,
+            #[cfg(windows)]
+            consecutive_recorder_failures: 0,
         };
         cache.refresh()?;
         Ok(cache)
@@ -258,9 +276,17 @@ impl CaptureCache {
             match self.capture_from_recorder(monitor_id, overlay_cursor, want_nv12) {
                 Ok(pixels) => return Ok(pixels),
                 Err(error) => {
-                    tracing::warn!(%error, "persistent screen capture unavailable; using fallback");
+                    self.consecutive_recorder_failures =
+                        self.consecutive_recorder_failures.saturating_add(1);
+                    let backoff = recorder_backoff_duration(self.consecutive_recorder_failures);
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        failures = self.consecutive_recorder_failures,
+                        backoff_secs = backoff.as_secs(),
+                        "persistent screen capture unavailable; using fallback"
+                    );
                     self.stop_recorder();
-                    self.recorder_retry_at = Some(Instant::now() + Duration::from_secs(10));
+                    self.recorder_retry_at = Some(Instant::now() + backoff);
                 }
             }
         }
@@ -346,11 +372,13 @@ impl CaptureCache {
                 let recorder = crate::infrastructure::system::dxgi_capture::DxgiMonitorRecorder::start(
                     monitor_id,
                     self.frame_notify.clone(),
+                    prefer_nv12,
                 )?;
                 self.recorder = Some(RecorderState {
                     monitor_id,
                     recorder,
                     last: None,
+                    delivered_dxgi_frame: false,
                 });
             }
             let (origin_x, origin_y) = self
@@ -370,6 +398,7 @@ impl CaptureCache {
                     data,
                 },
             };
+            let mut got_dxgi_frame = false;
             let take_res = {
                 let state = self
                     .recorder
@@ -379,18 +408,19 @@ impl CaptureCache {
                 match state.recorder.try_take_latest(prefer_nv12) {
                     Ok(Some(frame)) => {
                         state.last = Some(wrap(frame));
+                        state.delivered_dxgi_frame = true;
+                        got_dxgi_frame = true;
                         Ok(None)
                     }
                     Ok(None) if had_last => Ok(None),
                     Ok(None) => {
                         let deadline = Instant::now() + Duration::from_millis(250);
                         loop {
-                            if state.recorder.is_closed() {
-                                break Err(anyhow!("DXGI 桌面复制会话已中断"));
-                            }
                             match state.recorder.try_take_latest(prefer_nv12) {
                                 Ok(Some(frame)) => {
                                     state.last = Some(wrap(frame));
+                                    state.delivered_dxgi_frame = true;
+                                    got_dxgi_frame = true;
                                     break Ok(None);
                                 }
                                 Ok(None) => {
@@ -408,6 +438,9 @@ impl CaptureCache {
                     Err(err) => Err(err),
                 }
             };
+            if got_dxgi_frame {
+                self.consecutive_recorder_failures = 0;
+            }
             match take_res {
                 Ok(None) => {
                     let pixels = self
@@ -443,17 +476,24 @@ impl CaptureCache {
                     return Ok(CapturedImage::Rgba(gdi_frame));
                 }
                 Err(err) => {
-                    let had_last = self
+                    let delivered = self
                         .recorder
                         .as_ref()
-                        .is_some_and(|state| state.last.is_some());
+                        .is_some_and(|state| state.delivered_dxgi_frame);
                     self.stop_recorder();
-                    if had_last && !retried_reconnect {
-                        tracing::info!(%err, "DXGI 采集会话中断，尝试立即重建");
+                    let can_reconnect = err.recoverable
+                        && delivered
+                        && !retried_reconnect
+                        && self
+                            .last_reconnect_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+                    if can_reconnect {
+                        tracing::info!(error = %err.message, "DXGI 采集会话中断，尝试立即重建");
+                        self.last_reconnect_at = Some(Instant::now());
                         retried_reconnect = true;
                         continue;
                     }
-                    return Err(err);
+                    return Err(anyhow!("{}", err.message));
                 }
             }
         }
@@ -469,6 +509,8 @@ impl CaptureCache {
         {
             self.stop_recorder();
             self.recorder_retry_at = None;
+            self.last_reconnect_at = None;
+            self.consecutive_recorder_failures = 0;
         }
     }
 
@@ -1160,5 +1202,14 @@ mod tests {
         assert!(patch
             .pixels()
             .all(|pixel| *pixel == Rgba([10, 20, 30, 255])));
+    }
+
+    #[test]
+    fn recorder_backoff_scales_and_caps() {
+        assert_eq!(recorder_backoff_duration(0), Duration::from_secs(15));
+        assert_eq!(recorder_backoff_duration(1), Duration::from_secs(15));
+        assert_eq!(recorder_backoff_duration(2), Duration::from_secs(60));
+        assert_eq!(recorder_backoff_duration(3), Duration::from_secs(300));
+        assert_eq!(recorder_backoff_duration(10), Duration::from_secs(300));
     }
 }
