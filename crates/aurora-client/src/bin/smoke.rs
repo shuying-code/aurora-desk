@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aurora_client::{
+use aurora_client_lib::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
     FileDirection, TransportStats,
 };
@@ -578,7 +578,7 @@ async fn run() -> Result<(), String> {
 #[cfg(windows)]
 async fn verify_local_input(
     session: &mut ControllerSession,
-    frame: &aurora_client::RemoteFrame,
+    frame: &aurora_client_lib::RemoteFrame,
     monitor: &aurora_proto::MonitorInfo,
 ) -> Result<(), String> {
     let before = cursor_position()?;
@@ -680,7 +680,7 @@ async fn verify_local_input(
     Ok(())
 }
 
-fn save_png(path: &std::path::Path, frame: &aurora_client::RemoteFrame) -> Result<(), String> {
+fn save_png(path: &std::path::Path, frame: &aurora_client_lib::RemoteFrame) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|err| format!("创建输出目录失败: {err}"))?;
@@ -711,7 +711,7 @@ fn write_marker(path: Option<&std::path::Path>) -> Result<(), String> {
 async fn wait_for_reconnect(
     session: &mut ControllerSession,
     deadline: tokio::time::Instant,
-) -> Result<aurora_client::RemoteFrame, String> {
+) -> Result<aurora_client_lib::RemoteFrame, String> {
     let mut saw_disconnect = false;
     let mut saw_connected = false;
     loop {

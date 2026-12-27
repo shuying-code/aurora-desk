@@ -1,10 +1,11 @@
 //! Windows secure-desktop bridge.
 //!
 //! A LocalSystem service starts a short-lived helper on `winsta0\Winlogon`.
-//! The helper captures the lock desktop with GDI and injects input with
+//! The helper captures any Windows secure desktop (Win+L lock screen, UAC
+//! consent prompt, Ctrl+Alt+Del SAS) with GDI and injects input with
 //! `SendInput`; the normal user process never needs secure-desktop access. IPC
-//! uses a per-install token, and the helper refuses to start unless the WTS
-//! session is locked; it follows the current input desktop (Default/Winlogon).
+//! uses a per-install token, and the helper follows the current input desktop
+//! (Default/Winlogon) until the host closes the channel.
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_proto::{KeyEvent, MouseButton, MouseEventKind};
@@ -55,7 +56,6 @@ use windows_sys::Win32::{
     },
     System::{
         Pipes::{ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, WaitNamedPipeW},
-        RemoteDesktop::WTSGetActiveConsoleSessionId,
         Services::{
             ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW,
             DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW, QueryServiceStatus,
@@ -90,7 +90,7 @@ use windows_sys::Win32::{
     },
 };
 
-const SECURE_PROTOCOL_VERSION: u16 = 2;
+const SECURE_PROTOCOL_VERSION: u16 = 3;
 pub const SECURE_SERVICE_FLAG: &str = "--secure-service";
 const SERVICE_NAME: &str = "AuroraDeskSecure";
 const SERVICE_DISPLAY_NAME: &str = "Aurora Desk Secure Desktop";
@@ -114,7 +114,6 @@ const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
 const BROKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const HELPER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const HELPER_IDLE_POLL: Duration = Duration::from_millis(250);
 const HELPER_MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Winlogon is often completely static. Resend an unchanged frame at a low
 /// cadence so the host can distinguish "screen is idle" from "capture thread
@@ -568,12 +567,12 @@ fn run_lock_probe(args: &[String]) -> Result<()> {
             plog(&format!("state active={active:?} locked={locked:?}"));
             last_state = Some(state);
         }
-        if active == Some(true) && locked == Some(true) {
+        if active == Some(true) {
             break;
         }
         if wait_start.elapsed() >= Duration::from_secs(60) {
-            plog("timeout waiting for active=Some(true) and locked=Some(true)");
-            bail!("等待锁屏状态超时");
+            plog("timeout waiting for active=Some(true)");
+            bail!("等待安全桌面状态超时");
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -837,9 +836,8 @@ fn handle_broker_client(pipe: &mut File, helper_process: &mut Option<HANDLE>) ->
     {
         bail!("无法读取客户端会话");
     }
-    let active_session = unsafe { WTSGetActiveConsoleSessionId() };
-    if client_session != active_session {
-        bail!("安全桌面请求来自非当前控制台会话");
+    if client_session == 0 || client_session == u32::MAX {
+        bail!("安全桌面请求来自非交互式会话");
     }
     let BrokerRequest::Launch {
         token,
@@ -891,7 +889,8 @@ fn handle_broker_client(pipe: &mut File, helper_process: &mut Option<HANDLE>) ->
     let suffix = format!("{}-{}", std::process::id(), &helper_token[..16]);
     let pipe_name = format!(r"\\.\pipe\aurora-desk-secure-frames-{suffix}");
     let input_pipe_name = format!(r"\\.\pipe\aurora-desk-secure-input-{suffix}");
-    let (pid, process) = launch_session_helper(&pipe_name, &input_pipe_name, &helper_token)?;
+    let (pid, process) =
+        launch_session_helper(client_session, &pipe_name, &input_pipe_name, &helper_token)?;
     log_service(&format!(
         "launched secure helper pid={pid} rect={}x{}",
         rect.width, rect.height
@@ -908,10 +907,14 @@ fn handle_broker_client(pipe: &mut File, helper_process: &mut Option<HANDLE>) ->
     )
 }
 
-fn launch_session_helper(pipe: &str, input_pipe: &str, token: &str) -> Result<(u32, HANDLE)> {
-    let session = unsafe { WTSGetActiveConsoleSessionId() };
-    if session == u32::MAX {
-        bail!("没有活动控制台会话");
+fn launch_session_helper(
+    session: u32,
+    pipe: &str,
+    input_pipe: &str,
+    token: &str,
+) -> Result<(u32, HANDLE)> {
+    if session == 0 || session == u32::MAX {
+        bail!("没有活动交互式会话");
     }
     enable_privilege(SE_ASSIGNPRIMARYTOKEN_NAME)
         .context("LocalSystem 服务缺少 SeAssignPrimaryTokenPrivilege")?;
@@ -1519,19 +1522,6 @@ fn run_session_helper(
     // Without per-monitor awareness the helper receives scaled coordinates
     // and BitBlt reads a truncated rectangle on 125%/150% displays.
     crate::platform::become_dpi_aware();
-    let mut locked = crate::platform::session_is_locked();
-    if locked.is_none() {
-        for _ in 0..3 {
-            thread::sleep(Duration::from_millis(100));
-            locked = crate::platform::session_is_locked();
-            if locked.is_some() {
-                break;
-            }
-        }
-    }
-    if locked != Some(true) {
-        bail!("当前不是 Windows 锁屏状态；UAC 安全桌面拒绝远程输入");
-    }
     let desktop =
         attach_to_input_desktop().context("安全桌面助手无法附加到当前输入桌面")?;
     log_service(&format!(
@@ -1689,18 +1679,13 @@ fn run_session_helper(
     let mut held_buttons = [false; 3];
     loop {
         let request =
-            match read_message_while_locked::<HelperRequest>(&mut input_pipe, &service_down) {
+            match read_message_while_active::<HelperRequest>(&mut input_pipe, &service_down) {
                 Ok(Some(request)) => request,
                 Ok(None) | Err(_) => break,
             };
-        // The thread desktop stays attached to the previous desktop after a
-        // lock-screen switch (LockApp on Default <-> LogonUI on Winlogon).
-        // Re-check the WTS lock state before every injection so a stale helper
-        // can never keep typing after unlock, and follow the active input
-        // desktop while locked.
-        if crate::platform::session_is_locked() != Some(true) {
-            break;
-        }
+        // Follow the active input desktop seamlessly (Winlogon <-> Default)
+        // for lock screens, UAC consent prompts, and SAS screens until the
+        // host closes the channel or sends Stop.
         if let Ok(Some(name)) = sync_input_desktop() {
             log_service(&format!(
                 "secure helper input thread switched to desktop {name}"
@@ -1829,17 +1814,9 @@ fn capture_loop(
     let mut previous: Option<Vec<u8>> = None;
     let mut last_cursor: Option<(i32, i32, bool)> = None;
     let mut last_sent: Option<Instant> = None;
-    let mut last_lock_check = Instant::now();
     let mut consecutive_failures = 0u32;
     while !stop.load(Ordering::Acquire) {
         let started = Instant::now();
-        if last_lock_check.elapsed() >= HELPER_IDLE_POLL {
-            if crate::platform::session_is_locked() != Some(true) {
-                stop.store(true, Ordering::Release);
-                break;
-            }
-            last_lock_check = Instant::now();
-        }
         match sync_input_desktop() {
             Ok(Some(name)) => {
                 log_service(&format!("secure capture switched to desktop {name}"));
@@ -2551,25 +2528,18 @@ fn read_message_timeout<T: DeserializeOwned>(reader: &mut File, timeout: Duratio
     bincode::deserialize(&data).context("解析 IPC 消息失败")
 }
 
-/// Waits for one helper request without ever blocking past a lock-state
-/// change. Returning `None` tells the helper to shut down.
-fn read_message_while_locked<T: DeserializeOwned>(
+/// Waits for one helper request until the service shuts down or the pipe closes.
+/// Returning `None` tells the helper to shut down.
+fn read_message_while_active<T: DeserializeOwned>(
     reader: &mut File,
     service_down: &AtomicBool,
 ) -> Result<Option<T>> {
-    let mut last_lock_check = Instant::now();
     loop {
         if service_down.load(Ordering::Acquire) {
             return Ok(None);
         }
-        if last_lock_check.elapsed() >= HELPER_IDLE_POLL {
-            if crate::platform::session_is_locked() != Some(true) {
-                return Ok(None);
-            }
-            last_lock_check = Instant::now();
-        }
         if pipe_available(reader)? == 0 {
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(5));
             continue;
         }
         return read_message_timeout(reader, HELPER_MESSAGE_TIMEOUT).map(Some);
@@ -2953,7 +2923,7 @@ mod tests {
     fn version_marker_binds_protocol_version_and_binary_hash() {
         let marker = expected_version_marker("abc123");
         assert!(marker.starts_with(&format!("{SECURE_PROTOCOL_VERSION};")));
-        assert_eq!(SECURE_PROTOCOL_VERSION, 2);
+        assert_eq!(SECURE_PROTOCOL_VERSION, 3);
         assert!(marker.contains(env!("CARGO_PKG_VERSION")));
         assert!(marker.ends_with(";abc123"));
     }

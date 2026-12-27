@@ -144,6 +144,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         &args.input_helper_token,
         &args.input_helper_user_sid,
     );
+    #[cfg(windows)]
+    crate::elevated::ensure_elevated_or_exit();
     if args.list_gpus {
         print_gpu_report();
         return Ok(());

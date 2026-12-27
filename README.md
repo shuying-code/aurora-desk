@@ -376,10 +376,9 @@ Windows 下 `aurora-client.exe` 按 GUI 子系统链接，双击启动不会再�
 Windows 上的任务管理器等管理员窗口由被控端在程序启动时集中请求一次 UAC
 授权，运行期间不再弹窗（可在设置中关闭）。同一次授权还会把随客户端分发的
 `aurora-secure-service.exe` 安装到 `%ProgramFiles%\Aurora Desk`，注册为
-LocalSystem 自动启动服务，用于在 `Win+L` 锁屏后采集 Winlogon 安全桌面并
-转发真实键鼠输入；被控端开启远程键鼠时，主控端可直接输入锁屏密码解锁。
-UAC 安全桌面仍不开放远程键鼠，避免自动点击权限提示。UAC 安全桌面和受保护
-视频的采集仍取决于 Windows 版本与内容保护策略。服务需要管理员权限安装，
+LocalSystem 自动启动服务，用于在 `Win+L` 锁屏、UAC 安全桌面等场景下采集
+Winlogon 安全桌面并转发真实键鼠输入；被控端开启远程键鼠时，主控端可完整查看
+画面并直接进行键鼠操作。受保护视频的采集仍取决于 Windows 版本与内容保护策略。服务需要管理员权限安装，
 可用 `aurora-secure-service.exe --uninstall` 卸载。该锁屏路径需在目标
 Windows 版本上完成真实 `Win+L` 验收，不能仅以同机回环截图替代。
 坐标语义是“采集帧内归一化 0..1”，host 再映射到 DPI 缩放后的逻辑桌面坐标；

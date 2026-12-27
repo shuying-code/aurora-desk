@@ -609,7 +609,8 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
             target_fps: config.target_fps.clamp(30, MAX_TARGET_FPS),
             monitor_id: None,
         },
-        secure_input: primary && config.allow_input && config.elevate_input,
+        secure_capture: primary,
+        secure_input: primary && config.allow_input,
         injector,
         allow_clipboard: primary && config.allow_clipboard,
     };
@@ -666,8 +667,11 @@ struct SharedState {
     secure_target: CaptureTarget,
     quality: QualityUpdate,
     injector: Option<InputInjector>,
-    /// Only the primary controller of a session that explicitly enabled
-    /// remote input may drive the Winlogon helper.
+    /// Only the primary controller attaches to the single-helper secure
+    /// desktop service so secondary read-only viewers never interrupt it.
+    secure_capture: bool,
+    /// Only the primary controller of a session that enabled remote input may
+    /// forward mouse/keyboard events to the secure desktop helper.
     secure_input: bool,
     allow_clipboard: bool,
 }
@@ -957,17 +961,16 @@ async fn stream_loop(
     let mut secure_active = platform::secure_desktop_active().unwrap_or(true);
     #[cfg(not(windows))]
     let mut secure_active = platform::secure_desktop_active().unwrap_or(false);
-    let mut secure_locked = platform::session_is_locked() == Some(true);
     if secure_active {
         if let Some(injector) = state.injector.as_mut() {
             injector.set_enabled(false);
         }
-        let reason = if !state.secure_input {
-            "被控端未开启远程键鼠，锁屏界面只能在本机操作。"
-        } else if !secure_locked {
-            "检测到 Windows UAC 安全桌面；为保护系统权限边界，不开放远程键鼠。"
+        let reason = if !state.secure_capture {
+            "当前为只读观看，主控端正在处理安全桌面。"
+        } else if state.secure_input {
+            "正在连接 Windows 安全桌面画面与键鼠通道…"
         } else {
-            "被控端已进入 Windows 锁屏安全桌面，正在启动受保护的 Winlogon 画面与输入通道。"
+            "正在连接 Windows 安全桌面画面通道…"
         };
         link.send_host(HostMessage::SecureDesktop {
             active: true,
@@ -1046,7 +1049,7 @@ async fn stream_loop(
     let mut last_control = Instant::now();
     let mut liveness = tokio::time::interval(CONTROL_HEARTBEAT_INTERVAL);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut lock_tick = tokio::time::interval(Duration::from_millis(250));
+    let mut lock_tick = tokio::time::interval(Duration::from_millis(100));
     lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut inline_cursor_cache = crate::cursor::CursorGeometryCache::default();
     let mut p2p = HostP2p::default();
@@ -1060,7 +1063,6 @@ async fn stream_loop(
     let mut active_download: Option<OutgoingFile> = None;
     let mut file_tick = tokio::time::interval(TRANSFER_TICK_INTERVAL);
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut secure_interactive = false;
     let mut secure_bridge: Option<SecureBridge> = None;
     let mut secure_events: Option<mpsc::Receiver<SecureEvent>> = None;
     let mut secure_connect: Option<mpsc::Receiver<Result<SecureConnection>>> = None;
@@ -1103,7 +1105,7 @@ async fn stream_loop(
         }
     }
 
-    if secure_active && state.secure_input && secure_locked {
+    if secure_active && state.secure_capture {
         let monitor = state.secure_target.monitor;
         secure_connect = Some(spawn_secure_connection(
             ScreenRect {
@@ -1125,13 +1127,11 @@ async fn stream_loop(
                 let Some(active) = platform::secure_desktop_active() else {
                     continue;
                 };
-                let locked = platform::session_is_locked() == Some(true);
                 let now = Instant::now();
-                if secure_interactive
+                if secure_bridge.is_some()
                     && last_secure_frame.is_some_and(|at| now.duration_since(at) > SECURE_FRAME_STALE)
                 {
-                    warn!("Windows 安全桌面画面超时，关闭键鼠通道并重连");
-                    secure_interactive = false;
+                    warn!("Windows 安全桌面画面超时，关闭通道并重连");
                     secure_bridge = None;
                     secure_events = None;
                     secure_connect = None;
@@ -1141,16 +1141,14 @@ async fn stream_loop(
                         .send_host(HostMessage::SecureDesktop {
                             active: true,
                             interactive: false,
-                            reason: "安全桌面画面超时，正在重新连接；暂时不能远程输入。".into(),
+                            reason: "正在重新连接 Windows 安全桌面通道…".into(),
                         })
                         .await;
                     continue;
                 }
-                if active == secure_active && locked == secure_locked {
+                if active == secure_active {
                     if active
-                        && locked
-                        && state.secure_input
-                        && !secure_interactive
+                        && state.secure_capture
                         && secure_bridge.is_none()
                         && secure_connect.is_none()
                         && secure_retry_at.is_none_or(|at| now >= at)
@@ -1170,26 +1168,22 @@ async fn stream_loop(
                     continue;
                 }
                 secure_active = active;
-                secure_locked = locked;
                 secure_tx.send_replace(active);
                 if let Some(injector) = state.injector.as_mut() {
                     injector.set_enabled(!active);
                 }
-                secure_interactive = false;
                 secure_bridge = None;
                 secure_events = None;
                 secure_connect = None;
                 last_secure_frame = None;
                 if active {
                     let monitor = state.secure_target.monitor;
-                    secure_retry_at = Some(now);
-                    let allowed = state.secure_input && locked;
-                    let reason = if !state.secure_input {
-                        "被控端未开启远程键鼠，锁屏界面只能在本机操作。"
-                    } else if !locked {
-                        "检测到 Windows UAC 安全桌面；为保护系统权限边界，不开放远程键鼠。"
+                    let reason = if !state.secure_capture {
+                        "当前为只读观看，主控端正在处理安全桌面。"
+                    } else if state.secure_input {
+                        "正在切换至 Windows 安全桌面画面与键鼠通道…"
                     } else {
-                        "被控端已进入 Windows 锁屏安全桌面，正在启动受保护的 Winlogon 画面与输入通道。"
+                        "正在切换至 Windows 安全桌面画面通道…"
                     };
                     link.send_host(HostMessage::SecureDesktop {
                         active: true,
@@ -1197,7 +1191,8 @@ async fn stream_loop(
                         reason: reason.into(),
                     })
                     .await?;
-                    if allowed {
+                    if state.secure_capture {
+                        secure_retry_at = None;
                         secure_connect = Some(spawn_secure_connection(
                             ScreenRect {
                                 left: monitor.x,
@@ -1244,36 +1239,31 @@ async fn stream_loop(
                 };
                 match result {
                     Ok(connection) => {
-                        if !secure_active
-                            || !state.secure_input
-                            || platform::session_is_locked() != Some(true)
-                        {
-                            // The lock may have been released or a UAC prompt
-                            // may have taken over while the helper connected.
-                            // Drop it rather than exposing a stale Winlogon
-                            // input channel.
+                        if !secure_active || !state.secure_capture {
                             secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
                             continue;
                         }
                         info!("Windows 安全桌面采集与输入通道已就绪");
                         secure_bridge = Some(connection.bridge);
                         secure_events = Some(connection.events);
-                        secure_interactive = true;
                         last_secure_frame = Some(Instant::now());
                         secure_retry_at = None;
                         link.send_host(HostMessage::SecureDesktop {
                             active: true,
-                            interactive: true,
-                            reason: "Windows 安全桌面已就绪，可以远程输入锁屏密码。".into(),
+                            interactive: state.secure_input,
+                            reason: if state.secure_input {
+                                "Windows 安全桌面已就绪，画面与键鼠可正常操作。".into()
+                            } else {
+                                "Windows 安全桌面画面已就绪（只读模式）。".into()
+                            },
                         })
                         .await?;
                     }
                     Err(error) => {
                         warn!(%error, "Windows 安全桌面通道建立失败");
-                        secure_interactive = false;
                         last_secure_frame = None;
                         secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
-                        let reason = format!("安全桌面输入助手不可用：{error}");
+                        let reason = format!("安全桌面服务通道不可用：{error}");
                         let _ = link
                             .send_host(HostMessage::SecureDesktop {
                                 active: true,
@@ -1292,22 +1282,21 @@ async fn stream_loop(
             } => {
                 let Some(event) = event else {
                     secure_events = None;
-                    secure_interactive = false;
                     secure_bridge = None;
                     last_secure_frame = None;
                     secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
-                    if secure_active {
+                    if secure_active && platform::secure_desktop_active() != Some(false) {
                         let _ = link
                             .send_host(HostMessage::SecureDesktop {
                                 active: true,
                                 interactive: false,
-                                reason: "安全桌面画面通道已断开，正在自动重连。".into(),
+                                reason: "正在重新连接 Windows 安全桌面画面通道…".into(),
                             })
                             .await;
                     }
                     continue;
                 };
-                if !secure_active || !secure_interactive || !secure_locked || !state.secure_input {
+                if !secure_active || secure_bridge.is_none() {
                     continue;
                 }
                 match event {
@@ -1350,7 +1339,6 @@ async fn stream_loop(
                     SecureEvent::Error(error) => {
                         warn!(%error, "Windows 安全桌面画面通道失败");
                         secure_events = None;
-                        secure_interactive = false;
                         secure_bridge = None;
                         last_secure_frame = None;
                         secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
@@ -1592,14 +1580,23 @@ async fn stream_loop(
                         } else if let Some(target) = target {
                             let (px, py) = map_to_screen(&target.monitor, 0, 0, x, y);
                             if secure_active {
-                                if let Some(bridge) = secure_bridge.as_ref() {
-                                    if bridge.pointer(px, py) {
-                                        debug!(monitor_id, x, y, px, py, "secure pointer injected");
+                                if state.secure_input {
+                                    if let Some(bridge) = secure_bridge.as_ref() {
+                                        if bridge.pointer(px, py) {
+                                            debug!(
+                                                monitor_id,
+                                                x,
+                                                y,
+                                                px,
+                                                py,
+                                                "secure pointer injected"
+                                            );
+                                        } else {
+                                            warn!("安全桌面指针通道已关闭");
+                                        }
                                     } else {
-                                        warn!("安全桌面指针通道已关闭");
+                                        debug!("secure pointer ignored: helper not ready");
                                     }
-                                } else {
-                                    debug!("secure pointer ignored: helper not ready");
                                 }
                             } else if let Some(injector) = state.injector.as_mut() {
                                 let result =
@@ -1655,11 +1652,13 @@ async fn stream_loop(
                     }
                     ControlMessage::MouseButton { button, action } => {
                         if secure_active {
-                            if let Some(bridge) = secure_bridge.as_ref() {
-                                if bridge.button(button, action) {
-                                    info!(?button, ?action, "secure mouse button injected");
-                                } else {
-                                    warn!("安全桌面鼠标通道已关闭");
+                            if state.secure_input {
+                                if let Some(bridge) = secure_bridge.as_ref() {
+                                    if bridge.button(button, action) {
+                                        info!(?button, ?action, "secure mouse button injected");
+                                    } else {
+                                        warn!("安全桌面鼠标通道已关闭");
+                                    }
                                 }
                             }
                         } else if let Some(injector) = state.injector.as_mut() {
@@ -1676,11 +1675,13 @@ async fn stream_loop(
                     }
                     ControlMessage::Wheel { horizontal, vertical } => {
                         if secure_active {
-                            if let Some(bridge) = secure_bridge.as_ref() {
-                                if bridge.wheel(horizontal, vertical) {
-                                    info!(horizontal, vertical, "secure wheel injected");
-                                } else {
-                                    warn!("安全桌面滚轮通道已关闭");
+                            if state.secure_input {
+                                if let Some(bridge) = secure_bridge.as_ref() {
+                                    if bridge.wheel(horizontal, vertical) {
+                                        info!(horizontal, vertical, "secure wheel injected");
+                                    } else {
+                                        warn!("安全桌面滚轮通道已关闭");
+                                    }
                                 }
                             }
                         } else if let Some(injector) = state.injector.as_mut() {
@@ -1697,12 +1698,14 @@ async fn stream_loop(
                     }
                     ControlMessage::Key(event) => {
                         if secure_active {
-                            if let Some(bridge) = secure_bridge.as_ref() {
-                                if bridge.key(&event) {
-                                    let (kind, chars) = key_event_log_fields(&event);
-                                    info!(kind, chars, "secure key injected");
-                                } else {
-                                    warn!("安全桌面键盘通道已关闭");
+                            if state.secure_input {
+                                if let Some(bridge) = secure_bridge.as_ref() {
+                                    if bridge.key(&event) {
+                                        let (kind, chars) = key_event_log_fields(&event);
+                                        info!(kind, chars, "secure key injected");
+                                    } else {
+                                        warn!("安全桌面键盘通道已关闭");
+                                    }
                                 }
                             }
                         } else if let Some(injector) = state.injector.as_mut() {

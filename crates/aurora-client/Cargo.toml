@@ -13,7 +13,7 @@ name = "aurora-smoke"
 path = "src/bin/smoke.rs"
 
 [lib]
-name = "aurora_client"
+name = "aurora_client_lib"
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 

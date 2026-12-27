@@ -24,6 +24,95 @@ use std::{
 };
 
 const UAC_CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
+const ELEVATION_ATTEMPTED_ENV: &str = "AURORA_ELEVATION_ATTEMPTED";
+
+/// Ensures the current Windows process is running with an elevated
+/// administrator token. If not elevated, triggers a UAC `runas` relaunch with
+/// the original command-line arguments: exits `0` once the elevated child
+/// starts, or exits `1` immediately if the user denies/cancels UAC.
+pub fn ensure_elevated_or_exit() {
+    if crate::platform::is_elevated() {
+        return;
+    }
+    if std::env::var_os(ELEVATION_ATTEMPTED_ENV).is_some_and(|value| value == "1") {
+        std::process::exit(1);
+    }
+    std::env::set_var(ELEVATION_ATTEMPTED_ENV, "1");
+
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+
+    let Ok(executable) = std::env::current_exe() else {
+        std::process::exit(1);
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let hidden = args
+        .iter()
+        .any(|arg| arg == "--hidden" || arg == "--background");
+    let parameters = args
+        .iter()
+        .map(|arg| quote_windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let executable: Vec<u16> = executable
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let parameters: Vec<u16> = parameters
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            executable.as_ptr(),
+            parameters.as_ptr(),
+            std::ptr::null(),
+            if hidden { SW_HIDE } else { SW_SHOWNORMAL },
+        )
+    };
+    if (result as isize) > 32 {
+        std::process::exit(0);
+    }
+    std::process::exit(1);
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    quoted.push('\\');
+                }
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    quoted.push('\\');
+                }
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    quoted
+}
 
 /// One input event forwarded from the non-elevated host to the elevated helper.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -443,5 +532,18 @@ mod tests {
             let decoded: AdminEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(format!("{event:?}"), format!("{decoded:?}"));
         }
+    }
+
+    #[test]
+    fn quote_windows_arg_handles_spaces_quotes_and_backslashes() {
+        assert_eq!(quote_windows_arg("--hidden"), "--hidden");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\Aurora Desk"),
+            r#""C:\Program Files\Aurora Desk""#
+        );
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_windows_arg(r"dir with space\"), r#""dir with space\\""#);
+        assert_eq!(quote_windows_arg(r#"a\"b"#), r#""a\\\"b""#);
     }
 }

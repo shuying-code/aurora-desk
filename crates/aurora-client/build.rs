@@ -24,4 +24,14 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     std::fs::write(Path::new(&out_dir).join("embedded_docs.rs"), code)
         .expect("write embedded_docs.rs");
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("PROFILE").as_deref() == Ok("release")
+    {
+        println!("cargo:rustc-link-arg-bin=aurora-client=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bin=aurora-client=/MANIFESTUAC:level='requireAdministrator' uiAccess='false'"
+        );
+    }
 }

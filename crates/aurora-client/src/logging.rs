@@ -25,7 +25,7 @@ pub const CRASH_LOG_FILE_NAME: &str = "aurora-client-crash.log";
 /// 单个日志文件的大小上限，超过后在下次启动时轮转。
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
-const DEFAULT_FILTER: &str = "aurora_client=info,warn";
+const DEFAULT_FILTER: &str = "aurora_client_lib=info,aurora_client=info,warn";
 
 /// 初始化日志，返回实际写入的日志文件路径。
 ///

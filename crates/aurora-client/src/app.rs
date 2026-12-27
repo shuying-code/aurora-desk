@@ -945,21 +945,21 @@ impl AuroraApp {
                     if active != self.remote.secure_desktop
                         || interactive != self.remote.secure_interactive
                     {
-                        notices.push((
-                            if active && interactive {
-                                "被控端已进入 Windows 安全桌面，远程键鼠已接入，可直接输入锁屏密码。"
-                                    .into()
-                            } else if active {
-                                format!("被控端已进入 Windows 安全桌面，但安全输入助手不可用：{reason}")
-                            } else {
-                                "被控端已离开安全桌面，正在恢复远程画面。".into()
-                            },
-                            if active && !interactive {
-                                theme::warning()
-                            } else {
-                                theme::success()
-                            },
-                        ));
+                        if active && interactive {
+                            notices.push((
+                                "已接入 Windows 安全桌面，画面与键鼠可正常操作。".into(),
+                                theme::success(),
+                            ));
+                        } else if active {
+                            if !reason.is_empty() && !reason.starts_with("正在") {
+                                notices.push((reason.clone(), theme::warning()));
+                            }
+                        } else {
+                            notices.push((
+                                "已返回常规桌面，正在恢复远程画面。".into(),
+                                theme::success(),
+                            ));
+                        }
                     }
                     self.remote.secure_desktop = active;
                     self.remote.secure_interactive = active && interactive;
@@ -3842,6 +3842,7 @@ impl AuroraApp {
             });
     }
 
+    #[allow(dead_code)]
     #[cfg(not(target_os = "android"))]
     fn share_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(2.0);
@@ -4782,63 +4783,28 @@ impl AuroraApp {
             );
             canvas
         };
-        if self.remote.secure_desktop {
+        if self.remote.secure_desktop
+            && !self.remote.secure_interactive
+            && !self.remote.secure_reason.is_empty()
+        {
             let overlay = canvas.intersect(image_rect);
-            if self.remote.secure_interactive {
-                let banner = Rect::from_min_size(
-                    egui::pos2(overlay.center().x - 190.0, overlay.top() + 10.0),
-                    Vec2::new(380.0, 34.0),
-                );
-                ui.painter().rect_filled(
-                    banner,
-                    9.0,
-                    Color32::from_rgba_unmultiplied(12, 16, 24, 224),
-                );
-                ui.painter().text(
-                    banner.center(),
-                    Align2::CENTER_CENTER,
-                    "Windows 安全桌面 · 可远程输入锁屏密码",
-                    FontId::proportional(11.5),
-                    theme::warning(),
-                );
-            } else {
-                ui.painter()
-                    .rect_filled(overlay, canvas_radius, Color32::from_black_alpha(190));
-                let panel = Rect::from_center_size(
-                    overlay.center(),
-                    Vec2::new(overlay.width().min(560.0), 104.0),
-                );
-                ui.painter().rect_filled(
-                    panel,
-                    12.0,
-                    Color32::from_rgba_unmultiplied(12, 16, 24, 238),
-                );
-                ui.painter().text(
-                    panel.center() - Vec2::new(0.0, 24.0),
-                    Align2::CENTER_CENTER,
-                    "被控端已锁屏（Windows 安全桌面）",
-                    FontId::proportional(15.0),
-                    theme::text_hi(),
-                );
-                ui.painter().text(
-                    panel.center() - Vec2::new(0.0, 2.0),
-                    Align2::CENTER_CENTER,
-                    if self.remote.secure_reason.is_empty() {
-                        "安全输入助手尚未就绪，暂时无法向 Winlogon 注入键鼠。"
-                    } else {
-                        self.remote.secure_reason.as_str()
-                    },
-                    FontId::proportional(10.5),
-                    theme::text_mid(),
-                );
-                ui.painter().text(
-                    panel.center() + Vec2::new(0.0, 20.0),
-                    Align2::CENTER_CENTER,
-                    "请稍候；若持续失败，请在被控端使用物理键鼠解锁并重启 Aurora Desk。",
-                    FontId::proportional(10.0),
-                    theme::text_low(),
-                );
-            }
+            let pill_width = (overlay.width() - 32.0).clamp(240.0, 560.0);
+            let banner = Rect::from_min_size(
+                egui::pos2(overlay.center().x - pill_width * 0.5, overlay.top() + 12.0),
+                Vec2::new(pill_width, 32.0),
+            );
+            ui.painter().rect_filled(
+                banner,
+                9.0,
+                Color32::from_rgba_unmultiplied(12, 16, 24, 210),
+            );
+            ui.painter().text(
+                banner.center(),
+                Align2::CENTER_CENTER,
+                self.remote.secure_reason.as_str(),
+                FontId::proportional(11.0),
+                theme::warning(),
+            );
         }
         let hud_left = Rect::from_min_size(
             canvas.left_top() + Vec2::new(14.0, 14.0),
@@ -5584,8 +5550,8 @@ impl AuroraApp {
                         ))
                         .on_hover_text(
                             "程序启动时请求一次 UAC 授权：安装 LocalSystem 安全桌面服务，\
-                             并预启动管理员输入助手。授权后可在 Win+L 锁屏输入密码，也能控制\
-                             任务管理器等管理员窗口；UAC 安全桌面不开放自动点击。拒绝则保持普通权限",
+                             并预启动管理员输入助手。授权后可完整显示并远程操作 Win+L 锁屏、\
+                             UAC 安全桌面及任务管理器等管理员窗口。拒绝则保持普通权限",
                         )
                         .changed()
                     {
@@ -6164,8 +6130,8 @@ fn platform_notes() -> Vec<&'static str> {
     if cfg!(target_os = "windows") {
         vec![
             "Windows 采集通常无需额外授权",
-            "程序启动时通过 UAC 安装 LocalSystem 锁屏服务",
-            "Win+L 锁屏可远程输入密码；UAC 安全桌面不开放键鼠",
+            "程序启动时通过 UAC 安装 LocalSystem 安全桌面服务",
+            "Win+L 锁屏、UAC 安全桌面与管理员窗口均可完整显示和远程键鼠操作",
         ]
     } else if cfg!(target_os = "macos") {
         vec![

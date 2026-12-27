@@ -64,13 +64,11 @@ logical_height = monitor.height / scale_factor
   被控端默认在程序启动时通过 UAC 预启动隐藏的提权输入助手
   （Windows），授权后即可控制管理员窗口；运行期间不再请求 UAC。
   拒绝授权或 `--no-elevate-input` / 设置项关闭后保持普通权限注入。
-- Windows `Win+L` 锁屏：同一次启动 UAC 会把 `aurora-secure-service.exe`
-  安装到 `%ProgramFiles%\Aurora Desk` 并注册为 LocalSystem 自动启动服务。
-  服务仅在真实锁屏状态、当前控制台会话和随机安装 token 校验通过后，启动
-  `winsta0\Winlogon` 助手采集画面并注入键鼠；主控端可输入锁屏密码解锁。
-  被控端关闭远程键鼠、会话不是主控制位或当前是 UAC 安全桌面时不会启动
-  输入桥，也不会注入。
-- UAC 安全桌面只显示状态提示，不开放远程键鼠，避免自动点击权限提升。
+- Windows 安全桌面（`Win+L` 锁屏、UAC 弹窗、`Ctrl+Alt+Del`）：同一次启动 UAC 会把
+  `aurora-secure-service.exe` 安装到 `%ProgramFiles%\Aurora Desk` 并注册为
+  LocalSystem 自动启动服务。服务在交互式会话和随机安装 token 校验通过后，启动
+  `winsta0\Winlogon` 助手采集画面并注入键鼠，并随当前输入桌面切换；主控端可完整
+  查看画面并在开启远程键鼠时无限制操作。
 - 安全边界：安装 token 保存在 `%ProgramData%\Aurora Desk`，ACL 允许
   LocalSystem、Administrators 和当前用户读取；同一用户权限的恶意进程仍可
   读取 token 并请求锁屏助手。当前版本没有 Authenticode 签名，也没有对调用

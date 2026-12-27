@@ -32,7 +32,7 @@ pub use session::{
 #[no_mangle]
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let _ = env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("aurora_client=info,warn"),
+        env_logger::Env::default().default_filter_or("aurora_client_lib=info,warn"),
     )
     .try_init();
 

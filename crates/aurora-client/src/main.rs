@@ -27,6 +27,9 @@ fn main() {
         }
         return;
     }
+    // 启动即强制要求管理员权限；用户拒绝 UAC 授权时直接退出，不启动程序。
+    #[cfg(windows)]
+    aurora_host::elevated::ensure_elevated_or_exit();
     match args.first().map(String::as_str) {
         Some("host") => cli::run_host(args[1..].to_vec()),
         Some("probe") => cli::run_probe(args[1..].to_vec()),
@@ -115,9 +118,9 @@ mod cli;
 fn run_gui() -> eframe::Result {
     // 桌面端日志统一落文件（位置见 `--log-file` / `AURORA_LOG_DIR`），不再依赖控制台。
     #[cfg(not(target_os = "android"))]
-    aurora_client::logging::install_panic_hook();
+    aurora_client_lib::logging::install_panic_hook();
     #[cfg(not(target_os = "android"))]
-    if let Some(path) = aurora_client::logging::init() {
+    if let Some(path) = aurora_client_lib::logging::init() {
         log::info!("日志文件: {}", path.display());
     }
     for gpu in aurora_video::gpus() {
@@ -160,7 +163,7 @@ fn run_gui() -> eframe::Result {
         "Aurora Desk",
         options,
         Box::new(|cc| {
-            Ok(Box::new(aurora_client::AuroraApp::new(
+            Ok(Box::new(aurora_client_lib::AuroraApp::new(
                 cc,
                 runtime.handle().clone(),
                 start_hidden,
@@ -202,7 +205,7 @@ fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         }
     });
 
-    let primary_vendor = aurora_client::gpu_video::primary_hardware_vendor(aurora_video::gpus());
+    let primary_vendor = aurora_client_lib::gpu_video::primary_hardware_vendor(aurora_video::gpus());
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
     setup.instance_descriptor.backends = backends;
     setup.power_preference = wgpu::PowerPreference::HighPerformance;
@@ -219,7 +222,7 @@ fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         let best = pool
             .into_iter()
             .max_by_key(|adapter| {
-                aurora_client::gpu_video::score_adapter(&adapter.get_info(), primary_vendor)
+                aurora_client_lib::gpu_video::score_adapter(&adapter.get_info(), primary_vendor)
             })
             .cloned()
             .ok_or_else(|| "no compatible wgpu adapter found".to_string())?;
@@ -244,10 +247,10 @@ fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 
 #[cfg(not(target_os = "android"))]
 fn report_gui_failure(message: &str) {
-    let log = aurora_client::logging::resolve_log_path()
+    let log = aurora_client_lib::logging::resolve_log_path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "<未配置>".into());
-    let crash = aurora_client::logging::crash_log_path()
+    let crash = aurora_client_lib::logging::crash_log_path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "<未配置>".into());
     let details = format!(

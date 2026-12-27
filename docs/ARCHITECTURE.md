@@ -236,13 +236,12 @@ logical_h = monitor.height / scale_factor
 - 同一次启动 UAC 还会安装 `aurora-secure-service.exe`（Program Files，
   LocalSystem 自动启动）。服务通过固定命名管道 broker 校验当前控制台会话、
   协议版本和随机 token，再用系统令牌在 `winsta0\Winlogon` 启动短生命周期
-  助手；助手用 GDI `BitBlt` 采集锁屏、用 `SendInput` 注入键鼠。输入桥只在
-  真实锁屏（`session_is_locked()==Some(true)`）且主控制端开启远程键鼠时建立。
-- 锁屏助手帧不会进入普通桌面的明文视频优化：host 为每个安全帧分片强制使用
+  助手；助手用 GDI `BitBlt` 采集安全桌面、用 `SendInput` 注入键鼠。主控制端在
+  任何 Windows 安全桌面（`Win+L` 锁屏、UAC 弹窗、`Ctrl+Alt+Del`）均会自动接入
+  该通道并跟随输入桌面切换；开启远程键鼠时可完整操作键鼠。
+- 安全桌面助手帧不会进入普通桌面的明文视频优化：host 为每个安全帧分片强制使用
   Noise transport 密文（协商明文画面时标记为 `0x00`），且不写入 P2P 视频
-  队列，避免 relay 或旁路观察到密码输入画面。
-- UAC 安全桌面不启动输入桥：检测到非锁屏的 Winlogon 桌面时只上报
-  `SecureDesktop { active: true, interactive: false }`，避免自动点击 UAC。
+  队列，避免 relay 或旁路观察到敏感画面。
 - 残余风险：broker 管道 ACL 允许 Interactive Users，安装 token 对当前用户
   可读，因此同一用户权限的恶意进程仍可能请求锁屏助手；当前未实现
   Authenticode 签名/调用方哈希校验，文档不得宣称已完全隔离同用户攻击。

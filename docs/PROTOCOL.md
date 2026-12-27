@@ -295,7 +295,7 @@ host 把控制端下发的质量与分辨率视为原画偏好上限，目标帧
 | `FileOffer` / `FileAccept` / `FileChunk` / `FileComplete` / `FileCancel` / `FileDigest` | 见 5.4 | 桌面客户端已实现；浏览器不支持 |
 | `Pong` | `sequence` | 对应 `Ping` |
 | `Notice` | `level`、`text` | 面向用户的提示，不得包含秘密 |
-| `SecureDesktop` | `active`、`interactive`、`reason` | 被控端进入/离开 Windows Winlogon 安全桌面；`interactive=true` 仅用于真实锁屏且安全桌面助手已就绪，此时控制端键鼠会转发到 Winlogon；UAC 安全桌面始终为 `false`，host 不注入 |
+| `SecureDesktop` | `active`、`interactive`、`reason` | 被控端进入/离开 Windows 安全桌面（`Win+L` 锁屏、UAC 弹窗、`Ctrl+Alt+Del`）；安全桌面助手就绪且允许远程输入时 `interactive=true`，此时控制端画面与键鼠均经助手正常转发 |
 | `Bye` | `reason` | 正常结束 |
 
 注意：帧消息名是 `FrameChunk` 与 `FrameRect`，不存在名为 `Frame` 的线上消息。
