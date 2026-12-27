@@ -314,8 +314,8 @@ fn load_admin_auth() -> anyhow::Result<AdminAuth> {
     match std::env::var("AURORA_ADMIN_PASSWORD") {
         Ok(password) => {
             let password_len = password.chars().count();
-            if !(12..=128).contains(&password_len) {
-                anyhow::bail!("AURORA_ADMIN_PASSWORD must contain between 12 and 128 characters");
+            if !(1..=128).contains(&password_len) {
+                anyhow::bail!("AURORA_ADMIN_PASSWORD must contain between 1 and 128 characters");
             }
             Ok(AdminAuth::enabled(username, password))
         }

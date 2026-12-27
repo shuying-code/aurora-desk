@@ -1057,6 +1057,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_default_admin_login_and_password_change_succeed() {
+        let tmp = std::env::temp_dir().join("aurora-main-test-admin-default.hash");
+        let _ = std::fs::remove_file(&tmp);
+        let admin = AdminAuth::with_default_password("admin".into(), tmp.clone());
+        let (addr, server) = spawn_http_server(AppState::with_admin(4, admin)).await;
+        let client = reqwest::Client::new();
+
+        let (status, cookie) = login_admin(&client, addr, "admin", "admin").await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = cookie.expect("admin session cookie");
+        let cookie_pair = cookie.split(';').next().unwrap();
+
+        let change = client
+            .post(format!("http://{addr}/api/admin/change-password"))
+            .header(header::COOKIE, cookie_pair)
+            .json(&serde_json::json!({
+                "old_password": "admin",
+                "new_password": "newpass",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(change.status(), StatusCode::OK);
+
+        let (old_status, _) = login_admin(&client, addr, "admin", "admin").await;
+        assert_eq!(old_status, StatusCode::UNAUTHORIZED);
+
+        let (new_status, _) = login_admin(&client, addr, "admin", "newpass").await;
+        assert_eq!(new_status, StatusCode::OK);
+
+        server.abort();
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
     async fn concurrent_status_requests_are_independent() {
         let state = AppState::new(8);
         let (host_tx, _host_rx) = mpsc::channel(8);

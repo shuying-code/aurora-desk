@@ -177,6 +177,7 @@ async fn run() -> Result<(), String> {
         auto_reconnect: args.reconnect,
         download_dir: Some(args.download_dir.clone()),
         p2p_server: args.p2p.clone(),
+        prefer_nv12: false,
     };
     let mut session = ControllerSession::connect(&tokio::runtime::Handle::current(), config);
     let deadline = tokio::time::Instant::now() + args.timeout;

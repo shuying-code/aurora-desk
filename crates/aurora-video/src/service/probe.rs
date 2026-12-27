@@ -8,7 +8,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use crate::model::{DecodeBackend, EncoderBackend, Gpu, GpuVendor};
+use crate::model::{DecodeBackend, EncoderBackend, Gpu, GpuKind, GpuVendor};
 
 /// 缓存本机 GPU 列表。
 pub fn gpus() -> &'static [Gpu] {
@@ -112,6 +112,10 @@ const AMF: (&str, &[&str]) = (
         "false",
     ],
 );
+const D3D12VA: (&str, &[&str]) = (
+    "h264_d3d12va",
+    &["-async_depth", "1", "-profile", "high"],
+);
 const MEDIA_FOUNDATION: (&str, &[&str]) = (
     "h264_mf",
     &[
@@ -149,14 +153,16 @@ fn backend(
 pub(crate) fn ranked_gpus(gpus: &[Gpu]) -> Vec<&Gpu> {
     let mut ranked: Vec<&Gpu> = gpus
         .iter()
-        .filter(|gpu| {
-            matches!(
-                gpu.vendor,
-                GpuVendor::Amd | GpuVendor::Nvidia | GpuVendor::Intel
-            )
-        })
+        .filter(|gpu| gpu.is_hardware() && gpu.vendor != GpuVendor::Other)
         .collect();
-    ranked.sort_by_key(|gpu| (!gpu.primary, !gpu.has_display, gpu.index));
+    ranked.sort_by_key(|gpu| {
+        (
+            !gpu.primary,
+            !gpu.has_display,
+            matches!(gpu.kind, GpuKind::Software),
+            gpu.index,
+        )
+    });
     ranked
 }
 
@@ -165,7 +171,19 @@ pub(crate) fn windows_encoder_backends(gpus: &[Gpu]) -> Vec<EncoderBackend> {
     let mut added = [false; 3];
     let mut plan = Vec::new();
     let mut nvidia_rank = 0u32;
-    for gpu in ranked_gpus(gpus) {
+    let ranked = ranked_gpus(gpus);
+    let primary_is_qualcomm = ranked
+        .first()
+        .is_some_and(|gpu| gpu.vendor == GpuVendor::Qualcomm);
+    let primary_index = ranked.first().map(|gpu| gpu.index);
+
+    if primary_is_qualcomm {
+        let device = primary_index.filter(|&idx| idx > 0).map(|idx| ("device", idx));
+        plan.push(backend(D3D12VA, device));
+        plan.push(backend(MEDIA_FOUNDATION, None));
+    }
+
+    for gpu in ranked {
         match gpu.vendor {
             GpuVendor::Intel => {
                 added[0] = true;
@@ -191,26 +209,79 @@ pub(crate) fn windows_encoder_backends(gpus: &[Gpu]) -> Vec<EncoderBackend> {
             plan.push(backend(codec, None));
         }
     }
-    plan.push(backend(MEDIA_FOUNDATION, None));
+    if !primary_is_qualcomm {
+        let device = primary_index.filter(|&idx| idx > 0).map(|idx| ("device", idx));
+        plan.push(backend(D3D12VA, device));
+        plan.push(backend(MEDIA_FOUNDATION, None));
+    }
     plan
 }
 
 pub(crate) fn linux_encoder_backends(gpus: &[Gpu]) -> Vec<EncoderBackend> {
     let ranked = ranked_gpus(gpus);
     let primary = ranked.first().map(|gpu| gpu.vendor);
+    let has_mpp = Path::new("/dev/mpp_service").exists();
     let mut plan = Vec::new();
-    if primary == Some(GpuVendor::Nvidia) {
-        plan.push(backend(NVENC, None));
+    match primary {
+        Some(GpuVendor::Rockchip) => {
+            plan.push(backend(RKMPP, None));
+            plan.push(backend(V4L2M2M, None));
+            plan.push(backend(VAAPI, None));
+            plan.push(backend(OMX, None));
+        }
+        Some(
+            GpuVendor::Amlogic
+            | GpuVendor::Allwinner
+            | GpuVendor::Broadcom
+            | GpuVendor::Qualcomm
+            | GpuVendor::Arm
+            | GpuVendor::MediaTek
+            | GpuVendor::PowerVr,
+        ) => {
+            if has_mpp {
+                plan.push(backend(RKMPP, None));
+            }
+            plan.push(backend(V4L2M2M, None));
+            if !has_mpp {
+                plan.push(backend(RKMPP, None));
+            }
+            plan.push(backend(OMX, None));
+            plan.push(backend(VAAPI, None));
+        }
+        Some(GpuVendor::Nvidia) => {
+            plan.push(backend(NVENC, None));
+            plan.push(backend(VAAPI, None));
+            plan.push(backend(QSV, None));
+            plan.push(backend(AMF, None));
+            plan.push(backend(V4L2M2M, None));
+            plan.push(backend(RKMPP, None));
+            plan.push(backend(OMX, None));
+        }
+        _ => {
+            if has_mpp {
+                plan.push(backend(RKMPP, None));
+            }
+            plan.push(backend(VAAPI, None));
+            if primary == Some(GpuVendor::Amd) {
+                plan.push(backend(AMF, None));
+                plan.push(backend(QSV, None));
+                plan.push(backend(NVENC, None));
+            } else if primary == Some(GpuVendor::Intel) {
+                plan.push(backend(QSV, None));
+                plan.push(backend(NVENC, None));
+                plan.push(backend(AMF, None));
+            } else {
+                plan.push(backend(NVENC, None));
+                plan.push(backend(QSV, None));
+                plan.push(backend(AMF, None));
+            }
+            plan.push(backend(V4L2M2M, None));
+            if !has_mpp {
+                plan.push(backend(RKMPP, None));
+            }
+            plan.push(backend(OMX, None));
+        }
     }
-    plan.push(backend(VAAPI, None));
-    if primary != Some(GpuVendor::Nvidia) {
-        plan.push(backend(NVENC, None));
-    }
-    plan.push(backend(QSV, None));
-    plan.push(backend(AMF, None));
-    plan.push(backend(V4L2M2M, None));
-    plan.push(backend(RKMPP, None));
-    plan.push(backend(OMX, None));
     plan
 }
 
@@ -220,47 +291,101 @@ pub fn encoder_backends(gpus: &[Gpu]) -> Vec<EncoderBackend> {
         windows_encoder_backends(gpus)
     } else if cfg!(target_os = "macos") {
         vec![backend(VIDEO_TOOLBOX, None)]
+    } else if cfg!(target_os = "android") {
+        vec![backend(("h264_mediacodec", &[]), None)]
     } else {
         linux_encoder_backends(gpus)
+    }
+}
+
+pub(crate) fn windows_decoder_backends(gpus: &[Gpu]) -> Vec<DecodeBackend> {
+    let ranked = ranked_gpus(gpus);
+    let primary = ranked.first().copied();
+    let primary_device = primary.map(|gpu| gpu.index).filter(|&idx| idx > 0);
+    let has_intel = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Intel);
+    let has_nvidia = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Nvidia);
+    let has_amd = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Amd);
+
+    let mut plan = Vec::new();
+    if let Some(dev) = primary_device {
+        plan.push(DecodeBackend::hwaccel("d3d11va", "d3d11", Some(dev)));
+    }
+    plan.push(DecodeBackend::hwaccel("d3d11va", "d3d11", None));
+    plan.push(DecodeBackend::hwaccel("dxva2", "dxva2_vld", None));
+    if has_intel {
+        plan.push(DecodeBackend::hwaccel("qsv", "qsv", None));
+    }
+    if has_nvidia {
+        plan.push(DecodeBackend::hwaccel("cuda", "cuda", None));
+    }
+    if has_amd {
+        plan.push(DecodeBackend::codec("h264_amf"));
+    }
+    plan.push(DecodeBackend::hwaccel("d3d12va", "d3d12", primary_device));
+    if !has_intel {
+        plan.push(DecodeBackend::hwaccel("qsv", "qsv", None));
+    }
+    if !has_nvidia {
+        plan.push(DecodeBackend::hwaccel("cuda", "cuda", None));
+    }
+    if !has_amd {
+        plan.push(DecodeBackend::codec("h264_amf"));
+    }
+    plan
+}
+
+pub(crate) fn linux_decoder_backends(gpus: &[Gpu]) -> Vec<DecodeBackend> {
+    let ranked = ranked_gpus(gpus);
+    let primary = ranked.first().map(|gpu| gpu.vendor);
+    match primary {
+        Some(GpuVendor::Rockchip) => vec![
+            DecodeBackend::codec("h264_rkmpp"),
+            DecodeBackend::codec("h264_v4l2m2m"),
+            DecodeBackend::hwaccel("vaapi", "vaapi", None),
+            DecodeBackend::hwaccel("vulkan", "vulkan", None),
+        ],
+        Some(
+            GpuVendor::Amlogic
+            | GpuVendor::Allwinner
+            | GpuVendor::Broadcom
+            | GpuVendor::Qualcomm
+            | GpuVendor::Arm
+            | GpuVendor::MediaTek
+            | GpuVendor::PowerVr,
+        ) => vec![
+            DecodeBackend::codec("h264_v4l2m2m"),
+            DecodeBackend::codec("h264_rkmpp"),
+            DecodeBackend::hwaccel("vaapi", "vaapi", None),
+            DecodeBackend::hwaccel("vulkan", "vulkan", None),
+        ],
+        _ => {
+            let has_intel = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Intel);
+            let mut plan = vec![DecodeBackend::hwaccel("vaapi", "vaapi", None)];
+            if has_intel {
+                plan.push(DecodeBackend::hwaccel("qsv", "qsv", None));
+                plan.push(DecodeBackend::hwaccel("cuda", "cuda", None));
+            } else {
+                plan.push(DecodeBackend::hwaccel("cuda", "cuda", None));
+                plan.push(DecodeBackend::hwaccel("qsv", "qsv", None));
+            }
+            plan.push(DecodeBackend::hwaccel("vulkan", "vulkan", None));
+            plan.push(DecodeBackend::codec("h264_v4l2m2m"));
+            plan.push(DecodeBackend::codec("h264_rkmpp"));
+            plan
+        }
     }
 }
 
 /// 根据本机 GPU 列表生成硬件解码器探测顺序。
 pub fn decoder_backends(gpus: &[Gpu]) -> Vec<DecodeBackend> {
     if cfg!(windows) {
-        let ranked = ranked_gpus(gpus);
-        let has_intel = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Intel);
-        let has_nvidia = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Nvidia);
-        let mut plan = vec![("d3d11va", "d3d11"), ("dxva2", "dxva2_vld")];
-        if has_intel {
-            plan.push(("qsv", "qsv"));
-        }
-        if has_nvidia {
-            plan.push(("cuda", "cuda"));
-        }
-        plan.push(("d3d12va", "d3d12"));
-        if !has_intel {
-            plan.push(("qsv", "qsv"));
-        }
-        if !has_nvidia {
-            plan.push(("cuda", "cuda"));
-        }
-        plan
+        windows_decoder_backends(gpus)
     } else if cfg!(target_os = "macos") {
-        vec![("videotoolbox", "videotoolbox_vld")]
+        vec![DecodeBackend::hwaccel("videotoolbox", "videotoolbox_vld", None)]
+    } else if cfg!(target_os = "android") {
+        vec![DecodeBackend::codec("h264_mediacodec")]
     } else {
-        let ranked = ranked_gpus(gpus);
-        let has_intel = ranked.iter().any(|gpu| gpu.vendor == GpuVendor::Intel);
-        let mut plan = vec![
-            ("vaapi", "vaapi"),
-            ("cuda", "cuda"),
-            ("qsv", "qsv"),
-            ("v4l2m2m", "drm_prime"),
-        ];
-        if has_intel {
-            plan.swap(1, 2);
-        }
-        plan
+        linux_decoder_backends(gpus)
     }
 }
 

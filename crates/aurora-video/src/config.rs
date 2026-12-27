@@ -18,6 +18,8 @@ pub const PREROLL_DRAIN: Duration = Duration::from_millis(250);
 pub const STARTUP_PRIME_WAIT: Duration = Duration::from_millis(350);
 pub const STEADY_PRIME_WAIT: Duration = Duration::from_millis(120);
 
+use crate::model::PixelFormat;
+
 /// 视频编码器运行时配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoEncoderConfig {
@@ -27,6 +29,8 @@ pub struct VideoEncoderConfig {
     pub max_bitrate: u64,
     /// 启动阶段预热帧数，越小首帧延迟越低。
     pub preroll: usize,
+    /// 输入像素格式；NV12 可直接送入硬件编码器，绕过 CPU 色彩转换。
+    pub input_format: PixelFormat,
 }
 
 impl Default for VideoEncoderConfig {
@@ -35,6 +39,7 @@ impl Default for VideoEncoderConfig {
             gop_size: gop_size(),
             max_bitrate: max_bitrate(),
             preroll: DEFAULT_ENCODER_PREROLL,
+            input_format: PixelFormat::Rgba,
         }
     }
 }

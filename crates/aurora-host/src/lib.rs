@@ -53,7 +53,7 @@ use aurora_proto::{
 use bytes::Bytes;
 use capture::{
     delivery_size, downscale_region, encode_raw_jpeg, host_info, map_rect_to_delivery,
-    map_to_screen, CaptureCache, CaptureTarget, CapturedPixels, SharedCapture,
+    map_to_screen, CaptureCache, CaptureTarget, CapturedImage, CapturedPixels, SharedCapture,
 };
 use dirty::{changed_region, rect_is_worth_encoding};
 use futures_util::{SinkExt, StreamExt};
@@ -88,12 +88,19 @@ const VIDEO_QUEUE_DEPTH: usize = 2;
 /// helper is wedged; tear down the input bridge instead of leaving a black,
 /// apparently interactive lock screen.
 const SECURE_FRAME_STALE: Duration = Duration::from_secs(6);
+/// Hard ceiling on host capture/streaming frame rate.
+const MAX_TARGET_FPS: u8 = 120;
 /// Lower bound between input-driven immediate captures. Busier streams are
 /// rate-limited to this cadence so a hundred-Hz mouse cannot pin a full core.
 const INPUT_CAPTURE_MIN_INTERVAL: Duration = Duration::from_millis(2);
-/// Cursor metadata is tiny and independent of screen encoding. Sampling it at
-/// high cadence keeps pointer motion smooth.
-const CURSOR_SAMPLE_INTERVAL: Duration = Duration::from_millis(4);
+/// Cursor metadata is tiny and independent of screen encoding. Poll rapidly
+/// while active, then relax to 20 Hz after 500 ms of stillness to save CPU.
+const CURSOR_ACTIVE_INTERVAL: Duration = Duration::from_millis(8);
+const CURSOR_IDLE_INTERVAL: Duration = Duration::from_millis(50);
+const CURSOR_IDLE_AFTER: Duration = Duration::from_millis(500);
+/// Event-driven WGC wakes capture immediately on new frames; this watchdog
+/// only checks stalled/missed notifications while the desktop is completely idle.
+const WGC_IDLE_WATCHDOG: Duration = Duration::from_millis(250);
 /// A full keyframe is emitted at least once every this many partial updates.
 /// Ordered delivery below keeps patches intact, so periodic resyncs only
 /// protect against decoder loss or a peer joining mid-stream. A low threshold
@@ -240,6 +247,7 @@ async fn serve_once(
         capture: Arc::new(SharedCapture::default()),
         gpu: Arc::new(video::GpuEncoders::new()),
         lockout: Mutex::new(Lockout::default()),
+        active_peers: AtomicUsize::new(0),
     });
     let mut token = [0; 32];
     rand::thread_rng().fill(&mut token);
@@ -288,6 +296,29 @@ struct RoomHost {
     gpu: Arc<video::GpuEncoders>,
     /// Online password-guessing lockout shared by all slots of the room.
     lockout: Mutex<Lockout>,
+    /// Active authenticated peer count; when it drops to zero, idle GPU
+    /// encoder processes and cached capture buffers are released immediately.
+    active_peers: AtomicUsize,
+}
+
+struct PeerIdleGuard<'a> {
+    room: &'a RoomHost,
+}
+
+impl<'a> PeerIdleGuard<'a> {
+    fn enter(room: &'a RoomHost) -> Self {
+        room.active_peers.fetch_add(1, Ordering::AcqRel);
+        Self { room }
+    }
+}
+
+impl Drop for PeerIdleGuard<'_> {
+    fn drop(&mut self) {
+        if self.room.active_peers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.room.gpu.release_all();
+            self.room.capture.clear();
+        }
+    }
 }
 
 impl RoomHost {
@@ -525,6 +556,7 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         .await?;
     }
     info!(code = %redact_code(code), peer = %client_name, primary, "controller authenticated");
+    let _peer_guard = PeerIdleGuard::enter(room);
 
     let client_h264 = caps.h264;
     let codec = if room.gpu.available() && client_h264 {
@@ -574,7 +606,7 @@ async fn serve_peer(room: &RoomHost, mut wire: HostWire, primary: bool) -> Resul
         quality: QualityUpdate {
             quality: 95,
             max_width: 7680,
-            target_fps: config.target_fps.clamp(30, 240),
+            target_fps: config.target_fps.clamp(30, MAX_TARGET_FPS),
             monitor_id: None,
         },
         secure_input: primary && config.allow_input && config.elevate_input,
@@ -694,9 +726,9 @@ struct CapturedFrame {
 struct PendingEncode {
     monitor_id: u32,
     timestamp_ms: u64,
-    /// Delivery-resolution canvas already downscaled; the encode stage only
-    /// crops (for partial updates) and JPEG-encodes.
-    pixels: Arc<image::RgbaImage>,
+    /// Delivery-resolution canvas (NV12 for direct HW H.264, or RGBA for JPEG /
+    /// partial diffs / fallback).
+    pixels: CapturedImage,
     codec: Codec,
     quality: QualityUpdate,
     capture_ms: u64,
@@ -2108,7 +2140,7 @@ fn apply_quality(state: &mut SharedState, update: QualityUpdate) {
     // 忽略控制端下发的质量与分辨率：全链路固定原画质。
     state.quality.quality = 95;
     state.quality.max_width = 7680;
-    state.quality.target_fps = update.target_fps.clamp(30, 240);
+    state.quality.target_fps = update.target_fps.clamp(30, MAX_TARGET_FPS);
     if let Some(id) = update.monitor_id {
         if let Some(target) = state.targets.iter().find(|target| target.monitor.id == id) {
             state.target = target.clone();
@@ -2173,6 +2205,7 @@ fn capture_stage(
     let mut cursor_cache = crate::cursor::CursorGeometryCache::default();
     let mut last_shape_hash: Option<u64> = None;
     let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
+    let mut last_cursor_change = Instant::now();
     let mut prev_raw: Option<Arc<CapturedPixels>> = None;
     let mut prev_delivery_size: Option<(u32, u32)> = None;
     let mut last_codec: Option<Codec> = None;
@@ -2184,7 +2217,7 @@ fn capture_stage(
     let mut h264_flush_left: usize = 0;
     let mut last_capture_at: Option<tokio::time::Instant> = None;
     let mut next_slot = Some(tokio::time::Instant::now());
-    let mut next_cursor = cursor_meta.then(|| tokio::time::Instant::now() + CURSOR_SAMPLE_INTERVAL);
+    let mut next_cursor = cursor_meta.then(|| tokio::time::Instant::now() + CURSOR_ACTIVE_INTERVAL);
     loop {
         let wake = runtime.block_on(async {
             tokio::select! {
@@ -2258,11 +2291,12 @@ fn capture_stage(
             last_shape_hash = None;
             last_cursor = None;
         }
-        let interval = Duration::from_secs_f64(1.0 / f64::from(quality.target_fps.max(1)));
+        let capped_fps = quality.target_fps.clamp(1, MAX_TARGET_FPS);
+        let interval = Duration::from_secs_f64(1.0 / f64::from(capped_fps));
         let now = tokio::time::Instant::now();
-        // 事件驱动采集：WGC 新帧到达时若已满足最小帧间隔则立即采集，
-        // 否则把 `next_slot` 排到 `last_capture_at + interval`，避免超过目标帧率。
-        if matches!(wake, CaptureWake::Timer) {
+        // 事件驱动采集：WGC 新帧到达或输入唤醒时若已满足最小帧间隔则立即采集，
+        // 否则把 `next_slot` 排到 `last_capture_at + interval`，避免超过目标帧率（上限 120 FPS）。
+        if matches!(wake, CaptureWake::Timer | CaptureWake::Input) {
             if let Some(last) = last_capture_at {
                 let due = last + interval;
                 if now < due {
@@ -2275,31 +2309,60 @@ fn capture_stage(
         // 一帧间隔即可被捕捉；静止画面仍由差分跳过编码，保持零视频流量。
         let paced = interval;
         let tick_start = now;
+        let event_driven_idle = source.is_event_driven(monitor_id)
+            && prev_raw.is_some()
+            && !deferred_full
+            && h264_flush_left == 0
+            && !source.has_pending_frame(monitor_id);
         if !matches!(wake, CaptureWake::Cursor) {
-            next_slot = Some(tick_start + paced);
+            next_slot = Some(
+                tick_start
+                    + if event_driven_idle {
+                        WGC_IDLE_WATCHDOG
+                    } else {
+                        paced
+                    },
+            );
+        }
+        if matches!(wake, CaptureWake::Input) {
+            last_cursor_change = Instant::now();
         }
         if cursor_meta {
-            next_cursor = Some(tokio::time::Instant::now() + CURSOR_SAMPLE_INTERVAL);
+            let cursor_interval = if last_cursor_change.elapsed() >= CURSOR_IDLE_AFTER {
+                CURSOR_IDLE_INTERVAL
+            } else {
+                CURSOR_ACTIVE_INTERVAL
+            };
+            next_cursor = Some(tokio::time::Instant::now() + cursor_interval);
         }
         if matches!(wake, CaptureWake::Cursor) {
             if let Some((origin_x, origin_y)) = source.origin(monitor_id) {
                 if let Some(cursor) = crate::cursor::sample(origin_x, origin_y, &mut cursor_cache) {
-                    emit_cursor_update(
+                    if emit_cursor_update(
                         &cursor_events,
                         &shapes,
                         monitor_id,
                         cursor,
                         &mut last_shape_hash,
                         &mut last_cursor,
-                    );
+                    ) {
+                        last_cursor_change = Instant::now();
+                        next_cursor = Some(tokio::time::Instant::now() + CURSOR_ACTIVE_INTERVAL);
+                    }
                 }
             }
             continue;
         }
         last_capture_at = Some(tick_start);
         let started = Instant::now();
-        let captured =
-            shared_capture.sample(&mut source, &mut cursor_cache, monitor_id, overlay_cursor);
+        let prefer_nv12 = codec == Codec::H264 && !overlay_cursor;
+        let captured = shared_capture.sample_ex(
+            &mut source,
+            &mut cursor_cache,
+            monitor_id,
+            overlay_cursor,
+            prefer_nv12,
+        );
         let capture_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let (sample, cursor) = match captured {
             Ok(pair) => pair,
@@ -2310,14 +2373,16 @@ fn capture_stage(
         };
         if cursor_meta {
             if let Some(cursor) = cursor {
-                emit_cursor_update(
+                if emit_cursor_update(
                     &cursor_events,
                     &shapes,
                     monitor_id,
                     cursor,
                     &mut last_shape_hash,
                     &mut last_cursor,
-                );
+                ) {
+                    last_cursor_change = Instant::now();
+                }
             }
         }
         // 只有编码切换与监控器切换需要整帧重同步；帧率档位调整不再触发。
@@ -2325,8 +2390,7 @@ fn capture_stage(
             || deferred_full
             || codec_changed
             || matches!(wake, CaptureWake::Keyframe | CaptureWake::Codec);
-        let full_width = sample.pixels.width();
-        let full_height = sample.pixels.height();
+        let (full_width, full_height) = sample.pixels.dimensions();
         let (delivery_width, delivery_height) =
             delivery_size(full_width, full_height, quality.max_width);
         let canvas_changed = prev_delivery_size
@@ -2335,7 +2399,7 @@ fn capture_stage(
         let produce_probe = !keyframe_requested && !canvas_changed;
         let pixels_unchanged = prev_raw
             .as_ref()
-            .is_some_and(|previous| Arc::ptr_eq(&previous.pixels, &sample.pixels));
+            .is_some_and(|previous| previous.pixels.ptr_eq(&sample.pixels));
         let mut h264_flush = false;
         if codec == Codec::H264 && pixels_unchanged && !keyframe_requested && !canvas_changed {
             if h264_flush_left > 0 {
@@ -2353,27 +2417,26 @@ fn capture_stage(
             && idle_ticks % IDLE_DIFF_EVERY_N != 0
             && matches!(wake, CaptureWake::Timer);
         let previous = prev_raw.as_ref().cloned();
-        // A full-resolution tile diff doubles as the idle-screen check: when no
-        // tile differs the frame is skipped before any downscale. When only a
-        // small region changed, only that region is downscaled and encoded, so
-        // cursor and typing updates no longer pay for a full-canvas resize.
-        // H.264 无需包围盒坐标，直接短路比较原始字节即可在微秒级检测变化。
+        // H.264 无需包围盒坐标，直接短路比较原始字节即可在微秒级检测变化
+        //（NV12 体积仅为 RGBA 的 37.5%，对比速度更快）。
         let mut h264_has_change = false;
         let full_dirty = if skip_diff || h264_flush {
             None
         } else if codec == Codec::H264 {
             h264_has_change = match previous.as_ref() {
-                Some(previous) if !Arc::ptr_eq(&previous.pixels, &sample.pixels) => {
-                    previous.pixels.dimensions() != sample.pixels.dimensions()
-                        || previous.pixels.as_raw() != sample.pixels.as_raw()
+                Some(previous) if !previous.pixels.ptr_eq(&sample.pixels) => {
+                    !previous.pixels.bytes_eq(&sample.pixels)
                 }
                 _ => false,
             };
             None
         } else {
-            match previous.as_ref() {
-                Some(previous) if !Arc::ptr_eq(&previous.pixels, &sample.pixels) => {
-                    changed_region(Some(&previous.pixels), &sample.pixels)
+            match (
+                previous.as_ref().and_then(|p| p.pixels.as_rgba()),
+                sample.pixels.as_rgba(),
+            ) {
+                (Some(prev_rgba), Some(curr_rgba)) if !Arc::ptr_eq(prev_rgba, curr_rgba) => {
+                    changed_region(Some(prev_rgba), curr_rgba)
                 }
                 _ => None,
             }
@@ -2423,14 +2486,16 @@ fn capture_stage(
                     );
                     if !rect_is_worth_encoding(delivery_width, delivery_height, delivery_rect) {
                         (sample.delivery(quality.max_width), None)
-                    } else {
+                    } else if let Some(rgba) = sample.pixels.as_rgba() {
                         let (patch, patch_rect) = downscale_region(
-                            &sample.pixels,
+                            rgba,
                             full_rect,
                             delivery_width,
                             delivery_height,
                         );
-                        (Arc::new(patch), Some(patch_rect))
+                        (CapturedImage::Rgba(Arc::new(patch)), Some(patch_rect))
+                    } else {
+                        (sample.delivery(quality.max_width), None)
                     }
                 }
             }
@@ -2505,14 +2570,16 @@ fn emit_cursor_update(
     cursor: crate::cursor::CursorSample,
     last_shape_hash: &mut Option<u64>,
     last_cursor: &mut Option<(i32, i32, bool, u64)>,
-) {
+) -> bool {
     let hash = cursor.hash();
+    let mut changed = false;
     if *last_shape_hash != Some(hash) {
         if let Some(shape) = crate::cursor::render(&cursor) {
             shapes.lock().insert(shape.hash, shape.clone());
             let _ = events.try_send(CursorEvent::Shape(shape));
         }
         *last_shape_hash = Some(hash);
+        changed = true;
     }
     let position = (cursor.x, cursor.y, cursor.visible, hash);
     if *last_cursor != Some(position)
@@ -2527,7 +2594,9 @@ fn emit_cursor_update(
             .is_ok()
     {
         *last_cursor = Some(position);
+        changed = true;
     }
+    changed
 }
 
 /// Encode stage: JPEG-encodes the next pending capture and pushes it into
@@ -2618,11 +2687,12 @@ fn encode_job(
     let (codec, width, height, data, is_keyframe) = match hardware {
         Some(hw) => (Codec::H264, hw.width, hw.height, hw.data, hw.is_keyframe),
         None => {
-            let data = Arc::new(encode_raw_jpeg(&job.pixels, job.quality.quality)?);
+            let rgba = job.pixels.to_rgba()?;
+            let data = Arc::new(encode_raw_jpeg(&rgba, job.quality.quality)?);
             (
                 Codec::Jpeg,
-                job.pixels.width(),
-                job.pixels.height(),
+                rgba.width(),
+                rgba.height(),
                 data,
                 rect.is_none(),
             )
@@ -3375,8 +3445,12 @@ mod tests {
         config.password = Some("correct horse battery".into());
         assert!(config.validate().is_ok());
         config.password = Some("123456789012".into());
-        assert!(config.validate().is_err());
+        assert!(config.validate().is_ok());
         config.password = Some("x".into());
+        assert!(config.validate().is_ok());
+        config.password = Some("".into());
+        assert!(config.validate().is_ok());
+        config.code = Some("bad".into());
         assert!(config.validate().is_err());
     }
 

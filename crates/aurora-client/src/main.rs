@@ -138,7 +138,10 @@ fn run_gui() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         renderer,
+        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         vsync: false,
+        #[cfg(not(target_os = "android"))]
+        wgpu_options: build_wgpu_options(),
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Aurora Desk")
             .with_inner_size([1100.0, 700.0])
@@ -168,8 +171,8 @@ fn run_gui() -> eframe::Result {
 
 fn desktop_renderer() -> eframe::Renderer {
     // The legacy AMD OpenGL driver (atio6axx.dll) has crashed inside WGL on
-    // some RX 580 systems. Default to D3D12 through wgpu and keep OpenGL only
-    // as an explicit compatibility escape hatch.
+    // some RX 580 systems. Default to wgpu (D3D12/Vulkan on Windows, Vulkan/GL
+    // on Linux, Metal on macOS) and keep OpenGL only as an explicit escape hatch.
     let renderer = match std::env::var("AURORA_RENDERER") {
         Ok(value) if matches!(value.to_ascii_lowercase().as_str(), "glow" | "opengl") => {
             log::warn!("使用 OpenGL 兼容渲染器（AURORA_RENDERER={value}）");
@@ -177,22 +180,66 @@ fn desktop_renderer() -> eframe::Renderer {
         }
         _ => eframe::Renderer::Wgpu,
     };
-    #[cfg(windows)]
-    if matches!(renderer, eframe::Renderer::Wgpu) && std::env::var_os("WGPU_BACKEND").is_none() {
-        // wgpu otherwise prefers Vulkan when more than one backend is
-        // available. D3D12 has the best transparent-surface support on
-        // Windows and never loads the crashing atio6axx OpenGL driver.
-        std::env::set_var("WGPU_BACKEND", "dx12");
-    }
-    #[cfg(windows)]
     if matches!(renderer, eframe::Renderer::Wgpu) {
-        log::info!("GUI 渲染器: wgpu (D3D12)");
-    }
-    #[cfg(not(windows))]
-    if matches!(renderer, eframe::Renderer::Wgpu) {
-        log::info!("GUI 渲染器: wgpu");
+        log::info!("GUI 渲染器: wgpu (GPU 优先)");
     }
     renderer
+}
+
+#[cfg(not(target_os = "android"))]
+fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::wgpu;
+
+    let backends = wgpu::Backends::from_env().unwrap_or_else(|| {
+        if cfg!(windows) {
+            // DX12 first with Vulkan fallback for older/non-DX12 adapters; avoids crashing atio6axx OpenGL.
+            wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+        } else if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            // Linux / ARM SBC / TV box: Vulkan first, GL/GLES fallback.
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        }
+    });
+
+    let primary_vendor = aurora_client::gpu_video::primary_hardware_vendor(aurora_video::gpus());
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = backends;
+    setup.power_preference = wgpu::PowerPreference::HighPerformance;
+    setup.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
+        let candidates: Vec<&wgpu::Adapter> = adapters
+            .iter()
+            .filter(|adapter| surface.is_none_or(|surf| adapter.is_surface_supported(surf)))
+            .collect();
+        let pool = if candidates.is_empty() {
+            adapters.iter().collect()
+        } else {
+            candidates
+        };
+        let best = pool
+            .into_iter()
+            .max_by_key(|adapter| {
+                aurora_client::gpu_video::score_adapter(&adapter.get_info(), primary_vendor)
+            })
+            .cloned()
+            .ok_or_else(|| "no compatible wgpu adapter found".to_string())?;
+        let info = best.get_info();
+        log::info!(
+            "wgpu GPU selected: {} (vendor=0x{:04X}, type={:?}, backend={:?})",
+            info.name,
+            info.vendor,
+            info.device_type,
+            info.backend,
+        );
+        Ok(best)
+    }));
+
+    eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: wgpu::PresentMode::AutoNoVsync,
+        desired_maximum_frame_latency: Some(1),
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
 }
 
 #[cfg(not(target_os = "android"))]

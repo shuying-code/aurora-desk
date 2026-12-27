@@ -9,6 +9,7 @@
   const POINTER_BUFFER_LIMIT = 32 * 1024;
   const KEYFRAME_REQ_COOLDOWN_MS = 2500;
   const HUD_UPDATE_INTERVAL_MS = 250;
+  const MIN_RENDER_INTERVAL_MS = 1000 / 120;
   const MAX_CURSOR_CACHE = 64;
   const MAX_H264_QUEUE = 6;
   const MAX_H264_META = 32;
@@ -55,7 +56,11 @@
 
   let displayPending = null;
   let screenRaf = 0;
+  let lastRenderAt = 0;
   let screenContext = null;
+  let glState = null;
+  let webglFailed = false;
+  let glListenersAttached = false;
   let lastHudAt = 0;
   let fpsWindowStart = 0;
   let fpsWindowFrames = 0;
@@ -98,6 +103,8 @@
     cursorMeta: false,
     fps: 0,
     rttMs: null,
+    gpuRenderer: "",
+    hwAccel: "",
   };
   window.__aurora = state;
 
@@ -121,15 +128,70 @@
       .replace(/[^0-9A-Z]/g, "");
   }
 
+  function extractLabeledValue(lines, labels, preserveEmpty) {
+    for (const line of lines) {
+      const lower = line.toLowerCase();
+      for (const label of labels) {
+        const idx = lower.indexOf(label);
+        if (idx === -1) continue;
+        const after = line.slice(idx + label.length);
+        const stripped = after.replace(/^[\s:：=＝]+/, "");
+        if (!stripped && preserveEmpty) {
+          return { found: true, value: "" };
+        }
+        if (stripped) {
+          return { found: true, value: stripped.trim() };
+        }
+      }
+    }
+    return { found: false, value: "" };
+  }
+
+  function parseSharePair(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return null;
+    const lines = raw.split(/\r?\n/);
+    const codeMatch = extractLabeledValue(lines, ["会话码", "session code", "code"], false);
+    const passMatch = extractLabeledValue(lines, ["密码", "password", "pass"], true);
+
+    let code = "";
+    if (codeMatch.found) {
+      const token = codeMatch.value.split(/[\s，,；;|/\\]/)[0] || "";
+      const norm = normalizeCode(token);
+      if (norm.length === 9) code = norm;
+    }
+
+    let password = passMatch.found ? passMatch.value : null;
+
+    if (!code) {
+      const tokens = raw.split(/[\s，,；;|/\\：:]+/).filter(Boolean);
+      for (let i = 0; i < tokens.length; i += 1) {
+        const norm = normalizeCode(tokens[i]);
+        if (norm.length === 9) {
+          code = norm;
+          if (password === null && i + 1 < tokens.length) {
+            password = tokens.slice(i + 1).join(" ");
+          }
+          break;
+        }
+      }
+    }
+
+    if (!code || password === null) return null;
+    if (normalizeCode(password) === code && password.length <= 16) return null;
+    return { code, password };
+  }
+
   function takeLaunchOptions() {
     const query = new URLSearchParams(window.location.search);
     const code = normalizeCode(query.get("code") || "");
-    const autoconnect = query.get("autoconnect") === "1";
+    const autoconnectParam = query.get("autoconnect") === "1";
     let password = "";
+    let autoconnect = false;
     try {
       const raw = sessionStorage.getItem(ADMIN_HANDOFF_KEY);
       sessionStorage.removeItem(ADMIN_HANDOFF_KEY);
-      if (raw && autoconnect && code) {
+      if (raw && autoconnectParam && code) {
         const handoff = JSON.parse(raw);
         const fresh =
           handoff &&
@@ -142,10 +204,12 @@
           typeof handoff.password === "string"
         ) {
           password = handoff.password;
+          autoconnect = true;
         }
       }
     } catch (_) {
       password = "";
+      autoconnect = false;
     }
     if (query.has("code") || query.has("autoconnect")) {
       query.delete("autoconnect");
@@ -156,7 +220,7 @@
         `${window.location.pathname}${next ? `?${next}` : ""}`,
       );
     }
-    return { code, password };
+    return { code, password, autoconnect };
   }
 
   function showConnect(message) {
@@ -183,6 +247,7 @@
     fpsWindowStart = performance.now();
     fpsWindowFrames = 0;
     currentFps = 0;
+    lastRenderAt = 0;
     lastHudAt = 0;
     showStatusOnline();
     $("connect-panel").hidden = true;
@@ -488,9 +553,13 @@
       return false;
     }
     const candidates = [
+      { codec: "avc1.640033", hw: "prefer-hardware" },
       { codec: "avc1.640028", hw: "prefer-hardware" },
+      { codec: "avc1.4D4028", hw: "prefer-hardware" },
       { codec: "avc1.42E028", hw: "prefer-hardware" },
+      { codec: "avc1.640033", hw: "no-preference" },
       { codec: "avc1.640028", hw: "no-preference" },
+      { codec: "avc1.4D4028", hw: "no-preference" },
       { codec: "avc1.42E028", hw: "no-preference" },
     ];
     for (const candidate of candidates) {
@@ -498,6 +567,7 @@
         const res = await VideoDecoder.isConfigSupported(h264Config(candidate.codec, candidate.hw));
         if (res && res.supported) {
           h264HwAccel = candidate.hw;
+          state.hwAccel = h264HwAccel;
           return true;
         }
       } catch (_) {}
@@ -606,6 +676,15 @@
     if (videoDecode !== owner) return;
     clearVideoDecoder();
     h264AwaitingKeyframe = true;
+    if (h264HwAccel === "prefer-hardware") {
+      // Some TV-box/mobile HW decoders accept isConfigSupported but fail at runtime
+      // on high-res or high-profile streams; relax to no-preference before falling back to JPEG.
+      h264HwAccel = "no-preference";
+      state.hwAccel = h264HwAccel;
+      h264ConsecutiveErrors = 0;
+      if (connected) requestKeyframeThrottled();
+      return;
+    }
     h264ConsecutiveErrors += 1;
     if (h264ConsecutiveErrors >= 3 && connected) {
       h264Fallback = true;
@@ -756,6 +835,184 @@
     }
   }
 
+  function compileGlShader(gl, type, source) {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  }
+
+  function disposeWebGlState() {
+    if (!glState) return;
+    const { gl, program, texture, buffer } = glState;
+    try {
+      if (texture) gl.deleteTexture(texture);
+      if (buffer) gl.deleteBuffer(buffer);
+      if (program) gl.deleteProgram(program);
+    } catch (_) {}
+    glState = null;
+  }
+
+  function initWebGl(canvas) {
+    if (webglFailed) return null;
+    if (glState) return glState.lost ? null : glState;
+    const attrs = {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      desynchronized: true,
+      powerPreference: "high-performance",
+      preserveDrawingBuffer: false,
+    };
+    let gl = null;
+    let kind = "";
+    try {
+      gl = canvas.getContext("webgl2", attrs);
+      if (gl) {
+        kind = "webgl2";
+      } else {
+        gl = canvas.getContext("webgl", attrs);
+        if (gl) kind = "webgl";
+      }
+    } catch (_) {
+      gl = null;
+    }
+    if (!gl) {
+      webglFailed = true;
+      state.gpuRenderer = "2d";
+      return null;
+    }
+
+    const vsSrc = [
+      "attribute vec2 a_pos;",
+      "attribute vec2 a_uv;",
+      "varying vec2 v_uv;",
+      "void main() {",
+      "  gl_Position = vec4(a_pos, 0.0, 1.0);",
+      "  v_uv = a_uv;",
+      "}",
+    ].join("\n");
+    const fsSrc = [
+      "precision mediump float;",
+      "uniform sampler2D u_tex;",
+      "varying vec2 v_uv;",
+      "void main() {",
+      "  gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0);",
+      "}",
+    ].join("\n");
+
+    const vs = compileGlShader(gl, gl.VERTEX_SHADER, vsSrc);
+    const fs = compileGlShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      webglFailed = true;
+      state.gpuRenderer = "2d";
+      return null;
+    }
+
+    const program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      gl.deleteProgram(program);
+      webglFailed = true;
+      state.gpuRenderer = "2d";
+      return null;
+    }
+
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    // Triangle strip full-screen quad with top-down UVs (UNPACK_FLIP_Y_WEBGL = false).
+    const verts = new Float32Array([
+      -1, -1, 0, 1,
+       1, -1, 1, 1,
+      -1,  1, 0, 0,
+       1,  1, 1, 0,
+    ]);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+
+    gl.useProgram(program);
+    const posLoc = gl.getAttribLocation(program, "a_pos");
+    const uvLoc = gl.getAttribLocation(program, "a_uv");
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(uvLoc);
+    gl.vertexAttribPointer(uvLoc, 2, gl.FLOAT, false, 16, 8);
+
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.uniform1i(gl.getUniformLocation(program, "u_tex"), 0);
+
+    if (!glListenersAttached) {
+      glListenersAttached = true;
+      canvas.addEventListener("webglcontextlost", (ev) => {
+        ev.preventDefault();
+        if (glState) glState.lost = true;
+        if (connected) requestKeyframeThrottled();
+      });
+      canvas.addEventListener("webglcontextrestored", () => {
+        disposeWebGlState();
+        initWebGl(canvas);
+        if (connected) requestKeyframeThrottled();
+      });
+    }
+
+    glState = {
+      gl,
+      kind,
+      program,
+      buffer,
+      texture,
+      texWidth: 0,
+      texHeight: 0,
+      lost: false,
+    };
+    state.gpuRenderer = kind;
+    return glState;
+  }
+
+  function drawBitmapGl(canvas, bitmap, event, frameWidth, frameHeight, full) {
+    const renderer = initWebGl(canvas);
+    if (!renderer) return false;
+    const { gl } = renderer;
+    try {
+      gl.viewport(0, 0, frameWidth, frameHeight);
+      gl.bindTexture(gl.TEXTURE_2D, renderer.texture);
+      if (renderer.texWidth !== frameWidth || renderer.texHeight !== frameHeight) {
+        if (!full) return false;
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+        renderer.texWidth = frameWidth;
+        renderer.texHeight = frameHeight;
+      } else if (full) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, event.x, event.y, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+      }
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return true;
+    } catch (_) {
+      disposeWebGlState();
+      webglFailed = true;
+      state.gpuRenderer = "2d";
+      return false;
+    }
+  }
+
   function drawBitmap(bitmap, event) {
     const frameWidth = event.frame_width ?? event.width;
     const frameHeight = event.frame_height ?? event.height;
@@ -768,11 +1025,20 @@
       canvas.width = frameWidth;
       canvas.height = frameHeight;
       screenContext = null;
+      if (glState) {
+        glState.texWidth = 0;
+        glState.texHeight = 0;
+      }
+    }
+    if (!webglFailed && drawBitmapGl(canvas, bitmap, event, frameWidth, frameHeight, full)) {
+      $("canvas-empty").hidden = true;
+      return;
     }
     if (!screenContext) {
       screenContext =
         canvas.getContext("2d", { alpha: false, desynchronized: true }) ||
         canvas.getContext("2d", { alpha: false });
+      state.gpuRenderer = "2d";
     }
     if (full) {
       screenContext.drawImage(bitmap, 0, 0, frameWidth, frameHeight);
@@ -833,6 +1099,15 @@
     screenRaf = 0;
     if (!connected) return;
     const now = performance.now();
+    if (lastRenderAt && now - lastRenderAt < MIN_RENDER_INTERVAL_MS) {
+      if (displayPending || jpegDisplayQueue.length > 0) {
+        screenRaf = requestAnimationFrame(renderTick);
+      }
+      return;
+    }
+    if (displayPending || jpegDisplayQueue.length > 0) {
+      lastRenderAt = now;
+    }
     if (displayPending) {
       const entry = displayPending;
       displayPending = null;
@@ -1053,7 +1328,12 @@
     fpsWindowStart = 0;
     fpsWindowFrames = 0;
     currentFps = 0;
+    lastRenderAt = 0;
     lastHudAt = 0;
+    if (glState) {
+      glState.texWidth = 0;
+      glState.texHeight = 0;
+    }
     clearCursorState();
   }
 
@@ -1276,12 +1556,20 @@
     if (event && typeof event.preventDefault === "function") event.preventDefault();
     if (state.connecting) return;
     const relay = $("relay-input").value;
-    const code = $("code-input").value.trim();
-    const password = $("password-input").value;
+    let code = $("code-input").value.trim();
+    let password = $("password-input").value;
+    if (!password) {
+      const pair = parseSharePair(code);
+      if (pair) {
+        code = pair.code;
+        password = pair.password;
+        $("code-input").value = formatSessionCode(pair.code);
+        $("password-input").value = pair.password;
+      }
+    }
     const unsupported = browserSupportError();
     if (unsupported) return setHint(unsupported, true);
     if (!code) return setHint("请输入会话码", true);
-    if (!password) return setHint("请输入密码", true);
     expectedCode = normalizeCode(code);
     state.connecting = true;
     state.error = "";
@@ -1793,7 +2081,21 @@
     setStatus("未连接", null);
   }
 
+  function handleCodePaste(event) {
+    const text = event.clipboardData?.getData("text") || "";
+    const pair = parseSharePair(text);
+    if (!pair) return;
+    event.preventDefault();
+    $("code-input").value = formatSessionCode(pair.code);
+    $("password-input").value = pair.password;
+    setHint(
+      pair.password ? "已自动识别会话码与密码。" : "已自动识别会话码（无密码）。",
+      false,
+    );
+  }
+
   function boot() {
+    $("code-input").addEventListener("paste", handleCodePaste);
     $("connect-form").addEventListener("submit", connect);
     $("disconnect-button").addEventListener("click", disconnect);
     $("zoom-in").addEventListener("click", () => setViewZoom(viewZoom * 1.2));
@@ -1817,7 +2119,7 @@
       $("code-input").value = formatSessionCode(launch.code);
       setHint("已载入会话码，请输入被控端密码。");
     }
-    if (launch.password) {
+    if (launch.autoconnect) {
       $("password-input").value = launch.password;
       setHint("管理员凭据已载入，正在建立加密连接…");
       requestAnimationFrame(connect);

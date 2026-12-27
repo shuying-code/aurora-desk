@@ -80,6 +80,9 @@ fn succeed_payload(payload: Vec<u8>) -> i32 {
 }
 
 unsafe fn input_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str, String> {
+    if len == 0 {
+        return Ok("");
+    }
     if ptr.is_null() {
         return Err("null input".into());
     }
@@ -216,9 +219,6 @@ pub unsafe extern "C" fn aurora_new_session(
         Ok(value) => value,
         Err(_) => return fail("会话码格式不正确"),
     };
-    if aurora_proto::validate_password(password).is_err() {
-        return fail("密码至少 12 位，且不能是纯数字");
-    }
     let (initiator, msg1) = match NoiseInitiator::start(password, &code, &[]) {
         Ok(value) => value,
         Err(error) => return fail(error.to_string()),
@@ -987,6 +987,14 @@ mod tests {
         let ptr = aurora_out_ptr();
         let len = aurora_out_len();
         serde_json::from_slice(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap()
+    }
+
+    #[test]
+    fn web_core_allows_empty_password_session_start() {
+        let start = call_with_strings(aurora_new_session, "", "123456789");
+        assert_eq!(start["ok"], true);
+        assert!(start["msg1"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(derive_psk("", "123456789").is_ok());
     }
 
     #[test]

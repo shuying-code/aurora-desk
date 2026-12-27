@@ -620,20 +620,7 @@ pub fn normalize_code(input: &str) -> Result<String, ProtoError> {
     Ok(clean)
 }
 
-pub fn validate_password(password: &str) -> Result<(), ProtoError> {
-    let count = password.chars().count();
-    if count < PASSWORD_MIN_LEN || count > PASSWORD_MAX_LEN {
-        return Err(ProtoError::InvalidPassword);
-    }
-    if password.chars().all(|c| c.is_ascii_digit())
-        || password
-            .chars()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            < 3
-    {
-        return Err(ProtoError::InvalidPassword);
-    }
+pub fn validate_password(_password: &str) -> Result<(), ProtoError> {
     Ok(())
 }
 
@@ -1604,9 +1591,10 @@ mod tests {
         assert!(password.chars().any(|c| c.is_ascii_uppercase()));
         assert!(password.chars().any(|c| c.is_ascii_digit()));
         assert!(validate_password(&password).is_ok());
-        assert!(validate_password("short").is_err());
-        assert!(validate_password("123456789012").is_err());
-        assert!(validate_password("aaaaaaaaaaaa").is_err());
+        assert!(validate_password("").is_ok());
+        assert!(validate_password("short").is_ok());
+        assert!(validate_password("123456789012").is_ok());
+        assert!(validate_password("aaaaaaaaaaaa").is_ok());
         assert!(validate_password("correct horse battery").is_ok());
         assert_ne!(generate_password(), generate_password());
     }
@@ -1617,9 +1605,11 @@ mod tests {
         let second = derive_psk("correct horse battery", "123456789").unwrap();
         let other = derive_psk("correct horse battery!", "123456789").unwrap();
         let other_room = derive_psk("correct horse battery", "123456780").unwrap();
+        let empty = derive_psk("", "123456789").unwrap();
         assert_eq!(first.as_ref(), second.as_ref());
         assert_ne!(first.as_ref(), other.as_ref());
         assert_ne!(first.as_ref(), other_room.as_ref());
+        assert_ne!(empty.as_ref(), first.as_ref());
     }
 
     #[test]
@@ -1786,6 +1776,22 @@ mod tests {
         let sealed = controller_session.seal(b"hello aurora").unwrap();
         assert_ne!(&sealed, b"hello aurora");
         assert_eq!(host_session.open(&sealed).unwrap(), b"hello aurora");
+    }
+
+    #[tokio::test]
+    async fn empty_passwords_complete_a_handshake() {
+        let (a_tx, a_rx) = mpsc::unbounded_channel();
+        let (b_tx, b_rx) = mpsc::unbounded_channel();
+        let mut controller = MemoryWire { tx: a_tx, rx: b_rx };
+        let mut host = MemoryWire { tx: b_tx, rx: a_rx };
+        let (controller_session, host_session) = tokio::join!(
+            handshake_initiator("", "123456789", &mut controller),
+            handshake_responder("", "123456789", &mut host)
+        );
+        let mut controller_session = controller_session.unwrap();
+        let mut host_session = host_session.unwrap();
+        let sealed = controller_session.seal(b"hello empty").unwrap();
+        assert_eq!(host_session.open(&sealed).unwrap(), b"hello empty");
     }
 
     #[tokio::test]

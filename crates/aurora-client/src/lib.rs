@@ -2,6 +2,7 @@ pub mod app;
 #[cfg(not(target_os = "android"))]
 pub mod autostart;
 pub mod background;
+pub mod gpu_video;
 pub mod input;
 #[cfg(not(target_os = "android"))]
 pub mod logging;
@@ -35,6 +36,10 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     )
     .try_init();
 
+    for gpu in aurora_video::gpus() {
+        log::info!("GPU: {gpu}");
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -43,6 +48,8 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
+        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
+        vsync: false,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Aurora Desk")
             .with_app_id("aurora-desk"),

@@ -60,8 +60,16 @@ enum Page {
     Help,
 }
 
+struct RemoteNv12Frame {
+    seq: u64,
+    width: u32,
+    height: u32,
+    data: std::sync::Arc<Vec<u8>>,
+}
+
 struct RemoteView {
     texture: Option<egui::TextureHandle>,
+    nv12: Option<RemoteNv12Frame>,
     size: [usize; 2],
     /// Composed RGBA canvas the texture mirrors. Partial updates are blitted
     /// in here before only their region is re-uploaded to the GPU.
@@ -131,10 +139,25 @@ struct NoticeView {
     color: Color32,
 }
 
+impl RemoteView {
+    fn has_picture(&self) -> bool {
+        self.nv12.is_some() || self.texture.is_some()
+    }
+
+    fn picture_size(&self) -> Option<Vec2> {
+        if let Some(nv12) = &self.nv12 {
+            Some(Vec2::new(nv12.width as f32, nv12.height as f32))
+        } else {
+            self.texture.as_ref().map(|texture| texture.size_vec2())
+        }
+    }
+}
+
 impl Default for RemoteView {
     fn default() -> Self {
         Self {
             texture: None,
+            nv12: None,
             size: [0, 0],
             canvas: Vec::new(),
             canvas_size: None,
@@ -264,6 +287,7 @@ pub struct AuroraApp {
     window_fit_done: bool,
     share_code: String,
     share_password: String,
+    share_password_draft: String,
     share_running: bool,
     share_message: String,
     #[cfg(not(target_os = "android"))]
@@ -306,6 +330,10 @@ pub struct AuroraApp {
     relay_health_rx: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
     relay_health_retry_at: Option<Instant>,
     relay_health_attempt: u32,
+    #[cfg(not(target_os = "android"))]
+    wgpu_nv12_enabled: bool,
+    #[allow(dead_code)]
+    gpu_adapter_label: Option<String>,
 }
 
 impl AuroraApp {
@@ -342,11 +370,12 @@ impl AuroraApp {
         } else {
             generate_session_code()
         };
-        let share_password = if settings.keep_share_session && !settings.share_password.is_empty() {
+        let share_password = if settings.keep_share_session && !settings.share_code.is_empty() {
             settings.share_password.clone()
         } else {
             generate_password()
         };
+        let share_password_draft = share_password.clone();
         #[cfg(not(target_os = "android"))]
         let tray_repaint_ctx = cc.egui_ctx.clone();
         #[cfg(not(target_os = "android"))]
@@ -354,6 +383,26 @@ impl AuroraApp {
             .tray_enabled
             .then(|| crate::tray::Tray::create(move || tray_repaint_ctx.request_repaint()))
             .flatten();
+        #[cfg(not(target_os = "android"))]
+        let (wgpu_nv12_enabled, gpu_adapter_label) = match cc.wgpu_render_state.as_ref() {
+            Some(wgpu_state) => {
+                let info = wgpu_state.adapter.get_info();
+                let label = format!("{} ({:?}, {:?})", info.name, info.device_type, info.backend);
+                log::info!("active wgpu renderer: {label}");
+                wgpu_state
+                    .renderer
+                    .write()
+                    .callback_resources
+                    .insert(crate::gpu_video::Nv12GpuRenderer::new(
+                        &wgpu_state.device,
+                        wgpu_state.target_format,
+                    ));
+                (true, Some(label))
+            }
+            None => (false, None),
+        };
+        #[cfg(target_os = "android")]
+        let gpu_adapter_label: Option<String> = None;
         let mut app = Self {
             runtime,
             page: initial_page(),
@@ -376,6 +425,7 @@ impl AuroraApp {
             window_fit_done: false,
             share_code,
             share_password,
+            share_password_draft,
             share_running: false,
             share_message: "被控端正在启动，启动完成后把会话码和密码发给对方。".into(),
             #[cfg(not(target_os = "android"))]
@@ -418,10 +468,11 @@ impl AuroraApp {
             relay_health_rx: None,
             relay_health_retry_at: None,
             relay_health_attempt: 0,
+            #[cfg(not(target_os = "android"))]
+            wgpu_nv12_enabled,
+            gpu_adapter_label,
         };
-        if app.settings.keep_share_session
-            && (app.settings.share_code.is_empty() || app.settings.share_password.is_empty())
-        {
+        if app.settings.keep_share_session && app.settings.share_code.is_empty() {
             app.settings.share_code = app.share_code.clone();
             app.settings.share_password = app.share_password.clone();
             app.schedule_save();
@@ -514,6 +565,7 @@ impl AuroraApp {
             Ok(session) => {
                 self.share_code = session.code().to_string();
                 replace_secret(&mut self.share_password, session.password().to_string());
+                replace_secret(&mut self.share_password_draft, self.share_password.clone());
                 self.host_status = Some(HostStatus::Starting);
                 self.share_running = true;
                 self.share_message = "被控引擎已启动，正在注册房间…".into();
@@ -544,6 +596,26 @@ impl AuroraApp {
         self.save_settings_now();
     }
 
+    fn apply_share_password(&mut self, new_password: String) {
+        replace_secret(&mut self.share_password, new_password);
+        replace_secret(&mut self.share_password_draft, self.share_password.clone());
+        if self.settings.keep_share_session {
+            self.settings.share_code = self.share_code.clone();
+            self.settings.share_password = self.share_password.clone();
+            self.save_settings_now();
+        }
+        #[cfg(not(target_os = "android"))]
+        if self.host_session.is_some() || self.share_running {
+            self.host_session = None;
+            self.start_host();
+        }
+        if self.share_password.is_empty() {
+            self.push_notice("已清空被控端密码（当前为无密码模式）".into(), theme::success());
+        } else {
+            self.push_notice("被控端密码已修改并生效".into(), theme::success());
+        }
+    }
+
     fn regenerate_share_code(&mut self) -> bool {
         if self.settings.keep_share_session {
             self.push_notice(
@@ -554,10 +626,68 @@ impl AuroraApp {
         }
         self.share_code = generate_session_code();
         replace_secret(&mut self.share_password, generate_password());
+        replace_secret(&mut self.share_password_draft, self.share_password.clone());
         self.settings.share_code.clear();
         self.settings.share_password.clear();
         self.share_message = "已生成新会话码，被控端仍在运行。".into();
+        #[cfg(not(target_os = "android"))]
+        if self.host_session.is_some() || self.share_running {
+            self.host_session = None;
+            self.start_host();
+        }
         true
+    }
+
+    fn share_password_row(&mut self, ui: &mut egui::Ui, show_keep_toggle: bool) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
+            if show_keep_toggle {
+                self.share_credentials_keep_toggle(ui);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
+                    .on_hover_text("复制会话码与密码")
+                    .clicked()
+                {
+                    self.copy_share_pair(ui.ctx());
+                }
+                if widgets::icon_button(ui, icons::Icon::Eye, 28.0)
+                    .on_hover_text("显示 / 隐藏密码")
+                    .clicked()
+                {
+                    self.show_share_password = !self.show_share_password;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let masked = self.mask_secrets || !self.show_share_password;
+        let dirty = self.share_password_draft != self.share_password;
+        let mut apply_now = false;
+        ui.horizontal(|ui| {
+            let apply_w = 56.0;
+            let input_w = (ui.available_width() - apply_w - ui.spacing().item_spacing.x).max(120.0);
+            let response = widgets::text_input(
+                ui,
+                &mut self.share_password_draft,
+                "留空表示无密码",
+                input_w,
+                FontId::monospace(16.0),
+                masked,
+            );
+            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                apply_now = true;
+            }
+            if widgets::secondary_button_enabled(ui, "应用", apply_w, 34.0, dirty)
+                .on_hover_text("修改并立即生效（支持任意字符或留空无密码）")
+                .clicked()
+            {
+                apply_now = true;
+            }
+        });
+        if apply_now {
+            let next = self.share_password_draft.clone();
+            self.apply_share_password(next);
+        }
     }
 
     fn share_credentials_keep_toggle(&mut self, ui: &mut egui::Ui) {
@@ -617,15 +747,6 @@ impl AuroraApp {
             self.connect_error = Some("会话码应为 9 位数字".into());
             return;
         }
-        if let Err(err) = aurora_proto::validate_password(&password_input) {
-            self.connect_error = Some(match err {
-                aurora_proto::ProtoError::InvalidPassword => {
-                    "密码至少 12 位，且需包含多种字符".into()
-                }
-                other => other.to_string(),
-            });
-            return;
-        }
         self.settings.clamp();
         self.disconnect();
         let config = ControllerConfig {
@@ -645,6 +766,10 @@ impl AuroraApp {
                 .allow_file_transfer
                 .then(|| std::path::PathBuf::from(self.settings.file_download_dir.clone())),
             p2p_server: self.derive_p2p(),
+            #[cfg(not(target_os = "android"))]
+            prefer_nv12: self.wgpu_nv12_enabled,
+            #[cfg(target_os = "android")]
+            prefer_nv12: false,
         };
         let ctx = self.repaint_ctx.clone();
         self.session = Some(ControllerSession::connect_with_repaint(
@@ -959,7 +1084,7 @@ impl AuroraApp {
                     && !partial_patch_can_apply(
                         self.remote.last_seq,
                         frame.seq,
-                        !needs_base && self.remote.texture.is_some(),
+                        !needs_base && self.remote.has_picture(),
                         self.remote.awaiting_keyframe,
                     )
                 {
@@ -979,25 +1104,57 @@ impl AuroraApp {
                 self.remote.size = canvas_size;
                 self.remote.jpeg_bytes = frame.jpeg_bytes;
                 if full {
-                    // H.264 整帧直接上传 GPU 纹理，避免 4K 每帧拷贝 33MB 到 retained canvas；
-                    // 仅在启用且存在活跃本地 Web UI 查看者时发布帧副本。
-                    let is_h264 = matches!(frame.codec, aurora_proto::Codec::H264);
-                    let image = if is_h264 {
+                    if let Some(nv12_data) = frame.nv12.take() {
+                        // Direct GPU NV12 path: keep planes as-is and release any old RGBA texture.
+                        self.remote.texture = None;
                         self.remote.canvas_size = Some(canvas_size);
-                        egui::ColorImage::from_rgba_premultiplied(canvas_size, &frame.rgba)
+                        self.remote.nv12 = Some(RemoteNv12Frame {
+                            seq: frame.seq,
+                            width: frame.frame_width,
+                            height: frame.frame_height,
+                            data: nv12_data.clone(),
+                        });
+                        if publish_web {
+                            if let Ok(rgba) = aurora_video::nv12_to_rgba(
+                                &nv12_data,
+                                frame.frame_width,
+                                frame.frame_height,
+                            ) {
+                                self.remote.last_browser_publish = Some(Instant::now());
+                                self.background_runtime.publish_frame(FramePacket {
+                                    session_id: frame.session_id,
+                                    seq: frame.seq,
+                                    width: frame.frame_width,
+                                    height: frame.frame_height,
+                                    image: FrameImage::Rgba(std::sync::Arc::new(rgba)),
+                                });
+                            }
+                        }
                     } else {
-                        self.remote.canvas = std::mem::take(&mut frame.rgba);
-                        self.remote.canvas_size = Some(canvas_size);
-                        egui::ColorImage::from_rgba_premultiplied(canvas_size, &self.remote.canvas)
-                    };
-                    if let Some(texture) = self.remote.texture.as_mut() {
-                        texture.set(image, egui::TextureOptions::LINEAR);
-                    } else {
-                        self.remote.texture = Some(ctx.load_texture(
-                            "remote-frame",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
+                        self.remote.nv12 = None;
+                        // H.264 整帧直接上传 GPU 纹理，避免 4K 每帧拷贝 33MB 到 retained canvas；
+                        // 仅在启用且存在活跃本地 Web UI 查看者时发布帧副本。
+                        let is_h264 = matches!(frame.codec, aurora_proto::Codec::H264);
+                        let image = if is_h264 {
+                            self.remote.canvas_size = Some(canvas_size);
+                            egui::ColorImage::from_rgba_premultiplied(canvas_size, &frame.rgba)
+                        } else {
+                            self.remote.canvas = std::mem::take(&mut frame.rgba);
+                            self.remote.canvas_size = Some(canvas_size);
+                            egui::ColorImage::from_rgba_premultiplied(
+                                canvas_size,
+                                &self.remote.canvas,
+                            )
+                        };
+                        if let Some(texture) = self.remote.texture.as_mut() {
+                            texture.set(image, egui::TextureOptions::LINEAR);
+                        } else {
+                            self.remote.texture = Some(ctx.load_texture(
+                                "remote-frame",
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
                     }
                 } else if let Some(texture) = self.remote.texture.as_mut() {
                     let applied = blit_rgba(
@@ -1015,7 +1172,8 @@ impl AuroraApp {
                         self.remote.awaiting_keyframe = true;
                         self.remote.resync_due = true;
                     } else {
-                        let patch = egui::ColorImage::from_rgba_unmultiplied(
+                        // JPEG alpha is always 255; premultiplied skips per-pixel division.
+                        let patch = egui::ColorImage::from_rgba_premultiplied(
                             [frame.width as usize, frame.height as usize],
                             &frame.rgba,
                         );
@@ -1066,7 +1224,7 @@ impl AuroraApp {
                 // newest picture lands on screen without waiting for the
                 // periodic HUD timer.
                 ctx.request_repaint();
-                if full && publish_web {
+                if full && publish_web && self.remote.nv12.is_none() {
                     self.remote.last_browser_publish = Some(Instant::now());
                     self.background_runtime.publish_frame(FramePacket {
                         session_id: frame.session_id,
@@ -1150,12 +1308,49 @@ impl AuroraApp {
         }
     }
 
+    fn paint_remote_picture(&self, ui: &egui::Ui, canvas: Rect, allow_upscale: bool) -> Option<Rect> {
+        let size = self.remote.picture_size()?;
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return None;
+        }
+        let fit = (canvas.width() / size.x).min(canvas.height() / size.y);
+        let scale = if allow_upscale { fit } else { fit.min(1.0) };
+        let display = size * scale;
+        let rect = Rect::from_center_size(canvas.center(), display);
+        #[cfg(not(target_os = "android"))]
+        if self.wgpu_nv12_enabled {
+            if let Some(nv12) = &self.remote.nv12 {
+                let callback = eframe::egui_wgpu::Callback::new_paint_callback(
+                    rect,
+                    crate::gpu_video::Nv12PaintCallback {
+                        seq: nv12.seq,
+                        width: nv12.width,
+                        height: nv12.height,
+                        data: nv12.data.clone(),
+                    },
+                );
+                ui.painter().add(callback);
+                return Some(rect);
+            }
+        }
+        if let Some(texture) = &self.remote.texture {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return Some(rect);
+        }
+        None
+    }
+
     fn current_cursor_mode(&self, in_active_picture: bool) -> RemoteCursorMode {
         let has_remote_cursor_meta = self.remote.cursor.is_some();
         let remote_cursor_visible = self.remote.cursor.is_some_and(|c| c.visible);
         resolve_remote_cursor_mode(
             self.status.is_live(),
-            self.remote.texture.is_some(),
+            self.remote.has_picture(),
             in_active_picture,
             self.remote.secure_desktop,
             self.remote.secure_interactive,
@@ -2367,7 +2562,7 @@ impl AuroraApp {
                     ui.add_space(6.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.password_input)
-                            .hint_text("至少 12 位，由对方提供")
+                            .hint_text("可留空（无密码）或输入对方密码")
                             .password(!self.show_password)
                             .font(FontId::monospace(18.0))
                             .desired_width(f32::INFINITY),
@@ -2896,7 +3091,7 @@ impl AuroraApp {
                         widgets::text_input(
                             ui,
                             &mut self.password_input,
-                            "至少 12 位，由对方提供",
+                            "可留空（无密码）或输入对方密码",
                             input_width,
                             FontId::monospace(17.0),
                             !self.show_password,
@@ -3129,35 +3324,7 @@ impl AuroraApp {
                                 }
                             });
                             ui.add_space(13.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
-                                self.share_credentials_keep_toggle(ui);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
-                                        .on_hover_text("复制会话码与密码")
-                                        .clicked()
-                                    {
-                                        self.copy_share_pair(ui.ctx());
-                                    }
-                                    if widgets::icon_button(ui, icons::Icon::Eye, 28.0)
-                                        .on_hover_text("显示 / 隐藏密码")
-                                        .clicked()
-                                    {
-                                        self.show_share_password = !self.show_share_password;
-                                    }
-                                    let masked = self.mask_secrets || !self.show_share_password;
-                                    let display = if masked {
-                                        "••••••••••••".to_string()
-                                    } else {
-                                        self.share_password.clone()
-                                    };
-                                    ui.label(
-                                        RichText::new(display)
-                                            .font(FontId::monospace(17.0))
-                                            .color(theme::text_hi()),
-                                    );
-                                });
-                            });
+                            self.share_password_row(ui, true);
                             ui.add_space(18.0);
                             ui.horizontal(|ui| {
                                 let available = ui.available_width();
@@ -3589,35 +3756,7 @@ impl AuroraApp {
                 }
             });
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
-                self.share_credentials_keep_toggle(ui);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
-                        .on_hover_text("复制会话码与密码")
-                        .clicked()
-                    {
-                        self.copy_share_pair(ui.ctx());
-                    }
-                    if widgets::icon_button(ui, icons::Icon::Eye, 28.0)
-                        .on_hover_text("显示 / 隐藏密码")
-                        .clicked()
-                    {
-                        self.show_share_password = !self.show_share_password;
-                    }
-                    let masked = self.mask_secrets || !self.show_share_password;
-                    let display = if masked {
-                        "••••••••••••".to_string()
-                    } else {
-                        self.share_password.clone()
-                    };
-                    ui.label(
-                        RichText::new(display)
-                            .font(FontId::monospace(17.0))
-                            .color(theme::text_hi()),
-                    );
-                });
-            });
+            self.share_password_row(ui, true);
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let available = ui.available_width();
@@ -3846,35 +3985,7 @@ impl AuroraApp {
                             }
                         });
                         ui.add_space(13.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("密码").size(11.5).color(theme::text_mid()));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if widgets::icon_button(ui, icons::Icon::Copy, 28.0)
-                                    .on_hover_text("复制会话码与密码")
-                                    .clicked()
-                                {
-                                    self.copy_share_pair(ui.ctx());
-                                }
-                                if widgets::icon_button(ui, icons::Icon::Eye, 28.0)
-                                    .on_hover_text("显示 / 隐藏密码")
-                                    .clicked()
-                                {
-                                    self.show_share_password = !self.show_share_password;
-                                }
-                                let masked =
-                                    self.mask_secrets || !self.show_share_password;
-                                let display = if masked {
-                                    "••••••••••••".to_string()
-                                } else {
-                                    self.share_password.clone()
-                                };
-                                ui.label(
-                                    RichText::new(display)
-                                        .font(FontId::monospace(17.0))
-                                        .color(theme::text_hi()),
-                                );
-                            });
-                        });
+                        self.share_password_row(ui, false);
                         ui.add_space(18.0);
                         ui.horizontal(|ui| {
                             let available = ui.available_width();
@@ -4132,7 +4243,8 @@ impl AuroraApp {
                                         ui.add(
                                             egui::Slider::new(
                                                 &mut self.settings.target_fps,
-                                                30..=240,
+                                                crate::settings::MIN_TARGET_FPS
+                                                    ..=crate::settings::MAX_TARGET_FPS,
                                             )
                                             .suffix(" fps"),
                                         )
@@ -4655,20 +4767,7 @@ impl AuroraApp {
                 egui::StrokeKind::Inside,
             );
         }
-        let image_rect = if let Some(texture) = &self.remote.texture {
-            let size = texture.size_vec2();
-            let fit = (canvas.width() / size.x).min(canvas.height() / size.y);
-            // Immersive mode is allowed to upscale so the remote desktop can
-            // fill the whole screen; the windowed view keeps pixels 1:1.
-            let scale = if immersive { fit } else { fit.min(1.0) };
-            let display = size * scale;
-            let rect = Rect::from_center_size(canvas.center(), display);
-            ui.painter().image(
-                texture.id(),
-                rect,
-                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+        let image_rect = if let Some(rect) = self.paint_remote_picture(ui, canvas, immersive) {
             rect
         } else {
             let center = canvas.center();
@@ -4768,7 +4867,7 @@ impl AuroraApp {
         let pointer_pos =
             ctx.input(|input| input.pointer.hover_pos().or_else(|| input.pointer.interact_pos()));
         let in_active_picture = (response.hovered() || response.dragged())
-            && self.remote.texture.is_some()
+            && self.remote.has_picture()
             && !ctx.memory(|memory| memory.any_popup_open())
             && pointer_pos.is_some_and(|pos| {
                 image_rect.contains(pos) && !blocked_rects.iter().any(|rect| rect.contains(pos))
@@ -5225,19 +5324,7 @@ impl AuroraApp {
         );
         ui.painter()
             .rect_filled(canvas, CornerRadius::same(12), Color32::from_rgb(6, 8, 12));
-        let image_rect = if let Some(texture) = &self.remote.texture {
-            let size = texture.size_vec2();
-            let scale = (canvas.width() / size.x)
-                .min(canvas.height() / size.y)
-                .min(1.0);
-            let display = size * scale;
-            let rect = Rect::from_center_size(canvas.center(), display);
-            ui.painter().image(
-                texture.id(),
-                rect,
-                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+        let image_rect = if let Some(rect) = self.paint_remote_picture(ui, canvas, false) {
             rect
         } else {
             let center = canvas.center();
@@ -5255,7 +5342,7 @@ impl AuroraApp {
         let pointer_pos =
             ctx.input(|input| input.pointer.hover_pos().or_else(|| input.pointer.interact_pos()));
         let in_active_picture = (response.hovered() || response.dragged())
-            && self.remote.texture.is_some()
+            && self.remote.has_picture()
             && !ctx.memory(|memory| memory.any_popup_open())
             && pointer_pos.is_some_and(|pos| image_rect.contains(pos));
         let cursor_mode = self.current_cursor_mode(in_active_picture);
@@ -5619,8 +5706,12 @@ impl AuroraApp {
                         ui.label("目标帧率");
                         if ui
                             .add(
-                                egui::Slider::new(&mut self.settings.target_fps, 30..=240)
-                                    .suffix(" fps"),
+                                egui::Slider::new(
+                                    &mut self.settings.target_fps,
+                                    crate::settings::MIN_TARGET_FPS
+                                        ..=crate::settings::MAX_TARGET_FPS,
+                                )
+                                .suffix(" fps"),
                             )
                             .changed()
                         {
@@ -5757,12 +5848,6 @@ impl eframe::App for AuroraApp {
                 theme::set_window_material(hwnd, self.applied_material, self.applied_skin);
             }
         }
-        match self.settings.ui_skin {
-            UiSkin::StarMist => self
-                .star_mist_background
-                .paint(ctx, self.settings.ui_material),
-            UiSkin::FrostGlass => self.frost_background.paint(ctx, self.settings.ui_material),
-        }
         self.drain_events(ctx);
         #[cfg(not(target_os = "android"))]
         self.poll_host();
@@ -5798,6 +5883,15 @@ impl eframe::App for AuroraApp {
             self.toggle_remote_fullscreen(ctx);
         }
         let immersive = self.remote_fullscreen && remote_live;
+
+        if !immersive {
+            match self.settings.ui_skin {
+                UiSkin::StarMist => self
+                    .star_mist_background
+                    .paint(ctx, self.settings.ui_material),
+                UiSkin::FrostGlass => self.frost_background.paint(ctx, self.settings.ui_material),
+            }
+        }
 
         if !immersive {
             egui::TopBottomPanel::top("top-bar")
@@ -5896,6 +5990,7 @@ impl Drop for AuroraApp {
     fn drop(&mut self) {
         self.password_input.zeroize();
         self.share_password.zeroize();
+        self.share_password_draft.zeroize();
     }
 }
 
@@ -5935,19 +6030,13 @@ fn parse_share_pair(text: &str) -> Option<(String, String)> {
     }
     let mut code = labeled_pair_value(text, &["会话码", "session code", "code"])
         .and_then(|value| aurora_proto::normalize_code(&value).ok());
-    let mut password = labeled_pair_value(text, &["密码", "password", "pass"]).and_then(|value| {
-        let value = value.trim();
-        aurora_proto::validate_password(value)
-            .ok()
-            .map(|()| value.to_string())
-    });
+    let mut password = labeled_pair_raw_value(text, &["密码", "password", "pass"]);
     if code.is_none() || password.is_none() {
         let tokens: Vec<&str> = text
             .split(|c: char| {
                 c.is_whitespace()
                     || matches!(c, '，' | ',' | '；' | ';' | '|' | '/' | '\\' | '：' | ':')
             })
-            .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
             .filter(|token| !token.is_empty())
             .collect();
         if code.is_none() {
@@ -5956,19 +6045,44 @@ fn parse_share_pair(text: &str) -> Option<(String, String)> {
                 .find_map(|token| aurora_proto::normalize_code(token).ok());
         }
         if password.is_none() {
-            password = tokens.iter().find_map(|token| {
-                aurora_proto::validate_password(token)
-                    .ok()
-                    .map(|()| (*token).to_string())
-            });
+            if let Some(code_value) = code.as_deref() {
+                if let Some(idx) = tokens
+                    .iter()
+                    .position(|token| aurora_proto::normalize_code(token).ok().as_deref() == Some(code_value))
+                {
+                    if idx + 1 < tokens.len() {
+                        password = Some(tokens[idx + 1..].join(" "));
+                    }
+                }
+            }
         }
     }
     let code = code?;
     let password = password?;
-    if code == password {
+    if aurora_proto::normalize_code(&password).ok().as_deref() == Some(code.as_str())
+        && password.len() <= 16
+    {
         return None;
     }
     Some((code, password))
+}
+
+fn labeled_pair_raw_value(text: &str, labels: &[&str]) -> Option<String> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        for label in labels {
+            let needle = label.to_ascii_lowercase();
+            let Some(index) = lower.find(&needle) else {
+                continue;
+            };
+            let rest = &line[index + label.len()..];
+            let rest = rest.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '：' | '=' | '＝')
+            });
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
 }
 
 fn labeled_pair_value(text: &str, labels: &[&str]) -> Option<String> {
@@ -6521,6 +6635,14 @@ mod tests {
             ),
             Some(expected)
         );
+        assert_eq!(
+            parse_share_pair("会话码：123456789\n密码："),
+            Some(("123456789".to_string(), "".to_string()))
+        );
+        assert_eq!(
+            parse_share_pair("会话码：123456789\n密码：123!@#"),
+            Some(("123456789".to_string(), "123!@#".to_string()))
+        );
         assert_eq!(parse_share_pair("123456789"), None);
     }
 
@@ -6537,6 +6659,7 @@ mod tests {
             width: if patch { 4 } else { 8 },
             height: if patch { 4 } else { 8 },
             rgba: vec![0; if patch { 4 * 4 * 4 } else { 8 * 8 * 4 }],
+            nv12: None,
             codec: aurora_proto::Codec::Jpeg,
             jpeg: Vec::new(),
             received_at: Instant::now(),

@@ -1,10 +1,10 @@
 //! Windows Graphics Capture (WGC) 持续采集器。
 //!
-//! 绕开 `xcap 0.9.11` 的 `wgc_video_recorder` 帧池漏消费缺陷：
-//! - `FrameArrived` 回调中绝不跳过帧，循环排空 `TryGetNextFrame()` 并只保留最新帧，
-//!   立即 `.Close()` 淘汰的旧帧归还缓冲槽；
+//! - 绑定到目标显示器所属的真实 GPU 适配器创建 D3D11 设备，避免跨卡拷贝；
+//! - `FrameArrived` 回调中彻底排空 `TryGetNextFrame()`，只保留最新帧并立即 `.Close()` 旧帧；
 //! - 使用 3 缓冲帧池（1 帧暂存在 `pending` 中，2 槽供 DWM 写入）；
-//! - 回调内不做 GPU->CPU 回读，避免高刷屏下阻塞 WinRT 线程。
+//! - 优先使用 GPU `D3D11VideoProcessor` 把 BGRA 纹理转为 BT.709 limited-range NV12，
+//!   回读体积减少 62.5% 且零 CPU 色彩/通道重排开销；若驱动不支持则自动回退 RGBA 回读。
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -28,14 +28,25 @@ use windows::{
     Win32::{
         Foundation::{HMODULE, LPARAM, RECT, TRUE},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource,
-                ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+                ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+                ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
-                D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+                D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+                D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+                D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
             },
-            Dxgi::IDXGIDevice,
+            Dxgi::{
+                Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC},
+                CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+            },
             Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
         },
         System::WinRT::{
@@ -46,6 +57,237 @@ use windows::{
 };
 
 const FRAME_POOL_BUFFERS: i32 = 3;
+
+pub(crate) enum WgcFrame {
+    Rgba(Arc<RgbaImage>),
+    Nv12 {
+        width: u32,
+        height: u32,
+        data: Arc<Vec<u8>>,
+    },
+}
+
+struct Nv12GpuConverter {
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    nv12_rt: ID3D11Texture2D,
+    nv12_staging: ID3D11Texture2D,
+    output_view: ID3D11VideoProcessorOutputView,
+    width: u32,
+    height: u32,
+}
+
+impl Nv12GpuConverter {
+    fn new(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let even_w = width & !1;
+        let even_h = height & !1;
+        if even_w < 2 || even_h < 2 {
+            return Err(anyhow!("NV12 尺寸过小: {width}x{height}"));
+        }
+        unsafe {
+            let video_device: ID3D11VideoDevice =
+                device.cast().context("设备不支持 ID3D11VideoDevice")?;
+            let video_context: ID3D11VideoContext =
+                context.cast().context("上下文不支持 ID3D11VideoContext")?;
+
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: 60,
+                    Denominator: 1,
+                },
+                InputWidth: even_w,
+                InputHeight: even_h,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: 60,
+                    Denominator: 1,
+                },
+                OutputWidth: even_w,
+                OutputHeight: even_h,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            };
+            let enumerator = video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .context("创建 VideoProcessorEnumerator 失败")?;
+            let processor = video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .context("创建 VideoProcessor 失败")?;
+
+            // 输入为 full-range RGB (Nominal_Range=2)；输出为 BT.709 limited-range YCbCr (YCbCr_Matrix=1, Nominal_Range=1)。
+            let input_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
+            let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (1 << 4),
+            };
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &input_cs);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &output_cs);
+
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: even_w as i32,
+                bottom: even_h as i32,
+            };
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&rect));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
+
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: even_w,
+                Height: even_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut nv12_rt = None;
+            device
+                .CreateTexture2D(&rt_desc, None, Some(&mut nv12_rt))
+                .context("创建 NV12 RT 纹理失败")?;
+            let nv12_rt = nv12_rt.ok_or_else(|| anyhow!("NV12 RT 纹理为空"))?;
+
+            let mut staging_desc = rt_desc;
+            staging_desc.Usage = D3D11_USAGE_STAGING;
+            staging_desc.BindFlags = 0;
+            staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut nv12_staging = None;
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut nv12_staging))
+                .context("创建 NV12 staging 纹理失败")?;
+            let nv12_staging = nv12_staging.ok_or_else(|| anyhow!("NV12 staging 纹理为空"))?;
+
+            let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let rt_res: ID3D11Resource = nv12_rt.cast().context("转换 NV12 RT 资源失败")?;
+            let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
+            video_device
+                .CreateVideoProcessorOutputView(
+                    &rt_res,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut output_view),
+                )
+                .context("创建 NV12 输出视图失败")?;
+            let output_view = output_view.ok_or_else(|| anyhow!("NV12 输出视图为空"))?;
+
+            Ok(Self {
+                video_device,
+                video_context,
+                enumerator,
+                processor,
+                nv12_rt,
+                nv12_staging,
+                output_view,
+                width: even_w,
+                height: even_h,
+            })
+        }
+    }
+
+    fn convert_and_readback(
+        &self,
+        context: &ID3D11DeviceContext,
+        source: &ID3D11Texture2D,
+    ) -> Result<Vec<u8>> {
+        unsafe {
+            let src_res: ID3D11Resource = source.cast().context("转换源纹理资源失败")?;
+            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+            self.video_device
+                .CreateVideoProcessorInputView(
+                    &src_res,
+                    &self.enumerator,
+                    &in_view_desc,
+                    Some(&mut input_view),
+                )
+                .context("创建 VideoProcessor 输入视图失败")?;
+            let input_view = input_view.ok_or_else(|| anyhow!("VideoProcessor 输入视图为空"))?;
+
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: TRUE,
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: core::mem::ManuallyDrop::new(Some(input_view)),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: core::mem::ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            };
+            let blt_res = self.video_context.VideoProcessorBlt(
+                &self.processor,
+                &self.output_view,
+                0,
+                std::slice::from_ref(&stream),
+            );
+            // Release ManuallyDrop input view explicitly after VideoProcessorBlt.
+            let _ = core::mem::ManuallyDrop::take(&mut stream.pInputSurface);
+            blt_res.context("D3D11 VideoProcessorBlt BGRA->NV12 失败")?;
+
+            let staging_res: ID3D11Resource =
+                self.nv12_staging.cast().context("转换 NV12 staging 失败")?;
+            let rt_res: ID3D11Resource = self.nv12_rt.cast().context("转换 NV12 RT 失败")?;
+            context.CopyResource(Some(&staging_res), Some(&rt_res));
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(Some(&staging_res), 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context("映射 NV12 staging 纹理失败")?;
+
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let pitch = mapped.RowPitch as usize;
+            let src_ptr = mapped.pData as *const u8;
+            if src_ptr.is_null() || pitch < w {
+                context.Unmap(Some(&staging_res), 0);
+                return Err(anyhow!("NV12 映射内存无效"));
+            }
+
+            let y_bytes = w * h;
+            let uv_bytes = y_bytes / 2;
+            let mut out = vec![0u8; y_bytes + uv_bytes];
+            for row in 0..h {
+                let src = std::slice::from_raw_parts(src_ptr.add(row * pitch), w);
+                out[row * w..(row + 1) * w].copy_from_slice(src);
+            }
+            let uv_src_base = src_ptr.add(h * pitch);
+            for row in 0..(h / 2) {
+                let src = std::slice::from_raw_parts(uv_src_base.add(row * pitch), w);
+                out[y_bytes + row * w..y_bytes + (row + 1) * w].copy_from_slice(src);
+            }
+            context.Unmap(Some(&staging_res), 0);
+            Ok(out)
+        }
+    }
+}
 
 struct FrameGuard(Option<Direct3D11CaptureFrame>);
 
@@ -76,6 +318,8 @@ pub(crate) struct WgcMonitorRecorder {
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    nv12_converter: Option<Nv12GpuConverter>,
+    nv12_supported: bool,
     pending: Arc<Mutex<Option<Direct3D11CaptureFrame>>>,
     _frame_notify: Option<Arc<tokio::sync::Notify>>,
     closed: Arc<AtomicBool>,
@@ -91,7 +335,8 @@ impl WgcMonitorRecorder {
         let h_monitor = find_hmonitor(monitor_id)
             .ok_or_else(|| anyhow!("显示器 {monitor_id} 已断开"))?;
 
-        let (device, context) = create_d3d_device().context("创建 D3D11 采集设备失败")?;
+        let (device, context) =
+            create_d3d_device_for_monitor(h_monitor).context("创建 D3D11 采集设备失败")?;
         let dxgi_device: IDXGIDevice = device.cast().context("获取 IDXGIDevice 失败")?;
         let winrt_device: IDirect3DDevice = unsafe {
             CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
@@ -178,6 +423,8 @@ impl WgcMonitorRecorder {
             session,
             pool_size: item_size,
             staging: None,
+            nv12_converter: None,
+            nv12_supported: true,
             pending,
             _frame_notify: frame_notify,
             closed,
@@ -186,7 +433,11 @@ impl WgcMonitorRecorder {
         })
     }
 
-    pub(crate) fn try_take_latest(&mut self) -> Result<Option<Arc<RgbaImage>>> {
+    pub(crate) fn has_pending_frame(&self) -> bool {
+        self.pending.lock().is_some()
+    }
+
+    pub(crate) fn try_take_latest(&mut self, prefer_nv12: bool) -> Result<Option<WgcFrame>> {
         if self.closed.load(Ordering::Acquire) {
             return Err(anyhow!("WGC 采集目标已关闭"));
         }
@@ -211,6 +462,7 @@ impl WgcMonitorRecorder {
                 .context("重建 WGC 帧池失败")?;
             self.pool_size = content_size;
             self.staging = None;
+            self.nv12_converter = None;
         }
 
         let surface = frame.get().Surface().context("获取 WGC 帧表面失败")?;
@@ -219,8 +471,48 @@ impl WgcMonitorRecorder {
         let source_texture: ID3D11Texture2D =
             unsafe { access.GetInterface().context("获取 D3D11 纹理失败")? };
 
+        if prefer_nv12 && self.nv12_supported {
+            match self.copy_texture_to_nv12(&source_texture) {
+                Ok((width, height, data)) => {
+                    return Ok(Some(WgcFrame::Nv12 {
+                        width,
+                        height,
+                        data: Arc::new(data),
+                    }));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "GPU BGRA->NV12 转换不可用，回退 RGBA 回读");
+                    self.nv12_converter = None;
+                    self.nv12_supported = false;
+                }
+            }
+        }
+
         let image = self.copy_texture_to_rgba(&source_texture)?;
-        Ok(Some(Arc::new(image)))
+        Ok(Some(WgcFrame::Rgba(Arc::new(image))))
+    }
+
+    fn copy_texture_to_nv12(&mut self, source: &ID3D11Texture2D) -> Result<(u32, u32, Vec<u8>)> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            source.GetDesc(&mut src_desc);
+        }
+        let even_w = src_desc.Width & !1;
+        let even_h = src_desc.Height & !1;
+        if even_w < 2 || even_h < 2 {
+            return Err(anyhow!("WGC NV12 纹理尺寸无效"));
+        }
+        let needs_new = !matches!(
+            &self.nv12_converter,
+            Some(conv) if conv.width == even_w && conv.height == even_h
+        );
+        if needs_new {
+            let conv = Nv12GpuConverter::new(&self.device, &self.context, even_w, even_h)?;
+            self.nv12_converter = Some(conv);
+        }
+        let conv = self.nv12_converter.as_ref().expect("nv12 converter ready");
+        let data = conv.convert_and_readback(&self.context, source)?;
+        Ok((conv.width, conv.height, data))
     }
 
     fn copy_texture_to_rgba(&mut self, source: &ID3D11Texture2D) -> Result<RgbaImage> {
@@ -314,24 +606,82 @@ impl Drop for WgcMonitorRecorder {
     }
 }
 
-fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+fn find_adapter_for_monitor(h_monitor: HMONITOR) -> Option<IDXGIAdapter1> {
     unsafe {
-        let mut device = None;
-        let mut context = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )?;
-        let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice 未返回设备"))?;
-        let context = context.ok_or_else(|| anyhow!("D3D11CreateDevice 未返回上下文"))?;
-        Ok((device, context))
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut adapter_index = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
+            let mut output_index = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_index) {
+                if let Ok(desc) = output.GetDesc() {
+                    if desc.Monitor == h_monitor {
+                        return Some(adapter);
+                    }
+                }
+                output_index += 1;
+                if output_index >= 16 {
+                    break;
+                }
+            }
+            adapter_index += 1;
+            if adapter_index >= 64 {
+                break;
+            }
+        }
+        None
+    }
+}
+
+fn create_d3d_device_for_monitor(h_monitor: HMONITOR) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let adapter = find_adapter_for_monitor(h_monitor);
+    let flags_candidates = [
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    ];
+    unsafe {
+        if let Some(ref adapter) = adapter {
+            for flags in flags_candidates {
+                let mut device = None;
+                let mut context = None;
+                let result = D3D11CreateDevice(
+                    adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    flags,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                );
+                if result.is_ok() {
+                    if let (Some(device), Some(context)) = (device, context) {
+                        return Ok((device, context));
+                    }
+                }
+            }
+        }
+        for flags in flags_candidates {
+            let mut device = None;
+            let mut context = None;
+            let result = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            );
+            if result.is_ok() {
+                if let (Some(device), Some(context)) = (device, context) {
+                    return Ok((device, context));
+                }
+            }
+        }
+        Err(anyhow!("D3D11CreateDevice 未能创建硬件设备"))
     }
 }
 

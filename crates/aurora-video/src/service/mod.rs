@@ -8,5 +8,6 @@ pub use probe::{
 };
 #[cfg(test)]
 pub(crate) use probe::{
-    linux_encoder_backends, parse_option_names, ranked_gpus, windows_encoder_backends,
+    linux_decoder_backends, linux_encoder_backends, parse_option_names, ranked_gpus,
+    windows_decoder_backends, windows_encoder_backends,
 };

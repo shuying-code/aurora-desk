@@ -20,7 +20,7 @@ pub struct Args {
     pub name: Option<String>,
     #[arg(long)]
     pub monitor: Option<u32>,
-    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u8).range(30..=240))]
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u8).range(30..=120))]
     pub fps: u8,
     #[arg(long)]
     pub no_input: bool,
@@ -67,7 +67,9 @@ fn mask_password(password: &str) -> String {
 }
 
 fn password_line(password: &str, show_password: bool) -> String {
-    if show_password {
+    if password.is_empty() {
+        "(未设置密码)".to_string()
+    } else if show_password {
         format!("password: {password}")
     } else {
         format!(
@@ -95,8 +97,8 @@ pub fn print_gpu_report() {
         }
     }
     println!("H.264 decode plan:");
-    for (accelerator, _) in aurora_video::decoder_backends(gpus) {
-        println!("  {accelerator}");
+    for backend in aurora_video::decoder_backends(gpus) {
+        println!("  {}", backend.label());
     }
 }
 

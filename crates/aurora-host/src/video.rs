@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use aurora_video::Encoder;
+use aurora_video::{Encoder, PixelFormat};
 use image::RgbaImage;
 use parking_lot::Mutex;
 
@@ -12,15 +12,43 @@ use std::time::{Duration, Instant};
 
 use aurora_proto::QualityUpdate;
 
-struct EncoderPixels(Arc<RgbaImage>);
+use crate::capture::CapturedImage;
+
+struct EncoderPixels(CapturedImage);
 
 impl AsRef<[u8]> for EncoderPixels {
     fn as_ref(&self) -> &[u8] {
-        self.0.as_raw()
+        self.0.as_bytes()
     }
 }
 
-type EncodeProfile = (u32, u32, u8);
+enum WeakPixels {
+    Rgba(Weak<RgbaImage>),
+    Nv12(Weak<Vec<u8>>),
+}
+
+impl WeakPixels {
+    fn from_image(image: &CapturedImage) -> Self {
+        match image {
+            CapturedImage::Rgba(rgba) => Self::Rgba(Arc::downgrade(rgba)),
+            CapturedImage::Nv12 { data, .. } => Self::Nv12(Arc::downgrade(data)),
+        }
+    }
+
+    fn matches(&self, image: &CapturedImage) -> bool {
+        match (self, image) {
+            (Self::Rgba(prev), CapturedImage::Rgba(curr)) => prev
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, curr)),
+            (Self::Nv12(prev), CapturedImage::Nv12 { data, .. }) => prev
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, data)),
+            _ => false,
+        }
+    }
+}
+
+type EncodeProfile = (u32, u32, u8, PixelFormat);
 type HardwareFrame = (u32, u32, Arc<Vec<u8>>);
 
 pub(crate) struct GpuEncoders {
@@ -33,7 +61,7 @@ const KEYFRAME_RESET_COOLDOWN: Duration = Duration::from_secs(2);
 struct EncoderSlot {
     touched: Instant,
     encoder: Option<Encoder<EncoderPixels>>,
-    last: Option<(Weak<RgbaImage>, HardwareFrame)>,
+    last: Option<(WeakPixels, HardwareFrame)>,
     retry_at: Option<Instant>,
     last_reset: Option<Instant>,
 }
@@ -59,9 +87,22 @@ impl GpuEncoders {
         self.ffmpeg.is_some()
     }
 
+    /// 立即释放全部硬件编码器进程与 GPU 会话（如最后一个控制端断开后调用）。
+    pub(crate) fn release_all(&self) {
+        let count = {
+            let mut slots = self.slots.lock();
+            let n = slots.len();
+            slots.clear();
+            n
+        };
+        if count > 0 {
+            tracing::info!(released = count, "released idle hardware encoder slot(s)");
+        }
+    }
+
     pub(crate) fn encode(
         &self,
-        pixels: Arc<RgbaImage>,
+        pixels: CapturedImage,
         quality: u8,
         force_keyframe: bool,
         bypass_cache: bool,
@@ -71,11 +112,12 @@ impl GpuEncoders {
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("FFmpeg unavailable"))?;
         let (width, height) = pixels.dimensions();
+        let format = pixels.pixel_format();
         let slot = {
             let mut slots = self.slots.lock();
-            let key = (width, height, quality);
+            let key = (width, height, quality, format);
             if !slots.contains_key(&key) {
-                // 主动释放闲置的旧分辨率硬件编码器槽位，避免 GPU（如 RX 580）
+                // 主动释放闲置的旧分辨率/格式硬件编码器槽位，避免 GPU（如 RX 580）
                 // 因并行编码会话数耗尽而退回到慢速 h264_mf 或 JPEG。
                 let idle_keys: Vec<EncodeProfile> = slots
                     .iter()
@@ -118,10 +160,7 @@ impl GpuEncoders {
         }
         if !reset_applied && !bypass_cache {
             if let Some((previous, frame)) = &slot.last {
-                if previous
-                    .upgrade()
-                    .is_some_and(|previous| Arc::ptr_eq(&previous, &pixels))
-                {
+                if previous.matches(&pixels) {
                     let in_flight = slot.encoder.as_ref().map_or(0, Encoder::in_flight);
                     return Ok(EncodedGpuFrame {
                         width: frame.0,
@@ -150,31 +189,29 @@ impl GpuEncoders {
                 )
             })
         } else {
-            Encoder::open_with_config(
-                path,
-                width,
-                height,
-                quality,
-                aurora_video::VideoEncoderConfig::default(),
-                raw,
+            let cfg = aurora_video::VideoEncoderConfig {
+                input_format: format,
+                ..aurora_video::VideoEncoderConfig::default()
+            };
+            Encoder::open_with_config(path, width, height, quality, cfg, raw).map(
+                |(encoder, packet)| {
+                    let result = (
+                        encoder.width,
+                        encoder.height,
+                        Arc::new(packet.data),
+                        packet.is_keyframe,
+                        encoder.in_flight(),
+                    );
+                    slot.encoder = Some(encoder);
+                    slot.last_reset = Some(Instant::now());
+                    result
+                },
             )
-            .map(|(encoder, packet)| {
-                let result = (
-                    encoder.width,
-                    encoder.height,
-                    Arc::new(packet.data),
-                    packet.is_keyframe,
-                    encoder.in_flight(),
-                );
-                slot.encoder = Some(encoder);
-                slot.last_reset = Some(Instant::now());
-                result
-            })
         };
         match encoded {
             Ok((w, h, data, is_keyframe, in_flight)) => {
                 let frame = (w, h, data);
-                slot.last = Some((Arc::downgrade(&pixels), frame.clone()));
+                slot.last = Some((WeakPixels::from_image(&pixels), frame.clone()));
                 Ok(EncodedGpuFrame {
                     width: frame.0,
                     height: frame.1,
@@ -565,5 +602,23 @@ mod tests {
         assert_eq!(reduced.max_width, 1228);
         assert_eq!(reduced.quality, 45);
         assert_eq!(reduced.target_fps, MIN_ADAPTIVE_FPS as u8);
+    }
+
+    #[test]
+    fn release_all_clears_idle_encoder_slots() {
+        let encoders = GpuEncoders::new();
+        encoders.slots.lock().insert(
+            (1920, 1080, 95, PixelFormat::Nv12),
+            Arc::new(Mutex::new(EncoderSlot {
+                touched: Instant::now(),
+                encoder: None,
+                last: None,
+                retry_at: None,
+                last_reset: None,
+            })),
+        );
+        assert_eq!(encoders.slots.lock().len(), 1);
+        encoders.release_all();
+        assert!(encoders.slots.lock().is_empty());
     }
 }

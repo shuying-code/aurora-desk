@@ -190,7 +190,7 @@ pub async fn admin_change_password(
             admin_error(StatusCode::UNAUTHORIZED, "原密码错误")
         }
         Err(ChangePasswordError::InvalidNewPassword) => {
-            admin_error(StatusCode::BAD_REQUEST, "新密码长度必须为 12–128 个字符")
+            admin_error(StatusCode::BAD_REQUEST, "新密码长度必须为 1–128 个字符")
         }
         Err(ChangePasswordError::Unavailable) => {
             admin_error(StatusCode::INTERNAL_SERVER_ERROR, "修改密码暂不可用")

@@ -1,22 +1,21 @@
-//! 低延迟 H.264 硬件解码器（降低 preroll 缓冲）。
+//! 低延迟 H.264 硬件解码器（支持 RGBA 与 NV12 零转换输出）。
 
-use std::{
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora_proto::MAX_FRAME_BYTES;
 
 use crate::{
-    codec::{pipe::Pipe, raw_size},
+    codec::{frame_size, pipe::Pipe},
     config::{DEFAULT_DECODER_PREROLL, MAX_PIXELS},
-    model::Gpu,
+    model::{DecodeBackend, DecodeMode, Gpu, PixelFormat},
     service::{decoder_backends, ffmpeg, gpus, vaapi_device},
 };
 
 pub struct Decoder {
     pipe: Pipe<Arc<Vec<u8>>>,
+    pub backend_name: &'static str,
+    pub output_format: PixelFormat,
     pub width: u32,
     pub height: u32,
 }
@@ -28,20 +27,42 @@ impl Decoder {
         height: u32,
         first: Arc<Vec<u8>>,
     ) -> Result<(Self, Vec<u8>)> {
-        let raw_bytes = raw_size(width, height)?;
+        Self::open_with_format(path, width, height, PixelFormat::Rgba, first)
+    }
+
+    pub fn open_nv12(
+        path: &Path,
+        width: u32,
+        height: u32,
+        first: Arc<Vec<u8>>,
+    ) -> Result<(Self, Vec<u8>)> {
+        Self::open_with_format(path, width, height, PixelFormat::Nv12, first)
+    }
+
+    pub fn open_with_format(
+        path: &Path,
+        width: u32,
+        height: u32,
+        output_format: PixelFormat,
+        first: Arc<Vec<u8>>,
+    ) -> Result<(Self, Vec<u8>)> {
+        let out_bytes = frame_size(width, height, output_format)?;
         let gpus = gpus();
         let backends = decoder_backends(gpus);
         let mut last_error = None;
-        for (accelerator, format) in backends {
-            match Self::start(path, width, height, raw_bytes, accelerator, format, gpus)
+        for backend in &backends {
+            let label = backend.label();
+            match Self::start(path, width, height, out_bytes, output_format, backend, gpus)
                 .and_then(|mut decoder| Ok((decoder.decode(first.clone())?, decoder)))
             {
                 Ok((pixels, decoder)) => {
-                    log::info!("H.264 hardware decoder: {accelerator} {width}x{height}");
+                    log::info!(
+                        "H.264 hardware decoder: {label} {width}x{height} ({output_format:?})"
+                    );
                     return Ok((decoder, pixels));
                 }
                 Err(error) => {
-                    log::debug!("H.264 decoder {accelerator} unavailable: {error:#}");
+                    log::debug!("H.264 decoder {label} unavailable: {error:#}");
                     last_error = Some(error);
                 }
             }
@@ -53,9 +74,9 @@ impl Decoder {
         path: &Path,
         width: u32,
         height: u32,
-        raw_bytes: usize,
-        accelerator: &str,
-        format: &str,
+        out_bytes: usize,
+        output_format: PixelFormat,
+        backend: &DecodeBackend,
         gpus: &[Gpu],
     ) -> Result<Self> {
         let mut command = ffmpeg(path);
@@ -67,18 +88,33 @@ impl Decoder {
             "0",
             "-fflags",
             "+nobuffer+noparse+nofillin",
-            "-hwaccel",
-            accelerator,
-            "-hwaccel_output_format",
-            format,
         ]);
-        if accelerator == "vaapi" {
-            command
-                .arg("-hwaccel_device")
-                .arg(vaapi_device(gpus).context("VAAPI render node unavailable")?);
+        match backend.mode {
+            DecodeMode::HwAccel {
+                accel,
+                hw_format,
+                device,
+            } => {
+                command.args([
+                    "-hwaccel",
+                    accel,
+                    "-hwaccel_output_format",
+                    hw_format,
+                ]);
+                if accel == "vaapi" {
+                    command
+                        .arg("-hwaccel_device")
+                        .arg(vaapi_device(gpus).context("VAAPI render node unavailable")?);
+                } else if let Some(idx) = device {
+                    if matches!(accel, "d3d11va" | "d3d12va") {
+                        command.arg("-hwaccel_device").arg(idx.to_string());
+                    }
+                }
+            }
+            DecodeMode::Codec { codec_name } => {
+                command.args(["-c:v", codec_name]);
+            }
         }
-        let filter =
-            format!("hwdownload,format=nv12,scale={width}:{height}:flags=fast_bilinear,format=rgba");
         command.args([
             "-f",
             "avi",
@@ -93,10 +129,28 @@ impl Decoder {
             "-map",
             "0:v:0",
             "-an",
-            "-vf",
-            &filter,
-            "-pix_fmt",
-            "rgba",
+        ]);
+        match (backend.mode.clone(), output_format) {
+            (DecodeMode::HwAccel { .. }, PixelFormat::Nv12) => {
+                command.args(["-vf", "hwdownload,format=nv12", "-pix_fmt", "nv12"]);
+            }
+            (DecodeMode::HwAccel { .. }, PixelFormat::Rgba) => {
+                let filter = format!(
+                    "hwdownload,format=nv12,scale={width}:{height}:in_color_matrix=bt709:in_range=tv:out_range=full:flags=fast_bilinear,format=rgba"
+                );
+                command.args(["-filter_threads", "2", "-vf", &filter, "-pix_fmt", "rgba"]);
+            }
+            (DecodeMode::Codec { .. }, PixelFormat::Nv12) => {
+                command.args(["-pix_fmt", "nv12"]);
+            }
+            (DecodeMode::Codec { .. }, PixelFormat::Rgba) => {
+                let filter = format!(
+                    "scale={width}:{height}:in_color_matrix=bt709:in_range=tv:out_range=full:flags=fast_bilinear,format=rgba"
+                );
+                command.args(["-filter_threads", "2", "-vf", &filter, "-pix_fmt", "rgba"]);
+            }
+        }
+        command.args([
             "-threads",
             "1",
             "-fps_mode",
@@ -123,13 +177,15 @@ impl Decoder {
                 Ok(())
             },
             move |output| {
-                let mut pixels = vec![0; raw_bytes];
+                let mut pixels = vec![0; out_bytes];
                 output.read_exact(&mut pixels)?;
                 Ok(pixels)
             },
         )?;
         Ok(Self {
             pipe,
+            backend_name: backend.name,
+            output_format,
             width,
             height,
         })

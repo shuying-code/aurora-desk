@@ -109,11 +109,90 @@ struct CachedMonitor {
     y: i32,
 }
 
+/// Unified captured image container supporting zero-swizzle GPU NV12 frames
+/// alongside standard RGBA frames for JPEG/partial-diff paths.
+#[derive(Clone)]
+pub(crate) enum CapturedImage {
+    Rgba(Arc<RgbaImage>),
+    Nv12 {
+        width: u32,
+        height: u32,
+        data: Arc<Vec<u8>>,
+    },
+}
+
+impl CapturedImage {
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Rgba(img) => img.dimensions(),
+            Self::Nv12 { width, height, .. } => (*width, *height),
+        }
+    }
+
+    pub(crate) fn width(&self) -> u32 {
+        self.dimensions().0
+    }
+
+    pub(crate) fn pixel_format(&self) -> aurora_video::PixelFormat {
+        match self {
+            Self::Rgba(_) => aurora_video::PixelFormat::Rgba,
+            Self::Nv12 { .. } => aurora_video::PixelFormat::Nv12,
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Rgba(img) => img.as_raw(),
+            Self::Nv12 { data, .. } => data.as_slice(),
+        }
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Rgba(a), Self::Rgba(b)) => Arc::ptr_eq(a, b),
+            (
+                Self::Nv12 { data: a, .. },
+                Self::Nv12 { data: b, .. },
+            ) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn bytes_eq(&self, other: &Self) -> bool {
+        self.pixel_format() == other.pixel_format()
+            && self.dimensions() == other.dimensions()
+            && self.as_bytes() == other.as_bytes()
+    }
+
+    pub(crate) fn as_rgba(&self) -> Option<&Arc<RgbaImage>> {
+        match self {
+            Self::Rgba(img) => Some(img),
+            Self::Nv12 { .. } => None,
+        }
+    }
+
+    pub(crate) fn to_rgba(&self) -> Result<Arc<RgbaImage>> {
+        match self {
+            Self::Rgba(img) => Ok(img.clone()),
+            Self::Nv12 {
+                width,
+                height,
+                data,
+            } => {
+                let raw = aurora_video::nv12_to_rgba(data, *width, *height)?;
+                let img = RgbaImage::from_raw(*width, *height, raw)
+                    .ok_or_else(|| anyhow!("构造 RGBA 画面失败"))?;
+                Ok(Arc::new(img))
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 struct RecorderState {
     monitor_id: u32,
     recorder: crate::wgc_capture::WgcMonitorRecorder,
-    last: Option<Arc<RgbaImage>>,
+    last: Option<CapturedImage>,
 }
 
 impl CaptureCache {
@@ -164,12 +243,23 @@ impl CaptureCache {
         monitor_id: u32,
         overlay_cursor: bool,
     ) -> Result<Arc<RgbaImage>> {
+        self.capture_shared_ex(monitor_id, overlay_cursor, false)?
+            .to_rgba()
+    }
+
+    pub(crate) fn capture_shared_ex(
+        &mut self,
+        monitor_id: u32,
+        overlay_cursor: bool,
+        prefer_nv12: bool,
+    ) -> Result<CapturedImage> {
         if self.find(monitor_id).is_none() {
             self.refresh()?;
         }
+        let want_nv12 = prefer_nv12 && !overlay_cursor;
         #[cfg(windows)]
         if self.recorder_retry_at.is_none_or(|at| Instant::now() >= at) {
-            match self.capture_from_recorder(monitor_id, overlay_cursor) {
+            match self.capture_from_recorder(monitor_id, overlay_cursor, want_nv12) {
                 Ok(pixels) => return Ok(pixels),
                 Err(error) => {
                     tracing::warn!(%error, "persistent screen capture unavailable; using fallback");
@@ -178,7 +268,37 @@ impl CaptureCache {
                 }
             }
         }
+        let _ = want_nv12;
         self.capture_single(monitor_id, overlay_cursor)
+            .map(CapturedImage::Rgba)
+    }
+
+    pub(crate) fn is_event_driven(&self, monitor_id: u32) -> bool {
+        #[cfg(windows)]
+        {
+            return self.recorder.as_ref().is_some_and(|state| {
+                state.monitor_id == monitor_id && state.last.is_some()
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = monitor_id;
+            false
+        }
+    }
+
+    pub(crate) fn has_pending_frame(&self, monitor_id: u32) -> bool {
+        #[cfg(windows)]
+        {
+            return self.recorder.as_ref().is_some_and(|state| {
+                state.monitor_id == monitor_id && state.recorder.has_pending_frame()
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = monitor_id;
+            false
+        }
     }
 
     fn capture_single(&mut self, monitor_id: u32, overlay_cursor: bool) -> Result<Arc<RgbaImage>> {
@@ -218,7 +338,8 @@ impl CaptureCache {
         &mut self,
         monitor_id: u32,
         overlay_cursor: bool,
-    ) -> Result<Arc<RgbaImage>> {
+        prefer_nv12: bool,
+    ) -> Result<CapturedImage> {
         if self
             .recorder
             .as_ref()
@@ -242,23 +363,35 @@ impl CaptureCache {
             .recorder
             .as_mut()
             .ok_or_else(|| anyhow!("持续屏幕采集器未初始化"))?;
-        match state.recorder.try_take_latest()? {
-            Some(image) => {
-                state.last = Some(image);
+        let wrap = |frame: crate::wgc_capture::WgcFrame| match frame {
+            crate::wgc_capture::WgcFrame::Rgba(img) => CapturedImage::Rgba(img),
+            crate::wgc_capture::WgcFrame::Nv12 {
+                width,
+                height,
+                data,
+            } => CapturedImage::Nv12 {
+                width,
+                height,
+                data,
+            },
+        };
+        match state.recorder.try_take_latest(prefer_nv12)? {
+            Some(frame) => {
+                state.last = Some(wrap(frame));
             }
             None if state.last.is_some() => {}
             None => {
                 let deadline = Instant::now() + Duration::from_millis(500);
-                let image = loop {
-                    if let Some(image) = state.recorder.try_take_latest()? {
-                        break image;
+                let frame = loop {
+                    if let Some(frame) = state.recorder.try_take_latest(prefer_nv12)? {
+                        break frame;
                     }
                     if Instant::now() >= deadline {
                         return Err(anyhow!("持续屏幕采集首帧超时"));
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 };
-                state.last = Some(image);
+                state.last = Some(wrap(frame));
             }
         }
         let pixels = state
@@ -266,9 +399,9 @@ impl CaptureCache {
             .clone()
             .ok_or_else(|| anyhow!("持续屏幕采集没有可用帧"))?;
         if overlay_cursor {
-            let mut overlaid = (*pixels).clone();
+            let mut overlaid = (*pixels.to_rgba()?).clone();
             crate::cursor::overlay(&mut overlaid, origin_x, origin_y);
-            Ok(Arc::new(overlaid))
+            Ok(CapturedImage::Rgba(Arc::new(overlaid)))
         } else {
             Ok(pixels)
         }
@@ -322,31 +455,33 @@ impl Drop for CaptureCache {
 /// Recent captures are shared between sessions watching the same monitor.
 #[derive(Default)]
 pub(crate) struct SharedCapture {
-    monitors: Mutex<HashMap<(u32, bool), Arc<Mutex<MonitorCapture>>>>,
+    monitors: Mutex<HashMap<(u32, bool, bool), Arc<Mutex<MonitorCapture>>>>,
 }
 
 type MonitorCapture = Option<Arc<CapturedPixels>>;
 
 pub(crate) struct CapturedPixels {
-    pub(crate) pixels: Arc<RgbaImage>,
+    pub(crate) pixels: CapturedImage,
     pub(crate) timestamp_ms: u64,
     captured_at: Instant,
     scaled: Mutex<HashMap<u32, Arc<RgbaImage>>>,
 }
 
 impl SharedCapture {
-    pub(crate) fn sample(
+    pub(crate) fn sample_ex(
         &self,
         source: &mut CaptureCache,
         cursor_cache: &mut crate::cursor::CursorGeometryCache,
         monitor_id: u32,
         overlay_cursor: bool,
+        prefer_nv12: bool,
     ) -> Result<(Arc<CapturedPixels>, Option<crate::cursor::CursorSample>)> {
         let cursor = match source.origin(monitor_id) {
             Some((x, y)) => crate::cursor::sample(x, y, cursor_cache),
             None => None,
         };
-        let key = (monitor_id, overlay_cursor);
+        let want_nv12 = prefer_nv12 && !overlay_cursor;
+        let key = (monitor_id, overlay_cursor, want_nv12);
         let slot = self.monitors.lock().entry(key).or_default().clone();
         let mut latest = slot.lock();
         if let Some(sample) = latest
@@ -356,7 +491,7 @@ impl SharedCapture {
             return Ok((sample.clone(), cursor));
         }
         let timestamp_ms = aurora_proto::now_ms();
-        let pixels = source.capture_shared(monitor_id, overlay_cursor)?;
+        let pixels = source.capture_shared_ex(monitor_id, overlay_cursor, want_nv12)?;
         let sample = Arc::new(CapturedPixels {
             pixels,
             timestamp_ms,
@@ -373,15 +508,21 @@ impl SharedCapture {
 }
 
 impl CapturedPixels {
-    pub(crate) fn delivery(&self, max_width: u32) -> Arc<RgbaImage> {
+    pub(crate) fn delivery(&self, max_width: u32) -> CapturedImage {
         if self.pixels.width() <= max_width {
             return self.pixels.clone();
         }
-        self.scaled
-            .lock()
-            .entry(max_width)
-            .or_insert_with(|| Arc::new(downscale(&self.pixels, max_width).0))
-            .clone()
+        match &self.pixels {
+            CapturedImage::Rgba(rgba) => CapturedImage::Rgba(
+                self.scaled
+                    .lock()
+                    .entry(max_width)
+                    .or_insert_with(|| Arc::new(downscale(rgba, max_width).0))
+                    .clone(),
+            ),
+            // Under original quality max_width=7680 this branch is unused; pass NV12 straight through.
+            CapturedImage::Nv12 { .. } => self.pixels.clone(),
+        }
     }
 }
 

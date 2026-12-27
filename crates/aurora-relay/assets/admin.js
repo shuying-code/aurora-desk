@@ -6,6 +6,7 @@
   const state = {
     enabled: false,
     authenticated: false,
+    passwordChangeRequired: false,
     sessions: [],
     lastError: "",
   };
@@ -30,6 +31,60 @@
   function formatCode(value) {
     const code = normalizeCode(value);
     return code.length === 9 ? `${code.slice(0, 3)}-${code.slice(3, 6)}-${code.slice(6)}` : code;
+  }
+
+  function extractLabeledValue(lines, labels, preserveEmpty) {
+    for (const line of lines) {
+      const lower = line.toLowerCase();
+      for (const label of labels) {
+        const idx = lower.indexOf(label);
+        if (idx === -1) continue;
+        const after = line.slice(idx + label.length);
+        const stripped = after.replace(/^[\s:：=＝]+/, "");
+        if (!stripped && preserveEmpty) {
+          return { found: true, value: "" };
+        }
+        if (stripped) {
+          return { found: true, value: stripped.trim() };
+        }
+      }
+    }
+    return { found: false, value: "" };
+  }
+
+  function parseSharePair(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return null;
+    const lines = raw.split(/\r?\n/);
+    const codeMatch = extractLabeledValue(lines, ["会话码", "session code", "code"], false);
+    const passMatch = extractLabeledValue(lines, ["密码", "password", "pass"], true);
+
+    let code = "";
+    if (codeMatch.found) {
+      const token = codeMatch.value.split(/[\s，,；;|/\\]/)[0] || "";
+      const norm = normalizeCode(token);
+      if (norm.length === 9) code = norm;
+    }
+
+    let password = passMatch.found ? passMatch.value : null;
+
+    if (!code) {
+      const tokens = raw.split(/[\s，,；;|/\\：:]+/).filter(Boolean);
+      for (let i = 0; i < tokens.length; i += 1) {
+        const norm = normalizeCode(tokens[i]);
+        if (norm.length === 9) {
+          code = norm;
+          if (password === null && i + 1 < tokens.length) {
+            password = tokens.slice(i + 1).join(" ");
+          }
+          break;
+        }
+      }
+    }
+
+    if (!code || password === null) return null;
+    if (normalizeCode(password) === code && password.length <= 16) return null;
+    return { code, password };
   }
 
   function formatDuration(totalSeconds) {
@@ -65,6 +120,22 @@
     hint.classList.toggle("error", Boolean(isError));
   }
 
+  function setPasswordHint(message, isError) {
+    const hint = $("password-hint");
+    hint.textContent = message || "";
+    hint.classList.toggle("error", Boolean(isError));
+  }
+
+  function togglePasswordPanel(show, message) {
+    $("password-panel").hidden = !show;
+    if (message !== undefined) {
+      setPasswordHint(message, false);
+    }
+    if (show) {
+      $("old-password").focus();
+    }
+  }
+
   function stopPolling() {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = 0;
@@ -72,10 +143,17 @@
 
   function showLogin(message, disabled) {
     state.authenticated = false;
+    state.passwordChangeRequired = false;
     stopPolling();
     $("login-view").hidden = false;
     $("admin-view").hidden = true;
     $("logout-button").hidden = true;
+    $("change-password-toggle").hidden = true;
+    $("password-panel").hidden = true;
+    $("old-password").value = "";
+    $("new-password").value = "";
+    $("confirm-password").value = "";
+    setPasswordHint("");
     $("login-form").hidden = Boolean(disabled);
     $("admin-disabled").hidden = !disabled;
     $("remote-password").value = "";
@@ -89,9 +167,19 @@
     $("login-view").hidden = true;
     $("admin-view").hidden = false;
     $("logout-button").hidden = false;
+    $("change-password-toggle").hidden = false;
     $("admin-password").value = "";
     setLoginError("");
     setConn("正在同步", null);
+    if (state.passwordChangeRequired) {
+      togglePasswordPanel(
+        true,
+        "当前正在使用默认初始密码 admin，建议立即修改管理员密码。",
+      );
+    } else {
+      $("password-panel").hidden = true;
+      setPasswordHint("");
+    }
   }
 
   async function api(path, options = {}) {
@@ -266,8 +354,10 @@
         return;
       }
       if (session.authenticated) {
+        state.passwordChangeRequired = Boolean(session.password_change_required);
         await enterAdmin();
       } else {
+        state.passwordChangeRequired = false;
         showLogin("");
       }
     } catch (error) {
@@ -288,10 +378,11 @@
     button.textContent = "正在验证…";
     setLoginError("");
     try {
-      await api("/api/admin/login", {
+      const result = await api("/api/admin/login", {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
+      state.passwordChangeRequired = Boolean(result && result.password_change_required);
       $("admin-password").value = "";
       await enterAdmin();
     } catch (error) {
@@ -313,19 +404,81 @@
     showLogin("已退出登录。");
   }
 
+  async function changePassword(event) {
+    event.preventDefault();
+    const oldPassword = $("old-password").value;
+    const newPassword = $("new-password").value;
+    const confirmPassword = $("confirm-password").value;
+    const newLen = Array.from(newPassword).length;
+    if (!oldPassword) {
+      setPasswordHint("请输入原密码。", true);
+      $("old-password").focus();
+      return;
+    }
+    if (newLen < 1 || newLen > 128) {
+      setPasswordHint("新密码长度必须为 1–128 个字符。", true);
+      $("new-password").focus();
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordHint("两次输入的新密码不一致。", true);
+      $("confirm-password").focus();
+      return;
+    }
+    const button = $("password-submit");
+    button.disabled = true;
+    button.textContent = "正在保存…";
+    try {
+      await api("/api/admin/change-password", {
+        method: "POST",
+        body: JSON.stringify({
+          old_password: oldPassword,
+          new_password: newPassword,
+        }),
+      });
+      state.passwordChangeRequired = false;
+      $("old-password").value = "";
+      $("new-password").value = "";
+      $("confirm-password").value = "";
+      setPasswordHint("管理员密码已修改并保存。", false);
+    } catch (error) {
+      setPasswordHint(error.message, true);
+    } finally {
+      button.disabled = false;
+      button.textContent = "保存新密码";
+    }
+  }
+
+  function handleRemoteCodePaste(event) {
+    const text = event.clipboardData?.getData("text") || "";
+    const pair = parseSharePair(text);
+    if (!pair) return;
+    event.preventDefault();
+    $("remote-code").value = formatCode(pair.code);
+    $("remote-password").value = pair.password;
+    setRemoteHint(
+      pair.password ? "已自动识别会话码与密码。" : "已自动识别会话码（无密码）。",
+      false,
+    );
+  }
+
   function startRemoteControl(event) {
     event.preventDefault();
-    const code = normalizeCode($("remote-code").value);
-    const password = $("remote-password").value;
+    let rawCode = $("remote-code").value;
+    let password = $("remote-password").value;
+    if (!password) {
+      const pair = parseSharePair(rawCode);
+      if (pair) {
+        rawCode = pair.code;
+        password = pair.password;
+        $("remote-code").value = formatCode(pair.code);
+        $("remote-password").value = pair.password;
+      }
+    }
+    const code = normalizeCode(rawCode);
     if (code.length !== 9) {
       setRemoteHint("会话码应为 9 位字母数字。", true);
       $("remote-code").focus();
-      return;
-    }
-    const passwordLength = Array.from(password).length;
-    if (passwordLength < 12 || passwordLength > 128) {
-      setRemoteHint("被控端密码应为 12 到 128 个字符。", true);
-      $("remote-password").focus();
       return;
     }
     try {
@@ -350,6 +503,13 @@
   function boot() {
     $("login-form").addEventListener("submit", login);
     $("logout-button").addEventListener("click", logout);
+    $("change-password-toggle").addEventListener("click", () => {
+      const panel = $("password-panel");
+      togglePasswordPanel(panel.hidden, panel.hidden ? "" : undefined);
+    });
+    $("password-cancel").addEventListener("click", () => togglePasswordPanel(false));
+    $("password-form").addEventListener("submit", changePassword);
+    $("remote-code").addEventListener("paste", handleRemoteCodePaste);
     $("remote-form").addEventListener("submit", startRemoteControl);
     $("admin-username").addEventListener("input", () => setLoginError(""));
     $("admin-password").addEventListener("input", () => setLoginError(""));

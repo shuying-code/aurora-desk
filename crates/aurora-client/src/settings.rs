@@ -66,7 +66,7 @@ impl UiSkin {
 pub const ORIGINAL_QUALITY: u8 = 95;
 pub const ORIGINAL_MAX_WIDTH: u32 = 7680;
 pub const MIN_TARGET_FPS: u8 = 30;
-pub const MAX_TARGET_FPS: u8 = 240;
+pub const MAX_TARGET_FPS: u8 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -331,6 +331,9 @@ mod tests {
         assert_eq!(settings.quality, ORIGINAL_QUALITY);
         assert_eq!(settings.max_width, ORIGINAL_MAX_WIDTH);
         assert_eq!(settings.target_fps, MIN_TARGET_FPS);
+        settings.target_fps = 240;
+        settings.clamp();
+        assert_eq!(settings.target_fps, MAX_TARGET_FPS);
         assert_eq!(settings.file_receive_quota_gb, 1024);
         assert_eq!(settings.web_ui_port, 1024);
         assert!(!settings.display_name.trim().is_empty());

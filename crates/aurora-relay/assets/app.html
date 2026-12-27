@@ -43,11 +43,11 @@
           </label>
           <label>
             <span>会话码</span>
-            <input id="code-input" name="code" placeholder="123456789" spellcheck="false" maxlength="16" required>
+            <input id="code-input" name="code" placeholder="123456789（可直接粘贴会话码 + 密码）" spellcheck="false" maxlength="256" required>
           </label>
           <label>
             <span>密码</span>
-            <input id="password-input" name="password" type="password" placeholder="至少 12 位" maxlength="128" required>
+            <input id="password-input" name="password" type="password" placeholder="可留空（无密码）或输入密码">
           </label>
           <button id="connect-button" type="submit">建立加密连接</button>
           <p class="form-hint" id="form-hint" data-testid="form-hint">支持鼠标移动、点击、滚轮与键盘；同一 host 同时仅允许 1 个 controller。</p>

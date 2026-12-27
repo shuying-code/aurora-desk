@@ -28,54 +28,48 @@
     return `${alnum.slice(0, 3)}-${alnum.slice(3, 6)}-${alnum.slice(6, 9)}`;
   }
 
-  function validPassword(value) {
-    const text = String(value || "").trim();
-    if (text.length < 12 || text.length > 128) return false;
-    if (/^\d+$/.test(text)) return false;
-    return new Set(text).size >= 3;
-  }
-
   function pairText(code, password) {
     return `会话码：${code}\n密码：${password}`;
   }
 
-  // 从「会话码 + 密码」合并文本中拆出两个字段，兼容标签格式和两行纯文本。
+  // 从「会话码 + 密码」合并文本中拆出两个字段，兼容标签格式、短密码、符号密码和空密码。
   function parsePairInput(text) {
     const source = String(text || "").trim();
     if (!source) return null;
+    const lines = source.split(/\r?\n/);
     let code = null;
     let password = null;
-    const codeLabel = source.match(/(?:会话码|session\s*code|code)\s*[:：=]?\s*([0-9A-Za-z-]{5,24})/i);
-    if (codeLabel) code = normalizeSessionCode(codeLabel[1]);
-    const passLabel = source.match(/(?:密码|password|pass)\s*[:：=]?\s*([^\r\n,，;；]+)/i);
-    if (passLabel) {
-      const candidate = passLabel[1].trim().split(/\s+/)[0];
-      if (validPassword(candidate)) password = candidate;
-    }
-    if (!code || !password) {
-      const tokens = source
-        .split(/[\s,，;；|/:：]+/)
-        .map((token) => token.replace(/^[^0-9A-Za-z-]+|[^0-9A-Za-z-]+$/g, ""))
-        .filter(Boolean);
+    for (const line of lines) {
+      const lower = line.toLowerCase();
       if (!code) {
-        for (const token of tokens) {
-          const candidate = normalizeSessionCode(token);
-          if (candidate) {
-            code = candidate;
-            break;
-          }
-        }
+        const m = line.match(/(?:会话码|session\s*code|code)\s*[:：=＝]?\s*([0-9A-Za-z-]{5,24})/i);
+        if (m) code = normalizeSessionCode(m[1]);
       }
-      if (!password) {
-        for (const token of tokens) {
-          if (validPassword(token) && token !== code) {
-            password = token;
-            break;
-          }
+      if (password === null) {
+        for (const label of ["密码", "password", "pass"]) {
+          const idx = lower.indexOf(label);
+          if (idx === -1) continue;
+          const rest = line.slice(idx + label.length).replace(/^[\s:：=＝]+/, "");
+          password = rest.trim();
+          break;
         }
       }
     }
-    if (!code || !password) return null;
+    if (!code) {
+      const tokens = source.split(/[\s,，;；|/:：]+/).filter(Boolean);
+      for (let i = 0; i < tokens.length; i += 1) {
+        const candidate = normalizeSessionCode(tokens[i]);
+        if (candidate) {
+          code = candidate;
+          if (password === null && i + 1 < tokens.length) {
+            password = tokens.slice(i + 1).join(" ");
+          }
+          break;
+        }
+      }
+    }
+    if (!code || password === null) return null;
+    if (normalizeSessionCode(password) === code && password.length <= 16) return null;
     return { code, password };
   }
 
@@ -692,10 +686,19 @@
 
     $("connect-form").addEventListener("submit", async (event) => {
       event.preventDefault();
-      const code = $("code-input").value.trim();
-      const password = $("password-input").value;
-      if (!code || !password) {
-        toast("请填写会话码与密码", "warning");
+      let code = $("code-input").value.trim();
+      let password = $("password-input").value;
+      if (!password) {
+        const pair = parsePairInput(code);
+        if (pair) {
+          code = pair.code;
+          password = pair.password;
+          $("code-input").value = pair.code;
+          $("password-input").value = pair.password;
+        }
+      }
+      if (!code) {
+        toast("请填写会话码", "warning");
         return;
       }
       $("connect-hint").textContent = "正在发起加密连接…";

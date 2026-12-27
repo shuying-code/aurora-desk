@@ -12,7 +12,7 @@ use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 pub(crate) const SESSION_IDLE: Duration = Duration::from_secs(30 * 60);
-pub(crate) const DEFAULT_PASSWORD: &str = "aurora-admin";
+pub(crate) const DEFAULT_PASSWORD: &str = "admin";
 const LOGIN_WINDOW: Duration = Duration::from_secs(5 * 60);
 const LOGIN_LIMIT: usize = 8;
 const MAX_SESSIONS: usize = 32;
@@ -201,7 +201,7 @@ impl AdminAuth {
             return Err(ChangePasswordError::Unavailable);
         };
         let new_len = new_password.chars().count();
-        if !(12..=128).contains(&new_len) {
+        if !(1..=128).contains(&new_len) {
             return Err(ChangePasswordError::InvalidNewPassword);
         }
         let old_hash = hash_password(old_password);
@@ -429,10 +429,10 @@ mod tests {
     }
 
     #[test]
-    fn change_password_rejects_short_new_password() {
+    fn change_password_rejects_empty_new_password() {
         let auth = AdminAuth::with_default_password("admin".into(), PathBuf::from("nonexistent.hash"));
         assert_eq!(
-            auth.change_password(DEFAULT_PASSWORD, "short"),
+            auth.change_password(DEFAULT_PASSWORD, ""),
             Err(ChangePasswordError::InvalidNewPassword)
         );
     }

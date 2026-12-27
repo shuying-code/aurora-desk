@@ -10,9 +10,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use aurora_proto::MAX_FRAME_BYTES;
 
 use crate::{
-    codec::{pipe::Pipe, raw_size},
+    codec::{frame_size, pipe::Pipe},
     config::{target_bitrate, VideoEncoderConfig, MIN_BITRATE},
-    model::{EncodedPacket, EncoderBackend, Gpu},
+    model::{EncodedPacket, EncoderBackend, Gpu, PixelFormat},
     service::{encoder_backends, ffmpeg, gpus, supports_encoder_option, vaapi_device},
 };
 
@@ -61,7 +61,7 @@ pub fn classify_h264_packet(packet: &[u8], require_keyframe: bool) -> Result<boo
     Ok(is_keyframe)
 }
 
-/// 构造编码器核心参数（抽离纯函数便于单元测试断言 GOP / low_delay 参数）。
+/// 构造编码器核心参数（抽离纯函数便于单元测试断言 GOP / low_delay / NV12 参数）。
 pub(crate) fn build_encoder_args(
     width: u32,
     height: u32,
@@ -72,32 +72,59 @@ pub(crate) fn build_encoder_args(
 ) -> Vec<String> {
     let size = format!("{width}x{height}");
     let bitrate = target_bitrate(width, height, quality, config.max_bitrate);
-    let vf = if codec_name == "h264_vaapi" {
-        "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12,hwupload"
-    } else {
-        "crop=trunc(iw/2)*2:trunc(ih/2)*2,format=nv12"
+    let input_pix_fmt = match config.input_format {
+        PixelFormat::Rgba => "rgba",
+        PixelFormat::Nv12 => "nv12",
+    };
+    let vf: Option<&'static str> = match (config.input_format, codec_name) {
+        (PixelFormat::Nv12, "h264_vaapi" | "h264_d3d12va") => Some("hwupload"),
+        // NV12 直通主流硬件编码器（AMF/NVENC/QSV/MF/VideoToolbox/RKMPP/V4L2M2M/OMX）：
+        // 零 CPU swscale 开销。
+        (PixelFormat::Nv12, _) => None,
+        (PixelFormat::Rgba, "h264_vaapi" | "h264_d3d12va") => Some(
+            "crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=in_range=full:out_color_matrix=bt709:out_range=tv,format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,hwupload",
+        ),
+        (PixelFormat::Rgba, _) => Some(
+            "crop=trunc(iw/2)*2:trunc(ih/2)*2,scale=in_range=full:out_color_matrix=bt709:out_range=tv,format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        ),
     };
     let mut args: Vec<String> = [
         "-f",
         "rawvideo",
         "-pixel_format",
-        "rgba",
+        input_pix_fmt,
         "-video_size",
         &size,
         "-framerate",
         "60",
-        "-i",
-        "pipe:0",
-        "-an",
-        "-vf",
-        vf,
-        "-c:v",
-        codec_name,
     ]
     .into_iter()
     .map(String::from)
     .collect();
+    // 标注输入 NV12 为 BT.709 limited-range：必须在 `-i` 之前声明，避免 AMD AMF
+    // 把未标注的 NV12 误判为 BT.601 并二次转换导致亮度/色度偏移。
+    if config.input_format == PixelFormat::Nv12 {
+        args.extend([
+            "-color_primaries".into(),
+            "bt709".into(),
+            "-color_trc".into(),
+            "bt709".into(),
+            "-colorspace".into(),
+            "bt709".into(),
+            "-color_range".into(),
+            "tv".into(),
+        ]);
+    }
+    args.extend(["-i".into(), "pipe:0".into(), "-an".into()]);
+    if let Some(vf) = vf {
+        if config.input_format == PixelFormat::Rgba {
+            args.extend(["-filter_threads".into(), "2".into()]);
+        }
+        args.extend(["-vf".into(), vf.into()]);
+    }
     args.extend([
+        "-c:v".into(),
+        codec_name.into(),
         "-threads".into(),
         "1".into(),
         "-g".into(),
@@ -161,7 +188,7 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
         config: VideoEncoderConfig,
         first: Arc<T>,
     ) -> Result<(Self, EncodedPacket)> {
-        let input_len = raw_size(width, height)?;
+        let input_len = frame_size(width, height, config.input_format)?;
         if first.as_ref().as_ref().len() != input_len {
             bail!("invalid encoder input size");
         }
@@ -175,9 +202,10 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
             {
                 Ok((packet, encoder)) => {
                     log::info!(
-                        "H.264 hardware encoder: {codec_name} {}x{} gop={} bitrate_cap={} preroll={}",
+                        "H.264 hardware encoder: {codec_name} {}x{} fmt={:?} gop={} bitrate_cap={} preroll={}",
                         encoder.width,
                         encoder.height,
+                        config.input_format,
                         config.gop_size,
                         config.max_bitrate,
                         config.preroll,
@@ -208,6 +236,15 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
             command
                 .arg("-vaapi_device")
                 .arg(vaapi_device(gpus).context("VAAPI render node unavailable")?);
+        } else if codec_name == "h264_d3d12va" {
+            let init = match backend.device {
+                Some((_, adapter)) if adapter > 0 => format!("d3d12va=d3d12:{adapter}"),
+                _ => "d3d12va=d3d12".to_string(),
+            };
+            command
+                .arg("-init_hw_device")
+                .arg(init)
+                .args(["-filter_hw_device", "d3d12"]);
         }
         let has_maxrate = supports_encoder_option(path, codec_name, "maxrate");
         command.args(build_encoder_args(
@@ -218,14 +255,31 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> Encoder<T> {
             &config,
             has_maxrate,
         ));
-        if let Some((option_name, adapter)) = backend.device {
-            if adapter > 0 && supports_encoder_option(path, codec_name, option_name) {
-                command
-                    .arg(format!("-{option_name}"))
-                    .arg(adapter.to_string());
+        if codec_name != "h264_d3d12va" {
+            if let Some((option_name, adapter)) = backend.device {
+                if adapter > 0 && supports_encoder_option(path, codec_name, option_name) {
+                    command
+                        .arg(format!("-{option_name}"))
+                        .arg(adapter.to_string());
+                }
             }
         }
-        command.args(backend.options).args([
+        command.args(backend.options);
+        if codec_name == "h264_amf" {
+            for (opt, val) in [
+                ("async_depth", "1"),
+                ("preanalysis", "0"),
+                ("vbaq", "0"),
+            ] {
+                if supports_encoder_option(path, codec_name, opt) {
+                    command.args([format!("-{opt}"), val.to_string()]);
+                }
+            }
+        } else if codec_name == "h264_mf" && supports_encoder_option(path, codec_name, "rate_control")
+        {
+            command.args(["-rate_control", "ld_vbr"]);
+        }
+        command.args([
             "-bsf:v",
             "dump_extra=freq=keyframe",
             "-fps_mode",

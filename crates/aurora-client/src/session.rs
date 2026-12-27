@@ -69,6 +69,9 @@ pub struct ControllerConfig {
     pub download_dir: Option<PathBuf>,
     /// Optional UDP rendezvous address. Empty/None keeps relay-only behavior.
     pub p2p_server: Option<String>,
+    /// Request NV12 output from the hardware H.264 decoder for direct GPU
+    /// shader rendering (skips CPU NV12->RGBA conversion and shrinks pipe I/O by 62.5%).
+    pub prefer_nv12: bool,
 }
 
 impl fmt::Debug for ControllerConfig {
@@ -107,6 +110,7 @@ impl Default for ControllerConfig {
             auto_reconnect: true,
             download_dir: Some(aurora_file::default_download_dir()),
             p2p_server: None,
+            prefer_nv12: false,
         }
     }
 }
@@ -187,6 +191,8 @@ pub struct RemoteFrame {
     /// Payload (full image or patch) height in pixels.
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Optional BT.709 limited-range NV12 planes when `prefer_nv12` is active.
+    pub nv12: Option<Arc<Vec<u8>>>,
     pub codec: Codec,
     /// Original JPEG payload, kept so the local browser UI can stream the
     /// encoded frame without re-encoding the decoded RGBA buffer.
@@ -1074,6 +1080,7 @@ async fn connected_loop(
             last_h264_seq: None,
             fallback: Some(fallback_tx),
             h264_retry_at: None,
+            prefer_nv12: config.prefer_nv12,
         },
     ));
     let mut fallback_pending = true;
@@ -2434,6 +2441,7 @@ struct NativeDecoder {
     last_h264_seq: Option<u64>,
     fallback: Option<tokio::sync::oneshot::Sender<()>>,
     h264_retry_at: Option<Instant>,
+    prefer_nv12: bool,
 }
 
 impl NativeDecoder {
@@ -2448,11 +2456,12 @@ impl NativeDecoder {
             return Err("被控端画面尺寸无效".into());
         }
         let jpeg_bytes = frame.data.len();
-        let (rgba, width, height) = match frame.codec {
+        let (rgba, nv12, width, height) = match frame.codec {
             Codec::Jpeg => {
                 self.h264.take();
                 self.last_h264_seq = None;
-                decode_jpeg_rgba(&frame.data)?
+                let (rgba, width, height) = decode_jpeg_rgba(&frame.data)?;
+                (rgba, None, width, height)
             }
             Codec::H264 => {
                 // 解码后端故障后按 10 秒节流重试：被控端编码器自愈回到
@@ -2479,10 +2488,14 @@ impl NativeDecoder {
                 }
                 let packet = Arc::new(std::mem::take(&mut frame.data));
                 match self.decode_h264(width, height, packet) {
-                    Ok(rgba) => {
+                    Ok(decoded) => {
                         self.h264_retry_at = None;
                         self.last_h264_seq = Some(frame.seq);
-                        (rgba, width, height)
+                        if self.prefer_nv12 {
+                            (Vec::new(), Some(Arc::new(decoded)), width, height)
+                        } else {
+                            (decoded, None, width, height)
+                        }
                     }
                     Err(error) => {
                         self.h264.take();
@@ -2517,6 +2530,7 @@ impl NativeDecoder {
             width,
             height,
             rgba,
+            nv12,
             codec: frame.codec,
             jpeg: frame.data,
             received_at,
@@ -2543,7 +2557,11 @@ impl NativeDecoder {
             .ffmpeg
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("FFmpeg unavailable"))?;
-        let (decoder, pixels) = aurora_video::Decoder::open(path, width, height, packet)?;
+        let (decoder, pixels) = if self.prefer_nv12 {
+            aurora_video::Decoder::open_nv12(path, width, height, packet)?
+        } else {
+            aurora_video::Decoder::open(path, width, height, packet)?
+        };
         self.h264 = Some(decoder);
         Ok(pixels)
     }
@@ -2612,6 +2630,7 @@ mod tests {
             width: 1280,
             height: 720,
             rgba: vec![0; 64],
+            nv12: None,
             jpeg: Vec::new(),
             received_at: Instant::now(),
             codec: Codec::Jpeg,
@@ -2867,6 +2886,7 @@ mod tests {
             last_h264_seq: None,
             fallback: Some(fallback_tx),
             h264_retry_at: None,
+            prefer_nv12: false,
         };
         let p_frame = FrameDecodeJob {
             frame: AssembledFrame {

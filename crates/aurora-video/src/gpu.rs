@@ -9,6 +9,12 @@ const PCI_VENDOR_AMD: u32 = 0x1002;
 const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
 const PCI_VENDOR_INTEL: u32 = 0x8086;
 const PCI_VENDOR_APPLE: u32 = 0x106B;
+const PCI_VENDOR_QUALCOMM_PCI: u32 = 0x5143;
+const PCI_VENDOR_QUALCOMM_ACPI: u32 = 0x4D4F;
+const PCI_VENDOR_ARM: u32 = 0x13B5;
+const PCI_VENDOR_MICROSOFT: u32 = 0x1414;
+const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 0x2;
+const INTEGRATED_VRAM_THRESHOLD: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GpuVendor {
@@ -16,6 +22,14 @@ pub enum GpuVendor {
     Nvidia,
     Intel,
     Apple,
+    Qualcomm,
+    Arm,
+    Rockchip,
+    Amlogic,
+    Broadcom,
+    Allwinner,
+    MediaTek,
+    PowerVr,
     Other,
 }
 
@@ -26,7 +40,40 @@ impl GpuVendor {
             PCI_VENDOR_NVIDIA => Self::Nvidia,
             PCI_VENDOR_INTEL => Self::Intel,
             PCI_VENDOR_APPLE => Self::Apple,
+            PCI_VENDOR_QUALCOMM_PCI | PCI_VENDOR_QUALCOMM_ACPI => Self::Qualcomm,
+            PCI_VENDOR_ARM => Self::Arm,
             _ => Self::Other,
+        }
+    }
+
+    pub fn from_hint(raw: &str) -> Self {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("rockchip") || lower.contains("rkvdec") || lower.contains("rkvenc") {
+            Self::Rockchip
+        } else if lower.contains("amlogic") || lower.contains("meson") {
+            Self::Amlogic
+        } else if lower.contains("allwinner") || lower.contains("sun4i") || lower.contains("sunxi") || lower.contains("cedrus") {
+            Self::Allwinner
+        } else if lower.contains("broadcom") || lower.contains("vc4") || lower.contains("v3d") || lower.contains("bcm") {
+            Self::Broadcom
+        } else if lower.contains("qualcomm") || lower.contains("adreno") || lower.contains("msm") || lower.contains("qcom") {
+            Self::Qualcomm
+        } else if lower.contains("mediatek") || lower.contains("mtk") {
+            Self::MediaTek
+        } else if lower.contains("mali") || lower.contains("panfrost") || lower.contains("panthor") || lower.contains("lima") {
+            Self::Arm
+        } else if lower.contains("powervr") || lower.contains("pvrsrvkm") || lower.contains("pvr") {
+            Self::PowerVr
+        } else if lower.contains("amd") || lower.contains("radeon") || lower.contains("amdgpu") {
+            Self::Amd
+        } else if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") || lower.contains("nouveau") {
+            Self::Nvidia
+        } else if lower.contains("intel") || lower.contains("i915") || lower.contains("xe") {
+            Self::Intel
+        } else if lower.contains("apple") {
+            Self::Apple
+        } else {
+            Self::Other
         }
     }
 
@@ -36,7 +83,49 @@ impl GpuVendor {
             Self::Nvidia => "NVIDIA",
             Self::Intel => "Intel",
             Self::Apple => "Apple",
+            Self::Qualcomm => "Qualcomm",
+            Self::Arm => "ARM",
+            Self::Rockchip => "Rockchip",
+            Self::Amlogic => "Amlogic",
+            Self::Broadcom => "Broadcom",
+            Self::Allwinner => "Allwinner",
+            Self::MediaTek => "MediaTek",
+            Self::PowerVr => "PowerVR",
             Self::Other => "Other",
+        }
+    }
+
+    pub fn is_embedded_soc(self) -> bool {
+        matches!(
+            self,
+            Self::Rockchip
+                | Self::Amlogic
+                | Self::Broadcom
+                | Self::Allwinner
+                | Self::MediaTek
+                | Self::Arm
+                | Self::PowerVr
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GpuKind {
+    Discrete,
+    Integrated,
+    Embedded,
+    Software,
+    Unknown,
+}
+
+impl GpuKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Discrete => "discrete",
+            Self::Integrated => "integrated",
+            Self::Embedded => "embedded",
+            Self::Software => "software",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -44,6 +133,7 @@ impl GpuVendor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gpu {
     pub vendor: GpuVendor,
+    pub kind: GpuKind,
     pub name: String,
     /// Adapter number in the platform order (DXGI adapter index or DRM card
     /// number). Hardware backends use it for explicit device selection.
@@ -55,9 +145,15 @@ pub struct Gpu {
     pub primary: bool,
 }
 
+impl Gpu {
+    pub fn is_hardware(&self) -> bool {
+        !matches!(self.kind, GpuKind::Software)
+    }
+}
+
 impl std::fmt::Display for Gpu {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut flags = Vec::new();
+        let mut flags = vec![self.kind.name()];
         if self.has_display {
             flags.push("display");
         }
@@ -66,11 +162,10 @@ impl std::fmt::Display for Gpu {
         }
         write!(
             formatter,
-            "{} {} (adapter {}{}{})",
+            "{} {} (adapter {}, {})",
             self.vendor.name(),
             self.name,
             self.index,
-            if flags.is_empty() { "" } else { ", " },
             flags.join(", "),
         )
     }
@@ -84,19 +179,115 @@ pub(super) fn enumerate() -> Vec<Gpu> {
     gpus
 }
 
+fn is_software_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "basic render",
+        "basic display",
+        "microsoft basic",
+        "基本显示",
+        "idd",
+        "virtual",
+        "indirect display",
+        "llvmpipe",
+        "vgem",
+        "vkms",
+        "simpledrm",
+        "swiftshader",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_windows_adapter(
+    vendor_id: u32,
+    name: &str,
+    dedicated_video_memory: usize,
+    flags: u32,
+) -> (GpuVendor, GpuKind) {
+    let vendor = GpuVendor::from_pci_vendor(vendor_id);
+    if (flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0
+        || vendor_id == PCI_VENDOR_MICROSOFT
+        || is_software_name(name)
+    {
+        return (vendor, GpuKind::Software);
+    }
+    let lower = name.to_ascii_lowercase();
+    let integrated_hint = [
+        "uhd",
+        "iris",
+        "hd graphics",
+        "radeon(tm) graphics",
+        "radeon graphics",
+        "adreno",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let kind = match vendor {
+        GpuVendor::Intel | GpuVendor::Amd | GpuVendor::Qualcomm => {
+            if dedicated_video_memory < INTEGRATED_VRAM_THRESHOLD || integrated_hint {
+                GpuKind::Integrated
+            } else {
+                GpuKind::Discrete
+            }
+        }
+        GpuVendor::Nvidia => GpuKind::Discrete,
+        GpuVendor::Apple | GpuVendor::Arm => GpuKind::Integrated,
+        GpuVendor::Rockchip
+        | GpuVendor::Amlogic
+        | GpuVendor::Broadcom
+        | GpuVendor::Allwinner
+        | GpuVendor::MediaTek
+        | GpuVendor::PowerVr => GpuKind::Embedded,
+        GpuVendor::Other => GpuKind::Unknown,
+    };
+    (vendor, kind)
+}
+
 fn mark_primary(gpus: &mut [Gpu]) {
-    if gpus.iter().any(|gpu| gpu.primary) {
+    if gpus.is_empty() {
         return;
     }
-    let target = gpus.iter().position(|gpu| gpu.has_display).unwrap_or(0);
-    if let Some(first) = gpus.get_mut(target) {
-        first.primary = true;
+    // If a known real hardware GPU already owns the primary display, clear
+    // primary flags from any software/virtual display adapters.
+    let has_real_primary = gpus
+        .iter()
+        .any(|gpu| gpu.primary && gpu.is_hardware() && gpu.vendor != GpuVendor::Other);
+    if has_real_primary {
+        for gpu in gpus.iter_mut() {
+            if !gpu.is_hardware() {
+                gpu.primary = false;
+            }
+        }
+        return;
+    }
+    // Pick the best candidate instead of letting a virtual display driver
+    // (e.g. OrayIddDriver at desktop origin 0,0) steal primary status.
+    let target = gpus
+        .iter()
+        .position(|gpu| gpu.is_hardware() && gpu.vendor != GpuVendor::Other && gpu.has_display)
+        .or_else(|| {
+            gpus.iter()
+                .position(|gpu| gpu.is_hardware() && gpu.vendor != GpuVendor::Other)
+        })
+        .or_else(|| {
+            gpus.iter()
+                .position(|gpu| gpu.primary && gpu.is_hardware())
+        })
+        .or_else(|| gpus.iter().position(|gpu| gpu.is_hardware() && gpu.has_display))
+        .or_else(|| gpus.iter().position(Gpu::is_hardware))
+        .or_else(|| gpus.iter().position(|gpu| gpu.primary))
+        .or_else(|| gpus.iter().position(|gpu| gpu.has_display))
+        .unwrap_or(0);
+    for (idx, gpu) in gpus.iter_mut().enumerate() {
+        gpu.primary = idx == target;
     }
 }
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{Gpu, GpuVendor};
+    use super::{classify_windows_adapter, Gpu};
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -120,7 +311,7 @@ mod platform {
     };
 
     /// Mirrors `DXGI_ADAPTER_DESC1`; `#[repr(C)]` keeps the field offsets
-    /// identical to the C definition.
+    /// identical to the C definition (including the trailing `Flags` field).
     #[repr(C)]
     struct AdapterDesc1 {
         description: [u16; 128],
@@ -132,6 +323,7 @@ mod platform {
         dedicated_system_memory: usize,
         shared_system_memory: usize,
         adapter_luid: u64,
+        flags: u32,
     }
 
     #[repr(C)]
@@ -346,17 +538,24 @@ mod platform {
         let mut adapter_index = 0u32;
         while let Some(adapter) = factory.enum_adapters1(adapter_index) {
             if let Some(desc) = adapter.desc1() {
-                let name = String::from_utf16_lossy(&desc.description);
-                let name = name.trim_end_matches('\0').trim().to_string();
-                let vendor = GpuVendor::from_pci_vendor(desc.vendor_id);
+                let raw_name = String::from_utf16_lossy(&desc.description);
+                let raw_name = raw_name.trim_end_matches('\0').trim().to_string();
+                let name = if raw_name.is_empty() {
+                    format!("adapter {adapter_index}")
+                } else {
+                    raw_name
+                };
+                let (vendor, kind) = classify_windows_adapter(
+                    desc.vendor_id,
+                    &name,
+                    desc.dedicated_video_memory,
+                    desc.flags,
+                );
                 let (has_display, primary) = adapter.display_state();
                 gpus.push(Gpu {
                     vendor,
-                    name: if name.is_empty() {
-                        format!("adapter {adapter_index}")
-                    } else {
-                        name
-                    },
+                    kind,
+                    name,
                     index: adapter_index,
                     has_display,
                     primary,
@@ -380,16 +579,16 @@ pub(super) fn render_node(card_index: u32) -> Option<std::path::PathBuf> {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{Gpu, GpuVendor};
+    use super::{is_software_name, Gpu, GpuKind, GpuVendor};
     use std::path::PathBuf;
 
     fn read_trim(path: &str) -> Option<String> {
         std::fs::read_to_string(path)
             .ok()
-            .map(|text| text.trim().to_string())
+            .map(|text| text.trim().trim_end_matches('\0').to_string())
     }
 
-    fn card_vendor(name: &str) -> Option<GpuVendor> {
+    fn card_pci_vendor(name: &str) -> Option<GpuVendor> {
         read_trim(&format!("/sys/class/drm/{name}/device/vendor")).and_then(|raw| {
             u32::from_str_radix(raw.trim_start_matches("0x"), 16)
                 .ok()
@@ -397,14 +596,59 @@ mod platform {
         })
     }
 
-    fn card_name(name: &str) -> String {
+    fn card_driver_name(name: &str) -> Option<String> {
         std::fs::read_link(format!("/sys/class/drm/{name}/device/driver"))
             .ok()
             .and_then(|path| {
                 path.file_name()
                     .map(|driver| driver.to_string_lossy().into_owned())
             })
-            .unwrap_or_else(|| name.to_string())
+    }
+
+    fn card_name(name: &str) -> String {
+        card_driver_name(name).unwrap_or_else(|| name.to_string())
+    }
+
+    fn card_vendor_and_kind(name: &str, driver_name: &str) -> Option<(GpuVendor, GpuKind)> {
+        let modalias = read_trim(&format!("/sys/class/drm/{name}/device/modalias"))
+            .unwrap_or_default();
+        let compatible = read_trim(&format!(
+            "/sys/class/drm/{name}/device/of_node/compatible"
+        ))
+        .unwrap_or_default();
+        let combined_hint = format!("{driver_name} {modalias} {compatible}");
+        if is_software_name(driver_name) || is_software_name(&modalias) {
+            return Some((GpuVendor::Other, GpuKind::Software));
+        }
+        if let Some(vendor) = card_pci_vendor(name) {
+            let kind = match vendor {
+                GpuVendor::Intel => GpuKind::Integrated,
+                GpuVendor::Amd | GpuVendor::Nvidia => GpuKind::Discrete,
+                GpuVendor::Apple | GpuVendor::Arm | GpuVendor::Qualcomm => GpuKind::Integrated,
+                GpuVendor::Rockchip
+                | GpuVendor::Amlogic
+                | GpuVendor::Broadcom
+                | GpuVendor::Allwinner
+                | GpuVendor::MediaTek
+                | GpuVendor::PowerVr => GpuKind::Embedded,
+                GpuVendor::Other => GpuKind::Unknown,
+            };
+            return Some((vendor, kind));
+        }
+        let hinted = GpuVendor::from_hint(&combined_hint);
+        if hinted != GpuVendor::Other {
+            let kind = if hinted.is_embedded_soc() || hinted == GpuVendor::Qualcomm {
+                GpuKind::Embedded
+            } else {
+                GpuKind::Integrated
+            };
+            return Some((hinted, kind));
+        }
+        // Fallback for non-PCI ARM/TV-box DRM drivers that still represent a display GPU.
+        if !driver_name.is_empty() && modalias.starts_with("platform:") {
+            return Some((GpuVendor::Other, GpuKind::Embedded));
+        }
+        None
     }
 
     fn card_connected(name: &str) -> bool {
@@ -433,11 +677,14 @@ mod platform {
                 Some((index, raw))
             })
             .filter_map(|(index, name)| {
+                let driver = card_name(&name);
+                let (vendor, kind) = card_vendor_and_kind(&name, &driver)?;
                 Some((
                     index,
                     Gpu {
-                        vendor: card_vendor(&name)?,
-                        name: card_name(&name),
+                        vendor,
+                        kind,
+                        name: driver,
                         index,
                         has_display: card_connected(&name),
                         primary: false,
@@ -472,11 +719,12 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{Gpu, GpuVendor};
+    use super::{Gpu, GpuKind, GpuVendor};
 
     pub(super) fn enumerate() -> Vec<Gpu> {
         vec![Gpu {
             vendor: GpuVendor::Apple,
+            kind: GpuKind::Integrated,
             name: "Apple GPU (VideoToolbox)".into(),
             index: 0,
             has_display: true,
@@ -485,7 +733,41 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+mod platform {
+    use super::{Gpu, GpuKind, GpuVendor};
+
+    pub(super) fn enumerate() -> Vec<Gpu> {
+        if let Ok(model) = std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpu_model") {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() {
+                return vec![Gpu {
+                    vendor: GpuVendor::Qualcomm,
+                    kind: GpuKind::Embedded,
+                    name: trimmed.to_string(),
+                    index: 0,
+                    has_display: true,
+                    primary: true,
+                }];
+            }
+        }
+        vec![Gpu {
+            vendor: GpuVendor::Other,
+            kind: GpuKind::Embedded,
+            name: "Android GPU (GLES / MediaCodec)".into(),
+            index: 0,
+            has_display: true,
+            primary: true,
+        }]
+    }
+}
+
+#[cfg(not(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android"
+)))]
 mod platform {
     use super::Gpu;
 
@@ -498,9 +780,10 @@ mod platform {
 mod tests {
     use super::*;
 
-    fn gpu(vendor: GpuVendor, index: u32, has_display: bool, primary: bool) -> Gpu {
+    fn gpu(vendor: GpuVendor, kind: GpuKind, index: u32, has_display: bool, primary: bool) -> Gpu {
         Gpu {
             vendor,
+            kind,
             name: format!("gpu {index}"),
             index,
             has_display,
@@ -514,29 +797,65 @@ mod tests {
         assert_eq!(GpuVendor::from_pci_vendor(0x10DE), GpuVendor::Nvidia);
         assert_eq!(GpuVendor::from_pci_vendor(0x8086), GpuVendor::Intel);
         assert_eq!(GpuVendor::from_pci_vendor(0x106B), GpuVendor::Apple);
+        assert_eq!(GpuVendor::from_pci_vendor(0x5143), GpuVendor::Qualcomm);
+        assert_eq!(GpuVendor::from_pci_vendor(0x4D4F), GpuVendor::Qualcomm);
+        assert_eq!(GpuVendor::from_pci_vendor(0x13B5), GpuVendor::Arm);
         assert_eq!(GpuVendor::from_pci_vendor(0x1234), GpuVendor::Other);
     }
 
     #[test]
-    fn missing_primary_falls_back_to_display_then_first_gpu() {
+    fn soc_vendor_hints_cover_tv_boxes_and_mobile() {
+        assert_eq!(GpuVendor::from_hint("rockchip,rk3588"), GpuVendor::Rockchip);
+        assert_eq!(GpuVendor::from_hint("amlogic,meson-g12a"), GpuVendor::Amlogic);
+        assert_eq!(GpuVendor::from_hint("allwinner,sun50i-h6"), GpuVendor::Allwinner);
+        assert_eq!(GpuVendor::from_hint("brcm,vc4"), GpuVendor::Broadcom);
+        assert_eq!(GpuVendor::from_hint("qcom,adreno"), GpuVendor::Qualcomm);
+        assert_eq!(GpuVendor::from_hint("mediatek,mt8188"), GpuVendor::MediaTek);
+        assert_eq!(GpuVendor::from_hint("panfrost-mali"), GpuVendor::Arm);
+        assert_eq!(GpuVendor::from_hint("pvrsrvkm"), GpuVendor::PowerVr);
+    }
+
+    #[test]
+    fn windows_adapter_classification_separates_virtual_integrated_and_discrete() {
+        let (v, k) = classify_windows_adapter(0x1414, "Microsoft Basic Render Driver", 0, 2);
+        assert_eq!(k, GpuKind::Software);
+        assert_eq!(v, GpuVendor::Other);
+
+        let (_, k) = classify_windows_adapter(0x1002, "OrayIddDriver Device", 0, 0);
+        assert_eq!(k, GpuKind::Software);
+
+        let (v, k) = classify_windows_adapter(0x1002, "Radeon RX 580 Series", 8 * 1024 * 1024 * 1024, 0);
+        assert_eq!((v, k), (GpuVendor::Amd, GpuKind::Discrete));
+
+        let (v, k) = classify_windows_adapter(0x8086, "Intel(R) UHD Graphics 770", 128 * 1024 * 1024, 0);
+        assert_eq!((v, k), (GpuVendor::Intel, GpuKind::Integrated));
+
+        let (v, k) = classify_windows_adapter(0x5143, "Qualcomm(R) Adreno(TM) X1-85", 0, 0);
+        assert_eq!((v, k), (GpuVendor::Qualcomm, GpuKind::Integrated));
+    }
+
+    #[test]
+    fn missing_primary_falls_back_to_hardware_then_display_then_first_gpu() {
         let mut gpus = vec![
-            gpu(GpuVendor::Other, 0, true, false),
-            gpu(GpuVendor::Amd, 1, false, false),
+            gpu(GpuVendor::Other, GpuKind::Software, 0, true, true),
+            gpu(GpuVendor::Amd, GpuKind::Discrete, 1, false, false),
+            gpu(GpuVendor::Other, GpuKind::Software, 2, false, false),
         ];
         mark_primary(&mut gpus);
-        assert!(gpus[0].primary);
-        assert!(!gpus[1].primary);
+        assert!(!gpus[0].primary);
+        assert!(gpus[1].primary);
+        assert!(!gpus[2].primary);
 
-        let mut headless = vec![gpu(GpuVendor::Amd, 0, false, false)];
+        let mut headless = vec![gpu(GpuVendor::Amd, GpuKind::Discrete, 0, false, false)];
         mark_primary(&mut headless);
         assert!(headless[0].primary);
     }
 
     #[test]
-    fn explicit_primary_is_kept() {
+    fn explicit_real_hardware_primary_is_kept() {
         let mut gpus = vec![
-            gpu(GpuVendor::Other, 0, true, false),
-            gpu(GpuVendor::Amd, 1, true, true),
+            gpu(GpuVendor::Other, GpuKind::Software, 0, true, true),
+            gpu(GpuVendor::Amd, GpuKind::Discrete, 1, true, true),
         ];
         mark_primary(&mut gpus);
         assert!(!gpus[0].primary);

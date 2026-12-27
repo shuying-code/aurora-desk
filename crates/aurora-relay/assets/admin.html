@@ -21,6 +21,7 @@
         <div class="status-pill" id="conn-pill" data-testid="conn-pill">
           <span class="dot"></span><span id="conn-text">未登录</span>
         </div>
+        <button id="change-password-toggle" class="secondary" type="button" data-testid="admin-change-password-toggle" hidden>修改密码</button>
         <button id="logout-button" class="secondary" type="button" data-testid="admin-logout" hidden>退出登录</button>
       </div>
     </header>
@@ -45,7 +46,7 @@
           </form>
           <div class="config-note" id="admin-disabled" data-testid="admin-disabled" hidden>
             <strong>管理员登录未配置</strong>
-            <p>请在 relay 进程中设置至少 12 位的 <code>AURORA_ADMIN_PASSWORD</code> 后重启服务。</p>
+            <p>默认初始化账号和密码为 <code>admin</code> / <code>admin</code>，或设置 <code>AURORA_ADMIN_PASSWORD</code> 后重启服务。</p>
           </div>
         </div>
         <div class="login-aside">
@@ -61,6 +62,33 @@
       </section>
 
       <div id="admin-view" data-testid="admin-view" hidden>
+        <section class="panel" id="password-panel" data-testid="admin-password-panel" hidden>
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">SECURITY</p>
+              <h3>修改管理员密码</h3>
+              <p class="muted">默认初始化账号和密码为 <code>admin</code> / <code>admin</code>，修改后立即生效并持久化保存。</p>
+            </div>
+            <button id="password-cancel" class="secondary small" type="button">收起</button>
+          </div>
+          <form id="password-form" class="connect-form remote-form" autocomplete="off">
+            <label>
+              <span>原密码</span>
+              <input id="old-password" name="old_password" type="password" autocomplete="current-password" maxlength="128" required data-testid="admin-old-password">
+            </label>
+            <label>
+              <span>新密码</span>
+              <input id="new-password" name="new_password" type="password" autocomplete="new-password" maxlength="128" placeholder="请输入新密码（1–128 位）" required data-testid="admin-new-password">
+            </label>
+            <label>
+              <span>确认新密码</span>
+              <input id="confirm-password" name="confirm_password" type="password" autocomplete="new-password" maxlength="128" placeholder="再次输入新密码" required data-testid="admin-confirm-password">
+            </label>
+            <button id="password-submit" type="submit" data-testid="admin-password-submit">保存新密码</button>
+            <p class="form-hint" id="password-hint" role="status" data-testid="admin-password-hint"></p>
+          </form>
+        </section>
+
         <section class="hero">
           <div>
             <p class="eyebrow">SERVICE OVERVIEW</p>
@@ -110,11 +138,11 @@
             <form id="remote-form" class="connect-form remote-form" autocomplete="off">
               <label>
                 <span>会话码</span>
-                <input id="remote-code" name="code" placeholder="123456789" maxlength="16" spellcheck="false" required data-testid="remote-code">
+                <input id="remote-code" name="code" placeholder="123456789（可直接粘贴会话码 + 密码）" maxlength="256" spellcheck="false" required data-testid="remote-code">
               </label>
               <label>
                 <span>被控端密码</span>
-                <input id="remote-password" name="password" type="password" placeholder="至少 12 位" maxlength="128" required data-testid="remote-password">
+                <input id="remote-password" name="password" type="password" placeholder="可留空（无密码）或输入被控端密码" data-testid="remote-password">
               </label>
               <button id="remote-start" type="submit" data-testid="remote-start">在浏览器中开始控制</button>
               <p class="form-hint" id="remote-hint" data-testid="remote-hint">密码只用于本地 Noise 握手；不会发送给 relay，也不会写入 URL。</p>
