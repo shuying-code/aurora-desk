@@ -233,31 +233,21 @@ impl GpuEncoders {
     }
 }
 
-#[allow(dead_code)]
 const PRESSURE_WINDOW: Duration = Duration::from_secs(2);
 /// 此窗口内出现两次拥塞带宽报告，即可确认链路排空速度低于当前参数需求。
-#[allow(dead_code)]
 const BANDWIDTH_WINDOW: Duration = Duration::from_secs(2);
 /// 每次自适应调整之间保留该最小间隔，避免分辨率切换频率快于硬件编码器启动耗时。
-#[allow(dead_code)]
 const CHANGE_STEP: Duration = Duration::from_millis(1500);
-#[allow(dead_code)]
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
 /// 恢复分辨率必须有连续多次快速编码支撑，而非两帧高耗时之间偶发的单次安静样本。
-#[allow(dead_code)]
 const PRODUCE_FAST_FRAMES: u8 = 8;
-#[allow(dead_code)]
 const MAX_LEVEL: u8 = 5;
-#[allow(dead_code)]
 const WIDTH_PERCENT: [u32; 6] = [100, 85, 70, 55, 42, 32];
-#[allow(dead_code)]
 const QUALITY_STEP: [u8; 6] = [0, 7, 17, 27, 37, 47];
 /// 自适应降档允许临时低于界面上的 30 fps 下限。若把下限锁死在 30 fps，
 /// 用户设为 30 fps 时将无法再降低帧率，拥塞便永远无法恢复。
-#[allow(dead_code)]
 const MIN_ADAPTIVE_FPS: u32 = 15;
 
-#[allow(dead_code)]
 pub(crate) struct AdaptiveVideo {
     level: u8,
     last_replaced: Option<Instant>,
@@ -267,7 +257,6 @@ pub(crate) struct AdaptiveVideo {
     fast_streak: u8,
 }
 
-#[allow(dead_code)]
 impl AdaptiveVideo {
     pub(crate) fn new(now: Instant) -> Self {
         Self {

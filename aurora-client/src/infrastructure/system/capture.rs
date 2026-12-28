@@ -101,6 +101,8 @@ pub struct CaptureCache {
     last_reconnect_at: Option<Instant>,
     #[cfg(windows)]
     consecutive_recorder_failures: u32,
+    #[cfg(windows)]
+    desktop_transition_until: Option<Instant>,
 }
 
 /// 平台显示器句柄及其物理像素原点，缓存后光标叠加层无需每帧重新读取 DEVMODE。
@@ -198,6 +200,18 @@ struct RecorderState {
 }
 
 #[cfg(any(windows, test))]
+const DESKTOP_TRANSITION_GRACE: Duration = Duration::from_secs(3);
+#[cfg(windows)]
+const SECURE_DESKTOP_RETRY_DELAY: Duration = Duration::from_millis(250);
+#[cfg(windows)]
+const TRANSITION_RETRY_DELAY: Duration = Duration::from_millis(400);
+
+#[cfg(any(windows, test))]
+fn in_desktop_transition(until: Option<Instant>, now: Instant) -> bool {
+    until.is_some_and(|deadline| now < deadline)
+}
+
+#[cfg(any(windows, test))]
 fn recorder_backoff_duration(failures: u32) -> Duration {
     match failures {
         0 | 1 => Duration::from_secs(15),
@@ -219,6 +233,8 @@ impl CaptureCache {
             last_reconnect_at: None,
             #[cfg(windows)]
             consecutive_recorder_failures: 0,
+            #[cfg(windows)]
+            desktop_transition_until: None,
         };
         cache.refresh()?;
         Ok(cache)
@@ -226,6 +242,24 @@ impl CaptureCache {
 
     pub(crate) fn set_frame_notify(&mut self, notify: Arc<tokio::sync::Notify>) {
         self.frame_notify = Some(notify);
+    }
+
+    pub(crate) fn set_target_fps(&self, fps: u8) {
+        #[cfg(windows)]
+        if let Some(state) = self.recorder.as_ref() {
+            let interval = Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 120)));
+            state.recorder.set_min_interval(interval);
+        }
+        #[cfg(not(windows))]
+        let _ = fps;
+    }
+
+    pub(crate) fn mark_desktop_transition(&mut self) {
+        #[cfg(windows)]
+        {
+            self.desktop_transition_until = Some(Instant::now() + DESKTOP_TRANSITION_GRACE);
+            self.recorder_retry_at = None;
+        }
     }
 
     pub fn capture_jpeg(
@@ -276,17 +310,38 @@ impl CaptureCache {
             match self.capture_from_recorder(monitor_id, overlay_cursor, want_nv12) {
                 Ok(pixels) => return Ok(pixels),
                 Err(error) => {
-                    self.consecutive_recorder_failures =
-                        self.consecutive_recorder_failures.saturating_add(1);
-                    let backoff = recorder_backoff_duration(self.consecutive_recorder_failures);
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        failures = self.consecutive_recorder_failures,
-                        backoff_secs = backoff.as_secs(),
-                        "persistent screen capture unavailable; using fallback"
-                    );
-                    self.stop_recorder();
-                    self.recorder_retry_at = Some(Instant::now() + backoff);
+                    let now = Instant::now();
+                    let secure_now =
+                        crate::infrastructure::system::platform::secure_desktop_active()
+                            == Some(true);
+                    let transitioning = in_desktop_transition(self.desktop_transition_until, now);
+                    if secure_now {
+                        tracing::debug!(
+                            error = %format!("{error:#}"),
+                            "DXGI 采集因安全桌面切换中断，保持低延迟重试"
+                        );
+                        self.stop_recorder();
+                        self.recorder_retry_at = Some(now + SECURE_DESKTOP_RETRY_DELAY);
+                    } else if transitioning {
+                        tracing::debug!(
+                            error = %format!("{error:#}"),
+                            "DXGI 采集处于桌面切换宽限期，跳过长退避"
+                        );
+                        self.stop_recorder();
+                        self.recorder_retry_at = Some(now + TRANSITION_RETRY_DELAY);
+                    } else {
+                        self.consecutive_recorder_failures =
+                            self.consecutive_recorder_failures.saturating_add(1);
+                        let backoff = recorder_backoff_duration(self.consecutive_recorder_failures);
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            failures = self.consecutive_recorder_failures,
+                            backoff_secs = backoff.as_secs(),
+                            "persistent screen capture unavailable; using fallback"
+                        );
+                        self.stop_recorder();
+                        self.recorder_retry_at = Some(now + backoff);
+                    }
                 }
             }
         }
@@ -1211,5 +1266,23 @@ mod tests {
         assert_eq!(recorder_backoff_duration(2), Duration::from_secs(60));
         assert_eq!(recorder_backoff_duration(3), Duration::from_secs(300));
         assert_eq!(recorder_backoff_duration(10), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn desktop_transition_grace_window_expires_cleanly() {
+        let now = Instant::now();
+        assert!(!in_desktop_transition(None, now));
+        assert!(in_desktop_transition(
+            Some(now + DESKTOP_TRANSITION_GRACE),
+            now
+        ));
+        assert!(!in_desktop_transition(
+            Some(now + Duration::from_millis(10)),
+            now + Duration::from_millis(10)
+        ));
+        assert!(!in_desktop_transition(
+            Some(now - Duration::from_millis(1)),
+            now
+        ));
     }
 }

@@ -52,6 +52,19 @@ impl InputInjector {
         self.enabled = enabled;
     }
 
+    /// Windows 下若无需转发到提权助手，则 `SetCursorPos` 为微秒级非阻塞调用，
+    /// 可直接在异步任务上执行而无需 `block_in_place`。
+    pub fn is_direct_pointer(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.admin.is_none()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     pub fn pointer(&mut self, x: i32, y: i32) -> Result<()> {
         if !self.enabled {
             return Ok(());

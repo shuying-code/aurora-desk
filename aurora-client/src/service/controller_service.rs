@@ -23,12 +23,18 @@ use aurora_common::proto::{
     decode_host, derive_p2p_session_id, encode_control, image_chunks, normalize_code, now_ms,
     AssembledFrame, ClipboardImageAssembler, Codec, ControlMessage, FrameAssembler, FrameGate,
     HostInfo, HostMessage, KeyEvent, MessageWire, MouseButton, MouseEventKind, NoticeLevel,
-    ProtoError, QualityUpdate, SecureSession, FILE_DIGEST_PENDING, PROTOCOL_VERSION,
+    ProtoError, QualityUpdate, RelayServerMessage, SecureSession,
+    FILE_DIGEST_PENDING, MAX_WS_MESSAGE, PROTOCOL_VERSION,
 };
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
 
-use crate::infrastructure::network::session_transport::{connect_relay_with_preference, join_room, RelayWire};
+use crate::infrastructure::network::session_transport::{
+    connect_relay_with_preference, join_room, RelayWire, Ws,
+};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const COMMAND_QUEUE: usize = 64;
@@ -356,6 +362,7 @@ pub enum ControllerCommand {
 pub struct ControllerSession {
     pub commands: mpsc::Sender<ControllerCommand>,
     pub events: ControllerEvents,
+    native_cursor_active: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -411,12 +418,22 @@ impl ControllerSession {
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE);
         let (cursor_tx, cursor_rx) = crate::infrastructure::network::latest::channel();
         let (frame_tx, frame_rx) = mpsc::channel(FRAME_EVENT_QUEUE);
+        let native_cursor_active = Arc::new(AtomicBool::new(false));
+        let task_native_cursor = native_cursor_active.clone();
         let output = FrameOutput {
             tx: frame_tx,
             repaint: Arc::new(repaint),
         };
         let task = runtime.spawn(async move {
-            run_controller(config, cmd_rx, event_tx, cursor_tx, output).await;
+            run_controller(
+                config,
+                cmd_rx,
+                event_tx,
+                cursor_tx,
+                output,
+                task_native_cursor,
+            )
+            .await;
         });
         Self {
             commands: cmd_tx,
@@ -425,8 +442,13 @@ impl ControllerSession {
                 cursor: cursor_rx,
                 frames: frame_rx,
             },
+            native_cursor_active,
             task,
         }
+    }
+
+    pub fn set_native_cursor_active(&self, active: bool) {
+        self.native_cursor_active.store(active, Ordering::Relaxed);
     }
 
     pub fn try_command(&self, command: ControllerCommand) -> bool {
@@ -505,6 +527,7 @@ async fn run_controller(
     events: mpsc::Sender<ControllerEvent>,
     cursor_tx: crate::infrastructure::network::latest::Sender<CursorState>,
     frames: FrameOutput,
+    native_cursor_active: Arc<AtomicBool>,
 ) {
     let mut reconnect = ReconnectState::default();
     loop {
@@ -517,6 +540,7 @@ async fn run_controller(
             &events,
             &cursor_tx,
             &frames,
+            &native_cursor_active,
             &mut reconnect,
         )
         .await
@@ -598,6 +622,7 @@ async fn connect_once(
     events: &mpsc::Sender<ControllerEvent>,
     cursor_tx: &crate::infrastructure::network::latest::Sender<CursorState>,
     frames: &FrameOutput,
+    native_cursor_active: &Arc<AtomicBool>,
     reconnect: &mut ReconnectState,
 ) -> Result<(), Failure> {
     let code =
@@ -678,13 +703,26 @@ async fn connect_once(
         .await
         .map_err(|_| Failure::Stopped)?;
 
+    let link = ControllerLink::new(wire, session);
+    let writer_failed = link.writer_failed.clone();
     match connected_loop(
-        config, session, &mut wire, commands, events, cursor_tx, frames, p2p_server, &code, route,
-        endpoint, session_id, ffmpeg,
+        config,
+        link,
+        commands,
+        events,
+        cursor_tx,
+        frames,
+        native_cursor_active,
+        p2p_server,
+        &code,
+        route,
+        endpoint,
+        session_id,
+        ffmpeg,
     )
     .await
     {
-        Err(Failure::Network(reason)) if wire.connection_failed() => {
+        Err(Failure::Network(reason)) if writer_failed.load(Ordering::Acquire) => {
             Err(Failure::on_relay_loss(fallback, reason))
         }
         result => result,
@@ -995,14 +1033,306 @@ fn spawn_p2p_client(
     })
 }
 
+type WsSink = futures_util::stream::SplitSink<Ws, Message>;
+type WsStream = futures_util::stream::SplitStream<Ws>;
+
+const CONTROLLER_CONTROL_QUEUE: usize = 64;
+
+enum ControllerOutbound {
+    Control(ControlMessage),
+    MouseButtonAt {
+        monitor_id: u32,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        action: MouseEventKind,
+    },
+    FlushPointerThen(ControlMessage),
+    Raw(Message),
+}
+
+struct ControllerLink {
+    session: Arc<parking_lot::Mutex<SecureSession>>,
+    control_tx: mpsc::Sender<ControllerOutbound>,
+    pointer_tx: crate::infrastructure::network::latest::Sender<(u32, f64, f64)>,
+    incoming: WsStream,
+    writer_failed: Arc<AtomicBool>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+impl ControllerLink {
+    fn new(wire: RelayWire, session: SecureSession) -> Self {
+        let (sink, incoming) = wire.ws.split();
+        let session = Arc::new(parking_lot::Mutex::new(session));
+        let (control_tx, control_rx) = mpsc::channel(CONTROLLER_CONTROL_QUEUE);
+        let (pointer_tx, pointer_rx) = crate::infrastructure::network::latest::channel();
+        let writer_failed = Arc::new(AtomicBool::new(false));
+        let writer = spawn_controller_writer(
+            sink,
+            session.clone(),
+            control_rx,
+            pointer_rx,
+            writer_failed.clone(),
+        );
+        Self {
+            session,
+            control_tx,
+            pointer_tx,
+            incoming,
+            writer_failed,
+            writer,
+        }
+    }
+
+    fn connection_failed(&self) -> bool {
+        self.writer_failed.load(Ordering::Acquire)
+    }
+
+    async fn send_control(&self, message: ControlMessage) -> Result<()> {
+        self.control_tx
+            .send(ControllerOutbound::Control(message))
+            .await
+            .map_err(|_| anyhow!("中继写队列已关闭"))
+    }
+
+    async fn send_mouse_button_at(
+        &self,
+        monitor_id: u32,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        action: MouseEventKind,
+    ) -> Result<()> {
+        self.control_tx
+            .send(ControllerOutbound::MouseButtonAt {
+                monitor_id,
+                x,
+                y,
+                button,
+                action,
+            })
+            .await
+            .map_err(|_| anyhow!("中继写队列已关闭"))
+    }
+
+    async fn send_flush_pointer_then(&self, message: ControlMessage) -> Result<()> {
+        self.control_tx
+            .send(ControllerOutbound::FlushPointerThen(message))
+            .await
+            .map_err(|_| anyhow!("中继写队列已关闭"))
+    }
+
+    fn queue_pointer(&self, monitor_id: u32, x: f64, y: f64) -> Result<()> {
+        self.pointer_tx
+            .replace((monitor_id, x, y))
+            .map(|_| ())
+            .map_err(|_| anyhow!("中继指针写队列已关闭"))
+    }
+
+    async fn send_raw(&self, message: Message) -> Result<()> {
+        self.control_tx
+            .send(ControllerOutbound::Raw(message))
+            .await
+            .map_err(|_| anyhow!("中继写队列已关闭"))
+    }
+
+    async fn recv_payload(&mut self) -> Result<Vec<u8>> {
+        loop {
+            let message = self
+                .incoming
+                .next()
+                .await
+                .ok_or_else(|| {
+                    self.writer_failed.store(true, Ordering::Release);
+                    anyhow!("中继连接已关闭")
+                })?
+                .inspect_err(|_| {
+                    self.writer_failed.store(true, Ordering::Release);
+                })?;
+            match message {
+                Message::Text(text) => {
+                    let parsed: RelayServerMessage =
+                        serde_json::from_str(text.as_str()).map_err(|err| {
+                            anyhow!("中继消息格式错误: {err}")
+                        })?;
+                    match parsed {
+                        RelayServerMessage::Payload { data } => return Ok(data),
+                        RelayServerMessage::Error { error } => {
+                            bail!("中继拒绝: {error:?}");
+                        }
+                        RelayServerMessage::PeerLeft => {
+                            bail!("对端已离开房间");
+                        }
+                        RelayServerMessage::Pong => {}
+                        _ => {}
+                    }
+                }
+                Message::Binary(data) => {
+                    if data.len() > MAX_WS_MESSAGE {
+                        bail!("中继消息过大");
+                    }
+                    return Ok(data.to_vec());
+                }
+                Message::Ping(data) => {
+                    self.send_raw(Message::Pong(data)).await?;
+                }
+                Message::Pong(_) | Message::Frame(_) => {}
+                Message::Close(frame) => {
+                    self.writer_failed.store(true, Ordering::Release);
+                    let reason = frame
+                        .map(|f| f.reason.to_string())
+                        .unwrap_or_else(|| "对端关闭".into());
+                    bail!("中继连接关闭: {reason}");
+                }
+            }
+        }
+    }
+
+    fn open_host(&self, payload: &[u8], plain_video: bool) -> Result<HostMessage, ProtoError> {
+        let mut guard = self.session.lock();
+        open_host_payload(&mut guard, payload, plain_video)
+    }
+}
+
+impl Drop for ControllerLink {
+    fn drop(&mut self) {
+        self.writer.abort();
+    }
+}
+
+fn spawn_controller_writer(
+    mut sink: WsSink,
+    session: Arc<parking_lot::Mutex<SecureSession>>,
+    mut control_rx: mpsc::Receiver<ControllerOutbound>,
+    mut pointer_rx: crate::infrastructure::network::latest::Receiver<(u32, f64, f64)>,
+    writer_failed: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                outbound = control_rx.recv() => {
+                    let Some(outbound) = outbound else {
+                        return;
+                    };
+                    if feed_controller_outbound(&mut sink, &session, &mut pointer_rx, outbound)
+                        .await
+                        .is_err()
+                    {
+                        writer_failed.store(true, Ordering::Release);
+                        return;
+                    }
+                    for _ in 0..15 {
+                        match control_rx.try_recv() {
+                            Ok(next) => {
+                                if feed_controller_outbound(&mut sink, &session, &mut pointer_rx, next)
+                                    .await
+                                    .is_err()
+                                {
+                                    writer_failed.store(true, Ordering::Release);
+                                    return;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if sink.flush().await.is_err() {
+                        writer_failed.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+                pos = pointer_rx.recv() => {
+                    let Some((monitor_id, x, y)) = pos else {
+                        return;
+                    };
+                    if feed_control_msg(
+                        &mut sink,
+                        &session,
+                        &ControlMessage::PointerMove { monitor_id, x, y },
+                    )
+                    .await
+                    .is_err()
+                        || sink.flush().await.is_err()
+                    {
+                        writer_failed.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn feed_controller_outbound(
+    sink: &mut WsSink,
+    session: &parking_lot::Mutex<SecureSession>,
+    pointer_rx: &mut crate::infrastructure::network::latest::Receiver<(u32, f64, f64)>,
+    outbound: ControllerOutbound,
+) -> Result<()> {
+    match outbound {
+        ControllerOutbound::Control(message) => feed_control_msg(sink, session, &message).await,
+        ControllerOutbound::MouseButtonAt {
+            monitor_id,
+            x,
+            y,
+            button,
+            action,
+        } => {
+            // 点击携带最新权威坐标，丢弃先前尚未发出的过期移动。
+            while pointer_rx.try_recv().is_ok() {}
+            feed_control_msg(
+                sink,
+                session,
+                &ControlMessage::PointerMove { monitor_id, x, y },
+            )
+            .await?;
+            feed_control_msg(sink, session, &ControlMessage::MouseButton { button, action }).await
+        }
+        ControllerOutbound::FlushPointerThen(message) => {
+            if let Ok((monitor_id, x, y)) = pointer_rx.try_recv() {
+                feed_control_msg(
+                    sink,
+                    session,
+                    &ControlMessage::PointerMove { monitor_id, x, y },
+                )
+                .await?;
+            }
+            feed_control_msg(sink, session, &message).await
+        }
+        ControllerOutbound::Raw(message) => {
+            sink.feed(message).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn feed_control_msg(
+    sink: &mut WsSink,
+    session: &parking_lot::Mutex<SecureSession>,
+    message: &ControlMessage,
+) -> Result<()> {
+    let plain = encode_control(message)?;
+    // 在 await socket 之前释放锁，保证 Noise nonce 严格按实际发送顺序递增且不阻塞读解密。
+    let sealed = session.lock().seal(&plain)?;
+    if sealed.len() > MAX_WS_MESSAGE {
+        bail!("中继消息过大");
+    }
+    sink.feed(Message::Binary(Bytes::from(sealed))).await?;
+    Ok(())
+}
+
+fn cursor_meta_changed(prev: Option<(u32, bool, u64)>, next: CursorState) -> bool {
+    prev != Some((next.monitor_id, next.visible, next.hash))
+}
+
 async fn connected_loop(
     config: &ControllerConfig,
-    mut session: SecureSession,
-    wire: &mut RelayWire,
+    mut link: ControllerLink,
     commands: &mut mpsc::Receiver<ControllerCommand>,
     events: &mpsc::Sender<ControllerEvent>,
     cursor_tx: &crate::infrastructure::network::latest::Sender<CursorState>,
     frames: &FrameOutput,
+    native_cursor_active: &Arc<AtomicBool>,
     p2p_server: Option<SocketAddr>,
     code: &str,
     mut route: RelayChoice,
@@ -1044,22 +1374,18 @@ async fn connected_loop(
         target_fps: config.target_fps,
         monitor_id: None,
     };
-    send_control(&mut session, wire, &ControlMessage::SetQuality(initial))
+    link.send_control(ControlMessage::SetQuality(initial))
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
-    send_control(&mut session, wire, &ControlMessage::RequestKeyframe)
+    link.send_control(ControlMessage::RequestKeyframe)
         .await
         .map_err(|err| Failure::Network(err.to_string()))?;
     // 解码器可用时主动请求 H.264：即使握手回落到 JPEG，也能在会话内
     // 恢复硬件编码，避免 4K 原画长期走 JPEG 拥塞链路。
     if ffmpeg.is_some() {
-        send_control(
-            &mut session,
-            wire,
-            &ControlMessage::SetVideoCodec(Codec::H264),
-        )
-        .await
-        .map_err(|err| Failure::Network(err.to_string()))?;
+        link.send_control(ControlMessage::SetVideoCodec(Codec::H264))
+            .await
+            .map_err(|err| Failure::Network(err.to_string()))?;
     }
 
     let (decode_tx, decode_rx) = mpsc::channel(FRAME_DECODE_QUEUE);
@@ -1091,13 +1417,9 @@ async fn connected_loop(
         p2p.attempted = true;
         p2p.requested_at = Some(Instant::now());
         p2p.client_token = Some(client_token);
-        send_control(
-            &mut session,
-            wire,
-            &ControlMessage::P2pRequest { client_token },
-        )
-        .await
-        .map_err(|err| Failure::Network(err.to_string()))?;
+        link.send_control(ControlMessage::P2pRequest { client_token })
+            .await
+            .map_err(|err| Failure::Network(err.to_string()))?;
     }
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1111,6 +1433,7 @@ async fn connected_loop(
     let mut last_ping: Option<(u64, Instant)> = None;
     let mut last_p2p_ack: Option<Instant> = None;
     let mut last_inbound = Instant::now();
+    let mut last_cursor_meta: Option<(u32, bool, u64)> = None;
     let mut clipboard =
         ClipboardBridge::start(config.allow_clipboard || config.allow_clipboard_image);
     let mut clipboard_images = ClipboardImageAssembler::new();
@@ -1123,7 +1446,6 @@ async fn connected_loop(
     let mut last_file_progress: Option<Instant> = None;
     let mut file_tick = tokio::time::interval(TRANSFER_TICK_INTERVAL);
     file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut buffered_command = None;
     // 明文视频标记用于切换被控端载荷的线路标签解析。
     let plain_video = Arc::new(AtomicBool::new(false));
     // 一旦检测到补丁丢失便置位此标志；随后的扫描节拍会向被控端请求
@@ -1132,7 +1454,7 @@ async fn connected_loop(
     let mut last_resync_request: Option<Instant> = None;
 
     loop {
-        if wire.connection_failed() {
+        if link.connection_failed() {
             return Err(Failure::Network("中继连接已中断".into()));
         }
         tokio::select! {
@@ -1140,22 +1462,17 @@ async fn connected_loop(
             fallback = &mut fallback_rx, if fallback_pending => {
                 fallback_pending = false;
                 if fallback.is_ok() {
-                    send_control(&mut session, wire, &ControlMessage::SetVideoCodec(Codec::Jpeg))
+                    link.send_control(ControlMessage::SetVideoCodec(Codec::Jpeg))
                         .await.map_err(|error| Failure::Network(error.to_string()))?;
                 }
             }
-            command = async {
-                match buffered_command.take() {
-                    Some(command) => Some(command),
-                    None => commands.recv().await,
-                }
-            } => {
+            command = commands.recv() => {
                 let Some(command) = command else {
                     return Err(Failure::Stopped);
                 };
                 match command {
                     ControllerCommand::Stop => {
-                        let _ = send_control(&mut session, wire, &ControlMessage::Bye).await;
+                        let _ = link.send_control(ControlMessage::Bye).await;
                         let _ = aurora_common::proto::RelayClientMessage::Leave;
                         if let Some(task) = p2p.task.take() {
                             task.abort();
@@ -1163,62 +1480,48 @@ async fn connected_loop(
                         return Err(Failure::Stopped);
                     }
                     ControllerCommand::PointerMove { monitor_id, x, y } => {
-                        let mut message = ControlMessage::PointerMove { monitor_id, x, y };
-                        // 保持点击/按键/滚轮状态切换的顺序，同时合并突发移动事件。
-                        for _ in 0..commands.len() {
-                            match commands.try_recv() {
-                                Ok(ControllerCommand::PointerMove { monitor_id, x, y }) => {
-                                    message = ControlMessage::PointerMove { monitor_id, x, y };
-                                }
-                                Ok(command) => {
-                                    buffered_command = Some(command);
-                                    break;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        send_control(&mut session, wire, &message).await
+                        link.queue_pointer(monitor_id, x, y)
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::MouseButtonAt { monitor_id, x, y, button, action } => {
-                        send_control(&mut session, wire, &ControlMessage::PointerMove { monitor_id, x, y }).await
-                            .map_err(|err| Failure::Network(err.to_string()))?;
-                        send_control(&mut session, wire, &ControlMessage::MouseButton { button, action }).await
+                        link.send_mouse_button_at(monitor_id, x, y, button, action)
+                            .await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::MouseButton { button, action } => {
-                        let message = ControlMessage::MouseButton { button, action };
-                        send_control(&mut session, wire, &message).await
+                        link.send_control(ControlMessage::MouseButton { button, action })
+                            .await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::Wheel { horizontal, vertical } => {
-                        let message = ControlMessage::Wheel { horizontal, vertical };
-                        send_control(&mut session, wire, &message).await
+                        link.send_flush_pointer_then(ControlMessage::Wheel { horizontal, vertical })
+                            .await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::Key(key) => {
-                        send_control(&mut session, wire, &ControlMessage::Key(key)).await
+                        link.send_flush_pointer_then(ControlMessage::Key(key))
+                            .await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::SetQuality(update) => {
-                        send_control(&mut session, wire, &ControlMessage::SetQuality(update)).await
+                        link.send_control(ControlMessage::SetQuality(update))
+                            .await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::RequestKeyframe => {
-                        send_control(&mut session, wire, &ControlMessage::RequestKeyframe).await
+                        link.send_control(ControlMessage::RequestKeyframe)
+                            .await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::RequestCursorShape { hash } => {
-                        send_control(&mut session, wire, &ControlMessage::RequestCursorShape {
-                            hash,
-                        })
-                        .await
-                        .map_err(|err| Failure::Network(err.to_string()))?;
+                        link.send_control(ControlMessage::RequestCursorShape { hash })
+                            .await
+                            .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                     ControllerCommand::ClipboardText(text) => {
                         if text.len() <= aurora_common::proto::MAX_TEXT_CLIPBOARD {
-                            let message = ControlMessage::ClipboardText { text };
-                            send_control(&mut session, wire, &message).await
+                            link.send_control(ControlMessage::ClipboardText { text })
+                                .await
                                 .map_err(|err| Failure::Network(err.to_string()))?;
                         }
                     }
@@ -1246,7 +1549,7 @@ async fn connected_loop(
                                         size: offer.size,
                                         sha256: offer.sha256.unwrap_or(FILE_DIGEST_PENDING),
                                     };
-                                    send_control(&mut session, wire, &message)
+                                    link.send_control(message)
                                         .await
                                         .map_err(|err| Failure::Network(err.to_string()))?;
                                     let _ = events.try_send(ControllerEvent::FileProgress {
@@ -1281,12 +1584,9 @@ async fn connected_loop(
                             ));
                         } else if let Some(offer) = download_offers.remove(&transfer_id) {
                             if config.download_dir.is_none() {
-                                let _ = send_control(
-                                    &mut session,
-                                    wire,
-                                    &ControlMessage::FileCancel { transfer_id },
-                                )
-                                .await;
+                                let _ = link
+                                    .send_control(ControlMessage::FileCancel { transfer_id })
+                                    .await;
                                 let _ = events.try_send(ControllerEvent::Notice(
                                     NoticeLevel::Warning,
                                     "未配置下载目录，已拒绝文件".into(),
@@ -1301,13 +1601,9 @@ async fn connected_loop(
                                 dir,
                             ) {
                                 Ok(transfer) => {
-                                    send_control(
-                                        &mut session,
-                                        wire,
-                                        &ControlMessage::FileAccept { transfer_id },
-                                    )
-                                    .await
-                                    .map_err(|err| Failure::Network(err.to_string()))?;
+                                    link.send_control(ControlMessage::FileAccept { transfer_id })
+                                        .await
+                                        .map_err(|err| Failure::Network(err.to_string()))?;
                                     incoming_download = Some(transfer);
                                     let _ = events.try_send(ControllerEvent::FileProgress {
                                         transfer_id,
@@ -1318,12 +1614,9 @@ async fn connected_loop(
                                     });
                                 }
                                 Err(err) => {
-                                    let _ = send_control(
-                                        &mut session,
-                                        wire,
-                                        &ControlMessage::FileCancel { transfer_id },
-                                    )
-                                    .await;
+                                    let _ = link
+                                        .send_control(ControlMessage::FileCancel { transfer_id })
+                                        .await;
                                     let _ = events.try_send(ControllerEvent::FileFailed {
                                         transfer_id,
                                         direction: FileDirection::Download,
@@ -1345,12 +1638,9 @@ async fn connected_loop(
                             let transfer = incoming_download.take().expect("checked above");
                             let name = transfer.name().to_string();
                             transfer.cancel();
-                            let _ = send_control(
-                                &mut session,
-                                wire,
-                                &ControlMessage::FileCancel { transfer_id },
-                            )
-                            .await;
+                            let _ = link
+                                .send_control(ControlMessage::FileCancel { transfer_id })
+                                .await;
                             let _ = events.try_send(ControllerEvent::FileFailed {
                                 transfer_id,
                                 direction: FileDirection::Download,
@@ -1363,12 +1653,9 @@ async fn connected_loop(
                             if file.offer().transfer_id == transfer_id {
                                 let name = file.offer().name.clone();
                                 pending_upload = None;
-                                let _ = send_control(
-                                    &mut session,
-                                    wire,
-                                    &ControlMessage::FileCancel { transfer_id },
-                                )
-                                .await;
+                                let _ = link
+                                    .send_control(ControlMessage::FileCancel { transfer_id })
+                                    .await;
                                 let _ = events.try_send(ControllerEvent::FileFailed {
                                     transfer_id,
                                     direction: FileDirection::Upload,
@@ -1385,12 +1672,9 @@ async fn connected_loop(
                         {
                             let file = active_upload.take().expect("checked above");
                             let name = file.offer().name.clone();
-                            let _ = send_control(
-                                &mut session,
-                                wire,
-                                &ControlMessage::FileCancel { transfer_id },
-                            )
-                            .await;
+                            let _ = link
+                                .send_control(ControlMessage::FileCancel { transfer_id })
+                                .await;
                             let _ = events.try_send(ControllerEvent::FileFailed {
                                 transfer_id,
                                 direction: FileDirection::Upload,
@@ -1413,27 +1697,25 @@ async fn connected_loop(
                             }
                         }
                         if !handled {
-                            let _ = send_control(
-                                &mut session,
-                                wire,
-                                &ControlMessage::FileCancel { transfer_id },
-                            )
-                            .await;
+                            let _ = link
+                                .send_control(ControlMessage::FileCancel { transfer_id })
+                                .await;
                         }
                     }
                     ControllerCommand::Ping => {
                         ping_seq += 1;
                         last_ping = Some((ping_seq, Instant::now()));
-                        let message = ControlMessage::Ping { sequence: ping_seq };
-                        send_control(&mut session, wire, &message).await
+                        link.send_control(ControlMessage::Ping { sequence: ping_seq })
+                            .await
                             .map_err(|err| Failure::Network(err.to_string()))?;
                     }
                 }
             }
-            payload = wire.recv_payload() => {
+            payload = link.recv_payload() => {
                 let payload = payload.map_err(|err| Failure::Network(err.to_string()))?;
                 last_inbound = Instant::now();
-                let message = open_host_payload(&mut session, &payload, plain_video.load(Ordering::Relaxed))
+                let message = link
+                    .open_host(&payload, plain_video.load(Ordering::Relaxed))
                     .map_err(|err| Failure::Network(format!("被控端消息无效: {err}")))?;
                 match message {
                     HostMessage::PlainVideoEnabled => {
@@ -1466,15 +1748,17 @@ async fn connected_loop(
                         visible,
                         hash,
                     } => {
-                        if cursor_tx
-                            .replace(CursorState {
-                                monitor_id,
-                                x,
-                                y,
-                                visible,
-                                hash,
-                            })
-                            .is_ok()
+                        let cursor = CursorState {
+                            monitor_id,
+                            x,
+                            y,
+                            visible,
+                            hash,
+                        };
+                        let meta_changed = cursor_meta_changed(last_cursor_meta, cursor);
+                        last_cursor_meta = Some((monitor_id, visible, hash));
+                        if cursor_tx.replace(cursor).is_ok()
+                            && (meta_changed || !native_cursor_active.load(Ordering::Relaxed))
                         {
                             (frames.repaint)();
                         }
@@ -1670,12 +1954,9 @@ async fn connected_loop(
                             sha256: (sha256 != FILE_DIGEST_PENDING).then_some(sha256),
                         });
                         if config.download_dir.is_none() {
-                            let _ = send_control(
-                                &mut session,
-                                wire,
-                                &ControlMessage::FileCancel { transfer_id },
-                            )
-                            .await;
+                            let _ = link
+                                .send_control(ControlMessage::FileCancel { transfer_id })
+                                .await;
                             let _ = events.try_send(ControllerEvent::Notice(
                                 NoticeLevel::Info,
                                 format!("收到文件提议 {name}，但未配置下载目录"),
@@ -1734,12 +2015,9 @@ async fn connected_loop(
                                         .map(|transfer| transfer.name().to_string())
                                         .unwrap_or_else(|| "文件".into());
                                     incoming_download = None;
-                                    let _ = send_control(
-                                        &mut session,
-                                        wire,
-                                        &ControlMessage::FileCancel { transfer_id },
-                                    )
-                                    .await;
+                                    let _ = link
+                                        .send_control(ControlMessage::FileCancel { transfer_id })
+                                        .await;
                                     let _ = events.try_send(ControllerEvent::FileFailed {
                                         transfer_id,
                                         direction: FileDirection::Download,
@@ -1818,12 +2096,9 @@ async fn connected_loop(
                                     .map(|transfer| transfer.name().to_string())
                                     .unwrap_or_else(|| "文件".into());
                                 incoming_download = None;
-                                let _ = send_control(
-                                    &mut session,
-                                    wire,
-                                    &ControlMessage::FileCancel { transfer_id },
-                                )
-                                .await;
+                                let _ = link
+                                    .send_control(ControlMessage::FileCancel { transfer_id })
+                                    .await;
                                 let _ = events.try_send(ControllerEvent::FileFailed {
                                     transfer_id,
                                     direction: FileDirection::Download,
@@ -1947,12 +2222,9 @@ async fn connected_loop(
                                     .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
                                 {
                                     last_p2p_ack = Some(Instant::now());
-                                    let _ = send_control(
-                                        &mut session,
-                                        wire,
-                                        &ControlMessage::P2pAck { generation, seq },
-                                    )
-                                    .await;
+                                    let _ = link
+                                        .send_control(ControlMessage::P2pAck { generation, seq })
+                                        .await;
                                 }
                             }
                             if gate.take_missed() {
@@ -1961,7 +2233,11 @@ async fn connected_loop(
                         }
                     }
                     Some(P2pClientEvent::Cursor(cursor)) => {
-                        if cursor_tx.replace(cursor).is_ok() {
+                        let meta_changed = cursor_meta_changed(last_cursor_meta, cursor);
+                        last_cursor_meta = Some((cursor.monitor_id, cursor.visible, cursor.hash));
+                        if cursor_tx.replace(cursor).is_ok()
+                            && (meta_changed || !native_cursor_active.load(Ordering::Relaxed))
+                        {
                             (frames.repaint)();
                         }
                     }
@@ -1976,12 +2252,9 @@ async fn connected_loop(
                     Some(P2pClientEvent::Heartbeat { generation, seq }) => {
                         if p2p.active && generation >= p2p.generation {
                             p2p.last_activity = Instant::now();
-                            let _ = send_control(
-                                &mut session,
-                                wire,
-                                &ControlMessage::P2pAck { generation, seq },
-                            )
-                            .await;
+                            let _ = link
+                                .send_control(ControlMessage::P2pAck { generation, seq })
+                                .await;
                         }
                     }
                     Some(P2pClientEvent::Stats(stats)) => {
@@ -2054,8 +2327,8 @@ async fn connected_loop(
                 }
                 ping_seq += 1;
                 last_ping = Some((ping_seq, Instant::now()));
-                let message = ControlMessage::Ping { sequence: ping_seq };
-                send_control(&mut session, wire, &message).await
+                link.send_control(ControlMessage::Ping { sequence: ping_seq })
+                    .await
                     .map_err(|err| Failure::Network(err.to_string()))?;
             }
             _ = sweep.tick() => {
@@ -2074,7 +2347,7 @@ async fn connected_loop(
                 {
                     resync_due = false;
                     last_resync_request = Some(Instant::now());
-                    send_control(&mut session, wire, &ControlMessage::RequestKeyframe)
+                    link.send_control(ControlMessage::RequestKeyframe)
                         .await
                         .map_err(|err| Failure::Network(err.to_string()))?;
                 }
@@ -2083,12 +2356,9 @@ async fn connected_loop(
                         let transfer_id = file.offer().transfer_id;
                         let name = file.offer().name.clone();
                         pending_upload = None;
-                        let _ = send_control(
-                            &mut session,
-                            wire,
-                            &ControlMessage::FileCancel { transfer_id },
-                        )
-                        .await;
+                        let _ = link
+                            .send_control(ControlMessage::FileCancel { transfer_id })
+                            .await;
                         let _ = events.try_send(ControllerEvent::FileFailed {
                             transfer_id,
                             direction: FileDirection::Upload,
@@ -2126,8 +2396,7 @@ async fn connected_loop(
             _ = transport_tick.tick() => {
                 let _ = events.try_send(ControllerEvent::Transport(p2p.transport_stats()));
             }
-            _ = file_tick.tick(), if active_upload.is_some() && buffered_command.is_none()
-                && commands.is_empty() => {
+            _ = file_tick.tick(), if active_upload.is_some() && commands.is_empty() => {
                 let mut file = active_upload.take().expect("guard checked");
                 let offer = file.offer().clone();
                 let mut finished = false;
@@ -2136,16 +2405,13 @@ async fn connected_loop(
                     match file.next_chunk() {
                         Ok(Some((offset, data))) => {
                             let transferred = offset.saturating_add(data.len() as u64);
-                            if let Err(err) = send_control(
-                                &mut session,
-                                wire,
-                                &ControlMessage::FileChunk {
+                            if let Err(err) = link
+                                .send_control(ControlMessage::FileChunk {
                                     transfer_id: offer.transfer_id,
                                     offset,
                                     data,
-                                },
-                            )
-                            .await
+                                })
+                                .await
                             {
                                 failed = Some(err.to_string());
                                 break;
@@ -2169,27 +2435,21 @@ async fn connected_loop(
                                 failed = Some("文件摘要未能生成".into());
                                 break;
                             };
-                            if let Err(err) = send_control(
-                                &mut session,
-                                wire,
-                                &ControlMessage::FileDigest {
+                            if let Err(err) = link
+                                .send_control(ControlMessage::FileDigest {
                                     transfer_id: offer.transfer_id,
                                     sha256: digest,
-                                },
-                            )
-                            .await
+                                })
+                                .await
                             {
                                 failed = Some(err.to_string());
                                 break;
                             }
-                            match send_control(
-                                &mut session,
-                                wire,
-                                &ControlMessage::FileComplete {
+                            match link
+                                .send_control(ControlMessage::FileComplete {
                                     transfer_id: offer.transfer_id,
-                                },
-                            )
-                            .await
+                                })
+                                .await
                             {
                                 Ok(()) => {
                                     let mut completed_offer = offer.clone();
@@ -2209,14 +2469,11 @@ async fn connected_loop(
                     }
                 }
                 if let Some(error) = failed {
-                    let _ = send_control(
-                        &mut session,
-                        wire,
-                        &ControlMessage::FileCancel {
+                    let _ = link
+                        .send_control(ControlMessage::FileCancel {
                             transfer_id: offer.transfer_id,
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                     let _ = events.try_send(ControllerEvent::FileFailed {
                         transfer_id: offer.transfer_id,
                         direction: FileDirection::Upload,
@@ -2231,8 +2488,8 @@ async fn connected_loop(
                 match clipboard_event {
                     Some(ClipboardEvent::Text(text)) => {
                         if config.allow_clipboard {
-                            let message = ControlMessage::ClipboardText { text };
-                            send_control(&mut session, wire, &message).await
+                            link.send_control(ControlMessage::ClipboardText { text })
+                                .await
                                 .map_err(|err| Failure::Network(err.to_string()))?;
                         }
                     }
@@ -2242,18 +2499,15 @@ async fn connected_loop(
                                 Ok(chunks) => {
                                     let total_len = image.png.len() as u32;
                                     for (offset, data) in chunks {
-                                        let message = ControlMessage::ClipboardImage {
+                                        link.send_control(ControlMessage::ClipboardImage {
                                             width: image.width,
                                             height: image.height,
                                             total_len,
                                             offset,
                                             data,
-                                        };
-                                        send_control(&mut session, wire, &message)
-                                            .await
-                                            .map_err(|err| {
-                                                Failure::Network(err.to_string())
-                                            })?;
+                                        })
+                                        .await
+                                        .map_err(|err| Failure::Network(err.to_string()))?;
                                     }
                                     log::info!(
                                         "clipboard image sent: {}x{}",
@@ -2345,6 +2599,7 @@ async fn decode_job(
     job: FrameDecodeJob,
     session_id: u64,
     events: &mpsc::Sender<ControllerEvent>,
+    output_lagged: &AtomicBool,
     decoder: &Arc<std::sync::Mutex<NativeDecoder>>,
 ) -> DecodeOutcome {
     let decoder = decoder.clone();
@@ -2357,6 +2612,11 @@ async fn decode_job(
     .await
     {
         Ok(Ok(frame)) => DecodeOutcome::Frame(frame),
+        Ok(Err(error)) if error == "等待 H.264 关键帧" => {
+            // 仅断帧等待下一个 IDR 时静默触发重同步，不弹警告干扰用户。
+            output_lagged.store(true, Ordering::Relaxed);
+            DecodeOutcome::Skipped
+        }
         Ok(Err(error)) => {
             let _ = events.try_send(ControllerEvent::FrameDecodeFailed(format!(
                 "画面解码失败，正在重建关键帧: {error}"
@@ -2417,7 +2677,7 @@ async fn run_frame_decoder(
         let Some(job) = pending.pop_front() else {
             continue;
         };
-        match decode_job(job, session_id, &events, &decoder).await {
+        match decode_job(job, session_id, &events, &output_lagged, &decoder).await {
             DecodeOutcome::Frame(frame) => {
                 if !show_frame(&frames, frame, &output_lagged) {
                     return;
@@ -2474,9 +2734,11 @@ impl NativeDecoder {
                     .last_h264_seq
                     .is_some_and(|prev| frame.seq != prev.saturating_add(1));
                 if !frame.keyframe && (!decoder_ready || seq_gap) {
-                    // 未初始化、分辨率变化或断帧后收到 P 帧：丢弃旧状态并请求 IDR 关键帧，
-                    // 不消耗 JPEG 回退通道，也不触发 10 秒冷却。
-                    self.h264.take();
+                    // 分辨率未变仅发生断帧时保留已预热的 H.264 解码进程，等待下一个 IDR
+                    // 即可毫秒级恢复（编码端带 dump_extra=freq=keyframe），避免杀进程重启卡顿。
+                    if !decoder_ready {
+                        self.h264.take();
+                    }
                     self.last_h264_seq = None;
                     return Err("等待 H.264 关键帧".into());
                 }
@@ -2927,5 +3189,45 @@ mod tests {
         assert!(decoder.last_h264_seq.is_none());
         assert!(decoder.fallback.is_some());
         assert!(decoder.h264_retry_at.is_none());
+    }
+
+    #[test]
+    fn cursor_meta_change_ignores_pure_position_updates() {
+        let base = CursorState {
+            monitor_id: 1,
+            x: 100,
+            y: 200,
+            visible: true,
+            hash: 99,
+        };
+        assert!(cursor_meta_changed(None, base));
+        let prev = Some((base.monitor_id, base.visible, base.hash));
+        let moved = CursorState {
+            x: 500,
+            y: 600,
+            ..base
+        };
+        assert!(!cursor_meta_changed(prev, moved));
+        assert!(cursor_meta_changed(
+            prev,
+            CursorState {
+                hash: 100,
+                ..moved
+            }
+        ));
+        assert!(cursor_meta_changed(
+            prev,
+            CursorState {
+                visible: false,
+                ..moved
+            }
+        ));
+        assert!(cursor_meta_changed(
+            prev,
+            CursorState {
+                monitor_id: 2,
+                ..moved
+            }
+        ));
     }
 }

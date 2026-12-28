@@ -10,11 +10,11 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -60,6 +60,29 @@ use windows::{
 
 const ACQUIRE_TIMEOUT_MS: u32 = 50;
 const BACKPRESSURE_WAIT: Duration = Duration::from_millis(20);
+const DEFAULT_MIN_INTERVAL_US: u64 = 16_666;
+const MIN_INTERVAL_FLOOR_US: u64 = 8_000;
+const MIN_INTERVAL_CEIL_US: u64 = 100_000;
+const MAX_UNREAD_OVERWRITES: u32 = 2;
+const DUPLICATE_OUTPUT_RETRY_LIMIT: u32 = 3;
+const DUPLICATE_OUTPUT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const HRESULT_E_ACCESSDENIED: u32 = 0x8007_0005;
+const HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: u32 = 0x887A_0022;
+const HRESULT_DXGI_ERROR_ACCESS_LOST: u32 = 0x887A_0026;
+
+fn clamp_min_interval_us(interval: Duration) -> u64 {
+    (interval.as_micros().min(u128::from(u64::MAX)) as u64)
+        .clamp(MIN_INTERVAL_FLOOR_US, MIN_INTERVAL_CEIL_US)
+}
+
+fn is_transient_duplicate_output_error(hresult: u32) -> bool {
+    matches!(
+        hresult,
+        HRESULT_E_ACCESSDENIED
+            | HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            | HRESULT_DXGI_ERROR_ACCESS_LOST
+    )
+}
 
 pub(crate) enum DxgiFrame {
     Rgba(Arc<RgbaImage>),
@@ -84,6 +107,8 @@ struct SharedSlot {
     closed: AtomicBool,
     failure: Mutex<Option<DxgiFailure>>,
     stop: AtomicBool,
+    min_interval_us: AtomicU64,
+    unread_overwrites: AtomicU32,
 }
 
 impl SharedSlot {
@@ -96,7 +121,22 @@ impl SharedSlot {
             closed: AtomicBool::new(false),
             failure: Mutex::new(None),
             stop: AtomicBool::new(false),
+            min_interval_us: AtomicU64::new(DEFAULT_MIN_INTERVAL_US),
+            unread_overwrites: AtomicU32::new(0),
         }
+    }
+
+    fn set_min_interval(&self, interval: Duration) {
+        self.min_interval_us
+            .store(clamp_min_interval_us(interval), Ordering::Release);
+    }
+
+    fn min_interval(&self) -> Duration {
+        Duration::from_micros(
+            self.min_interval_us
+                .load(Ordering::Acquire)
+                .clamp(MIN_INTERVAL_FLOOR_US, MIN_INTERVAL_CEIL_US),
+        )
     }
 
     fn record_failure(&self, failure: DxgiFailure, notify: Option<&Arc<tokio::sync::Notify>>) {
@@ -109,11 +149,33 @@ impl SharedSlot {
     }
 
     fn publish_frame(&self, frame: DxgiFrame, notify: Option<&Arc<tokio::sync::Notify>>) {
-        *self.frame.lock() = Some(frame);
+        let replaced = {
+            let mut guard = self.frame.lock();
+            guard.replace(frame).is_some()
+        };
+        if replaced {
+            self.unread_overwrites.fetch_add(1, Ordering::AcqRel);
+        }
         self.has_pending.store(true, Ordering::Release);
         if let Some(notify) = notify {
             notify.notify_one();
         }
+    }
+
+    fn take_latest(&self) -> Option<DxgiFrame> {
+        let frame = self.frame.lock().take();
+        if frame.is_some() {
+            self.unread_overwrites.store(0, Ordering::Release);
+            self.has_pending.store(false, Ordering::Release);
+            self.consumed.notify_one();
+        }
+        frame
+    }
+
+    #[cfg(test)]
+    fn needs_backpressure(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+            && self.unread_overwrites.load(Ordering::Acquire) >= MAX_UNREAD_OVERWRITES
     }
 }
 
@@ -441,16 +503,17 @@ impl DxgiMonitorRecorder {
         self.shared.has_pending.load(Ordering::Acquire)
     }
 
+    pub(crate) fn set_min_interval(&self, interval: Duration) {
+        self.shared.set_min_interval(interval);
+    }
+
     pub(crate) fn try_take_latest(
         &mut self,
         prefer_nv12: bool,
     ) -> std::result::Result<Option<DxgiFrame>, DxgiFailure> {
         self.shared.prefer_nv12.store(prefer_nv12, Ordering::Release);
 
-        let frame = self.shared.frame.lock().take();
-        if let Some(frame) = frame {
-            self.shared.has_pending.store(false, Ordering::Release);
-            self.shared.consumed.notify_one();
+        if let Some(frame) = self.shared.take_latest() {
             return Ok(Some(frame));
         }
 
@@ -496,12 +559,29 @@ fn capture_thread(
     let mut rgba_staging: Option<RgbaStaging> = None;
     let mut nv12_converter: Option<Nv12GpuConverter> = None;
     let mut nv12_supported = is_identity_rotation(rotation);
+    let mut last_publish_at: Option<Instant> = None;
 
     while !shared.stop.load(Ordering::Acquire) {
-        // 背压：等待上一帧被消费者取走，防止静止或慢消费时无节制堆积 GPU 拷贝命令。
+        // 先按最小帧间隔等待，再调用 AcquireNextFrame，让 DWM 自动合并高频中间帧；
+        // 桌面静止超过间隔后有动作时 remaining 为 0，立即抓帧。
+        if let Some(last) = last_publish_at {
+            let remaining = shared.min_interval().saturating_sub(last.elapsed());
+            if !remaining.is_zero() {
+                let mut guard = shared.frame.lock();
+                shared.consumed.wait_for(&mut guard, remaining);
+            }
+        }
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        // 允许覆写陈旧未读帧，仅在连续覆写达到上限时背压等待消费者，
+        // 既确保慢消费端拿到最新画面，又防止彻底卡死时无限提交 GPU 拷贝。
         {
             let mut guard = shared.frame.lock();
-            while guard.is_some() && !shared.stop.load(Ordering::Acquire) {
+            while guard.is_some()
+                && shared.unread_overwrites.load(Ordering::Acquire) >= MAX_UNREAD_OVERWRITES
+                && !shared.stop.load(Ordering::Acquire)
+            {
                 shared.consumed.wait_for(&mut guard, BACKPRESSURE_WAIT);
             }
         }
@@ -624,6 +704,7 @@ fn capture_thread(
                             },
                             frame_notify.as_ref(),
                         );
+                        last_publish_at = Some(Instant::now());
                         continue;
                     }
                     Err(error) => {
@@ -659,6 +740,7 @@ fn capture_thread(
                                     DxgiFrame::Rgba(Arc::new(image)),
                                     frame_notify.as_ref(),
                                 );
+                                last_publish_at = Some(Instant::now());
                             }
                             Err(rgba_err) => {
                                 let message = format_device_error_anyhow(
@@ -738,6 +820,7 @@ fn capture_thread(
             Ok(image) => {
                 let image = apply_rotation(image, rotation);
                 shared.publish_frame(DxgiFrame::Rgba(Arc::new(image)), frame_notify.as_ref());
+                last_publish_at = Some(Instant::now());
             }
             Err(error) => {
                 let message =
@@ -764,13 +847,35 @@ fn init_dxgi_on_thread(
         .ok_or_else(|| anyhow!("未找到显示器 {monitor_id} 对应的 DXGI 输出"))?;
     let (device, context) =
         create_d3d_device_for_adapter(&adapter).context("创建 D3D11 采集设备失败")?;
-    let duplication = unsafe {
-        output1
-            .DuplicateOutput(&device)
-            .context("创建 DXGI Desktop Duplication 失败")?
-    };
-    let rotation = unsafe { duplication.GetDesc() }.Rotation;
-    Ok((device, context, duplication, rotation))
+    let mut last_err = None;
+    for attempt in 0..=DUPLICATE_OUTPUT_RETRY_LIMIT {
+        match unsafe { output1.DuplicateOutput(&device) } {
+            Ok(duplication) => {
+                let rotation = unsafe { duplication.GetDesc() }.Rotation;
+                return Ok((device, context, duplication, rotation));
+            }
+            Err(err) => {
+                let code = err.code().0 as u32;
+                let secure_now =
+                    crate::infrastructure::system::platform::secure_desktop_active() == Some(true);
+                let should_retry = attempt < DUPLICATE_OUTPUT_RETRY_LIMIT
+                    && !secure_now
+                    && is_transient_duplicate_output_error(code);
+                last_err = Some(err);
+                if !should_retry {
+                    break;
+                }
+                tracing::debug!(
+                    attempt = attempt + 1,
+                    hresult = format_args!("0x{code:08X}"),
+                    "DuplicateOutput 遇到桌面切换瞬态错误，短暂等待后重试"
+                );
+                thread::sleep(DUPLICATE_OUTPUT_RETRY_DELAY);
+            }
+        }
+    }
+    Err(last_err.expect("at least one DuplicateOutput attempt"))
+        .context("创建 DXGI Desktop Duplication 失败")
 }
 
 fn copy_texture_to_rgba_via_staging(
@@ -1028,4 +1133,65 @@ fn find_hmonitor(monitor_id: u32) -> Option<HMONITOR> {
     monitors
         .into_iter()
         .find(|h_monitor| (h_monitor.0 as u32) == monitor_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_rgba_frame(tag: u8) -> DxgiFrame {
+        DxgiFrame::Rgba(Arc::new(RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([tag, tag, tag, 255]),
+        )))
+    }
+
+    #[test]
+    fn shared_slot_clamps_min_interval_and_tracks_unread_overwrites() {
+        let slot = SharedSlot::new(false);
+        assert_eq!(slot.min_interval(), Duration::from_micros(DEFAULT_MIN_INTERVAL_US));
+
+        slot.set_min_interval(Duration::from_millis(1));
+        assert_eq!(slot.min_interval(), Duration::from_micros(MIN_INTERVAL_FLOOR_US));
+        slot.set_min_interval(Duration::from_secs(1));
+        assert_eq!(slot.min_interval(), Duration::from_micros(MIN_INTERVAL_CEIL_US));
+        slot.set_min_interval(Duration::from_millis(33));
+        assert_eq!(slot.min_interval(), Duration::from_millis(33));
+
+        assert!(!slot.needs_backpressure());
+        slot.publish_frame(test_rgba_frame(1), None);
+        assert!(slot.has_pending.load(Ordering::Acquire));
+        assert_eq!(slot.unread_overwrites.load(Ordering::Acquire), 0);
+        assert!(!slot.needs_backpressure());
+
+        slot.publish_frame(test_rgba_frame(2), None);
+        assert_eq!(slot.unread_overwrites.load(Ordering::Acquire), 1);
+        assert!(!slot.needs_backpressure());
+
+        slot.publish_frame(test_rgba_frame(3), None);
+        assert_eq!(slot.unread_overwrites.load(Ordering::Acquire), 2);
+        assert!(slot.needs_backpressure());
+
+        let latest = slot.take_latest().expect("latest frame must exist");
+        match latest {
+            DxgiFrame::Rgba(img) => assert_eq!(img.get_pixel(0, 0).0[0], 3),
+            DxgiFrame::Nv12 { .. } => panic!("expected RGBA frame"),
+        }
+        assert_eq!(slot.unread_overwrites.load(Ordering::Acquire), 0);
+        assert!(!slot.has_pending.load(Ordering::Acquire));
+        assert!(!slot.needs_backpressure());
+    }
+
+    #[test]
+    fn transient_duplicate_output_error_matches_desktop_transition_codes() {
+        assert!(is_transient_duplicate_output_error(HRESULT_E_ACCESSDENIED));
+        assert!(is_transient_duplicate_output_error(
+            HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        ));
+        assert!(is_transient_duplicate_output_error(
+            HRESULT_DXGI_ERROR_ACCESS_LOST
+        ));
+        assert!(!is_transient_duplicate_output_error(0x8007_000E));
+    }
 }

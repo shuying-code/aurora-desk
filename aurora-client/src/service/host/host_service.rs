@@ -5,7 +5,7 @@
 pub use crate::config::host_config::{derive_p2p_endpoint, HostConfig, HostStatus};
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -725,6 +725,7 @@ struct P2pSender {
 /// 单个完整的视频帧及其在途采集许可。
 struct FrameBatch {
     messages: Vec<HostMessage>,
+    force_sealed: bool,
     permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -802,7 +803,11 @@ fn spawn_p2p_host(
                             .await;
                         return;
                     };
-                    let FrameBatch { messages, permit } = batch;
+                    let FrameBatch {
+                        messages,
+                        force_sealed: _,
+                        permit,
+                    } = batch;
                     let _permit = permit;
                     let started = Instant::now();
                     for message in messages {
@@ -956,6 +961,10 @@ async fn stream_loop(
         u64,
         crate::infrastructure::system::host_cursor::CursorShapeData,
     >::new()));
+    let rendering_shapes: Arc<parking_lot::Mutex<HashSet<u64>>> =
+        Arc::new(parking_lot::Mutex::new(HashSet::new()));
+    let mut adaptive =
+        crate::service::host::adaptive_video_service::AdaptiveVideo::new(Instant::now());
     let capture_initial = state.target.monitor.id;
     let (pending_tx, pending_rx) = mpsc::channel::<PendingEncode>(1);
     let delivery_gate = Arc::new(Semaphore::new(VIDEO_QUEUE_DEPTH));
@@ -1264,8 +1273,40 @@ async fn stream_loop(
                         height,
                         jpeg,
                     } => {
+                        let mut latest_frame = (timestamp_ms, width, height, jpeg);
+                        let mut deferred_error: Option<String> = None;
+                        if let Some(receiver) = secure_events.as_mut() {
+                            while let Ok(next) = receiver.try_recv() {
+                                match next {
+                                    SecureEvent::Frame {
+                                        timestamp_ms,
+                                        width,
+                                        height,
+                                        jpeg,
+                                    } => {
+                                        latest_frame = (timestamp_ms, width, height, jpeg);
+                                    }
+                                    SecureEvent::Cursor { x, y, visible } => {
+                                        if cursor_meta_active {
+                                            let _ = link.queue_cursor(vec![HostMessage::CursorPos {
+                                                monitor_id: state.secure_target.monitor.id,
+                                                x,
+                                                y,
+                                                visible,
+                                                hash: 0,
+                                            }]);
+                                        }
+                                    }
+                                    SecureEvent::Error(error) => {
+                                        deferred_error = Some(error);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         last_secure_frame = Some(Instant::now());
-                        seq = seq.wrapping_add(1);
+                        let (timestamp_ms, width, height, jpeg) = latest_frame;
+                        let next_seq = seq.wrapping_add(1);
                         let frame = CapturedFrame {
                             monitor_id: state.secure_target.monitor.id,
                             timestamp_ms,
@@ -1281,7 +1322,26 @@ async fn stream_loop(
                             sensitive: true,
                             is_keyframe: true,
                         };
-                        let _ = send_frame(link, &force_tx, &mut p2p, seq, frame, plain_video).await?;
+                        let replaced =
+                            send_frame(link, &force_tx, &mut p2p, next_seq, frame, plain_video)
+                                .await?;
+                        if !replaced {
+                            seq = next_seq;
+                        }
+                        if let Some(error) = deferred_error {
+                            warn!(%error, "Windows 安全桌面画面通道失败");
+                            secure_events = None;
+                            secure_bridge = None;
+                            last_secure_frame = None;
+                            secure_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                            let _ = link
+                                .send_host(HostMessage::SecureDesktop {
+                                    active: true,
+                                    interactive: false,
+                                    reason: format!("安全桌面画面通道失败：{error}"),
+                                })
+                                .await;
+                        }
                     }
                     SecureEvent::Cursor { x, y, visible } => {
                         if cursor_meta_active {
@@ -1319,6 +1379,9 @@ async fn stream_loop(
                         }
                         let frame_rect = frame.rect;
                         let frame_is_full_keyframe = frame.rect.is_none() && frame.is_keyframe;
+                        let capture_ms = frame.capture_ms;
+                        let encode_ms = frame.encode_ms;
+                        let produce_probe = frame.produce_probe;
                         if let Some(recorder) = recorder.as_mut() {
                             recorder.push(
                                 frame.codec,
@@ -1329,11 +1392,13 @@ async fn stream_loop(
                                 frame.timestamp_ms,
                             );
                         }
-                        seq = seq.wrapping_add(1);
+                        let next_seq = seq.wrapping_add(1);
                         let replaced =
-                            send_frame(link, &force_tx, &mut p2p, seq, frame, plain_video).await?;
-                        if let Some(rect) = frame_rect {
-                            if !replaced {
+                            send_frame(link, &force_tx, &mut p2p, next_seq, frame, plain_video)
+                                .await?;
+                        if !replaced {
+                            seq = next_seq;
+                            if let Some(rect) = frame_rect {
                                 debug!(
                                     seq,
                                     x = rect.x,
@@ -1351,11 +1416,44 @@ async fn stream_loop(
                             // 否则桌面转入静止后控制端会永久停在旧画面。
                             maybe_force_full(&force_tx, &mut last_force_full);
                         }
-                        // 无限制模式：不再根据耗时或发送队列压力降画质、降分辨率或降帧率。
-                        let _ = link.delivery_stats.lock().take_slow(
-                            Instant::now(),
-                            u32::from(state.quality.target_fps.max(1)),
-                        );
+                        let now = Instant::now();
+                        let current_fps =
+                            u32::from(effective_quality(&state.quality, &adaptive).target_fps.max(1));
+                        let slow_delivery = link.delivery_stats.lock().take_slow(now, current_fps);
+                        let frame_budget_ms = 1000_u64 / u64::from(current_fps);
+                        let produce_ms = capture_ms.saturating_add(encode_ms);
+                        let slow_encode =
+                            produce_probe && produce_ms >= frame_budget_ms.saturating_mul(85) / 100;
+                        let fast_encode = produce_probe
+                            && !replaced
+                            && !slow_delivery
+                            && produce_ms <= frame_budget_ms.saturating_mul(55) / 100;
+                        if !produce_probe {
+                            adaptive.note_resync();
+                        }
+                        let mut changed =
+                            adaptive.observe_pressure(replaced, slow_encode, slow_delivery, now);
+                        if !changed && !replaced && !slow_encode && !slow_delivery {
+                            changed |= adaptive.recover(fast_encode, now);
+                        }
+                        if changed {
+                            let next_quality = effective_quality(&state.quality, &adaptive);
+                            debug!(
+                                max_width = next_quality.max_width,
+                                quality = next_quality.quality,
+                                target_fps = next_quality.target_fps,
+                                replaced,
+                                slow_encode,
+                                slow_delivery,
+                                produce_ms,
+                                "adaptive video profile updated"
+                            );
+                            settings_tx.send_if_modified(|current| {
+                                let diff = *current != next_quality;
+                                *current = next_quality;
+                                diff
+                            });
+                        }
                     }
                     Some(CaptureEvent::Error(err)) => {
                         // 采集/编码阶段可能已在未投递帧的情况下推进了差分基线；
@@ -1495,6 +1593,9 @@ async fn stream_loop(
                         let _ = force_tx.send_replace(());
                     }
                     ControlMessage::RequestCursorShape { hash } => {
+                        if hash == 0 {
+                            continue;
+                        }
                         let cached = shapes.lock().get(&hash).cloned();
                         if let Some(shape) = cached {
                             let _ = link
@@ -1514,7 +1615,7 @@ async fn stream_loop(
                     }
                     ControlMessage::SetQuality(update) => {
                         apply_quality(state, update);
-                        let quality = state.quality.clone();
+                        let quality = effective_quality(&state.quality, &adaptive);
                         settings_tx.send_if_modified(|current| {
                             let changed = *current != quality;
                             *current = quality;
@@ -1554,8 +1655,11 @@ async fn stream_loop(
                                     }
                                 }
                             } else if let Some(injector) = state.injector.as_mut() {
-                                let result =
-                                    tokio::task::block_in_place(|| injector.pointer(px, py));
+                                let result = if injector.is_direct_pointer() {
+                                    injector.pointer(px, py)
+                                } else {
+                                    tokio::task::block_in_place(|| injector.pointer(px, py))
+                                };
                                 if let Err(err) = result {
                                     warn!(error = %err, "pointer injection failed");
                                 } else {
@@ -1567,25 +1671,35 @@ async fn stream_loop(
                                             &mut inline_cursor_cache,
                                         ) {
                                             let hash = cursor.hash();
-                                            if !shapes.lock().contains_key(&hash) {
-                                                if let Some(shape) = crate::infrastructure::system::host_cursor::render(&cursor)
-                                                {
-                                                    shapes
-                                                        .lock()
-                                                        .insert(shape.hash, shape.clone());
-                                                    let _ = link.control_tx.try_send(
-                                                        HostOutbound::Message(
-                                                            HostMessage::CursorShape {
-                                                                hash: shape.hash,
-                                                                width: shape.width,
-                                                                height: shape.height,
-                                                                hotspot_x: shape.hotspot_x,
-                                                                hotspot_y: shape.hotspot_y,
-                                                                png: shape.png,
-                                                            },
-                                                        ),
-                                                    );
-                                                }
+                                            if hash != 0
+                                                && !shapes.lock().contains_key(&hash)
+                                                && rendering_shapes.lock().insert(hash)
+                                            {
+                                                let shapes = shapes.clone();
+                                                let rendering_shapes = rendering_shapes.clone();
+                                                let control_tx = link.control_tx.clone();
+                                                tokio::task::spawn_blocking(move || {
+                                                    if let Some(shape) =
+                                                        crate::infrastructure::system::host_cursor::render(&cursor)
+                                                    {
+                                                        shapes
+                                                            .lock()
+                                                            .insert(shape.hash, shape.clone());
+                                                        let _ = control_tx.try_send(
+                                                            HostOutbound::Message(
+                                                                HostMessage::CursorShape {
+                                                                    hash: shape.hash,
+                                                                    width: shape.width,
+                                                                    height: shape.height,
+                                                                    hotspot_x: shape.hotspot_x,
+                                                                    hotspot_y: shape.hotspot_y,
+                                                                    png: shape.png,
+                                                                },
+                                                            ),
+                                                        );
+                                                    }
+                                                    rendering_shapes.lock().remove(&hash);
+                                                });
                                             }
                                             let _ = link.queue_cursor(vec![HostMessage::CursorPos {
                                                 monitor_id: target.monitor.id,
@@ -2092,6 +2206,13 @@ async fn stream_loop(
     }
 }
 
+fn effective_quality(
+    preferred: &QualityUpdate,
+    adaptive: &crate::service::host::adaptive_video_service::AdaptiveVideo,
+) -> QualityUpdate {
+    adaptive.settings(preferred)
+}
+
 fn apply_quality(state: &mut SharedState, update: QualityUpdate) {
     // 忽略控制端下发的质量与分辨率：全链路固定原画质。
     state.quality.quality = 95;
@@ -2215,6 +2336,7 @@ fn capture_stage(
         if was_secure {
             was_secure = false;
             source.reset_recorder();
+            source.mark_desktop_transition();
             shared_capture.clear();
             prev_raw = None;
             prev_delivery_size = None;
@@ -2243,6 +2365,7 @@ fn capture_stage(
             last_cursor = None;
         }
         let capped_fps = quality.target_fps.clamp(1, MAX_TARGET_FPS);
+        source.set_target_fps(capped_fps);
         let interval = Duration::from_secs_f64(1.0 / f64::from(capped_fps));
         let now = tokio::time::Instant::now();
         // 事件驱动采集：新帧到达或输入唤醒时若已满足最小帧间隔则立即采集，
@@ -2681,12 +2804,14 @@ async fn send_frame(
     plain_video: bool,
 ) -> Result<bool> {
     if frame.sensitive {
-        // 锁屏像素可能包含密码字符，必须绕过明文视频优化及任何 P2P 视频队列；
-        // 每个分片在发往中继或网络前都会经由 Noise 会话加密封装。
-        for message in frame_chunks(seq, p2p.generation, &frame, false)? {
-            link.send_sealed_video(message).await?;
-        }
-        return Ok(false);
+        // 锁屏/UAC 像素可能包含密码字符，必须绕过明文视频优化及任何 P2P 视频队列；
+        // 但仍走可丢弃的 frame_tx（标记 force_sealed=true），绝不塞满 control_tx 阻塞输入与退出通知。
+        let batch = FrameBatch {
+            messages: frame_chunks(seq, p2p.generation, &frame, false)?,
+            force_sealed: true,
+            permit: None,
+        };
+        return link.queue_frame(batch);
     }
     let is_rect = frame.rect.is_some();
     let mut delivery_permit = frame.delivery_permit.take();
@@ -2694,6 +2819,7 @@ async fn send_frame(
         if let Some(sender) = p2p.sender.as_ref() {
             let batch = FrameBatch {
                 messages: frame_chunks(seq, p2p.generation, &frame, plain_video)?,
+                force_sealed: false,
                 permit: delivery_permit.take(),
             };
             match sender.tx.try_send(batch) {
@@ -2720,6 +2846,7 @@ async fn send_frame(
     }
     let batch = FrameBatch {
         messages: frame_chunks(seq, p2p.generation, &frame, plain_video)?,
+        force_sealed: false,
         permit: delivery_permit,
     };
     let replaced = link.queue_frame(batch)?;
@@ -3103,13 +3230,6 @@ impl HostLink {
             .map_err(|_| anyhow!("中继写队列已关闭"))
     }
 
-    async fn send_sealed_video(&self, message: HostMessage) -> Result<()> {
-        self.control_tx
-            .send(HostOutbound::SealedVideo(message))
-            .await
-            .map_err(|_| anyhow!("中继写队列已关闭"))
-    }
-
     fn queue_frame(&self, batch: FrameBatch) -> Result<bool> {
         match self.frame_tx.try_send(batch) {
             Ok(()) => Ok(false),
@@ -3219,7 +3339,11 @@ fn spawn_host_writer(
                     let Some(batch) = batch else {
                         return;
                     };
-                    let FrameBatch { messages, permit } = batch;
+                    let FrameBatch {
+                        messages,
+                        force_sealed,
+                        permit,
+                    } = batch;
                     let _permit = permit;
                     let started = Instant::now();
                     for message in messages {
@@ -3253,14 +3377,14 @@ fn spawn_host_writer(
                                 return;
                             }
                         }
-                        if feed_host_outbound(
-                            &mut sink,
-                            &session,
-                            HostOutbound::Message(message),
-                            plain_video,
-                        )
-                        .await
-                        .is_err()
+                        let outbound = if force_sealed {
+                            HostOutbound::SealedVideo(message)
+                        } else {
+                            HostOutbound::Message(message)
+                        };
+                        if feed_host_outbound(&mut sink, &session, outbound, plain_video)
+                            .await
+                            .is_err()
                         {
                             return;
                         }

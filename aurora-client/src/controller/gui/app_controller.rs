@@ -298,6 +298,8 @@ pub struct AuroraApp {
     notice_seq: u64,
     last_modifiers: egui::Modifiers,
     last_pointer_sent: Option<(u32, f64, f64)>,
+    last_pointer_sent_at: Option<Instant>,
+    pending_pointer_move: Option<(u32, f64, f64)>,
     pressed_mouse: [bool; 3],
     held_keys: HashSet<egui::Key>,
     file_window_open: bool,
@@ -309,6 +311,7 @@ pub struct AuroraApp {
     window_hwnd: Option<isize>,
     native_cursor: crate::infrastructure::cursor::native_cursor::NativeCursorManager,
     native_cursor_used_this_frame: bool,
+    native_cursor_used_prev_frame: bool,
     applied_material: UiMaterial,
     applied_skin: UiSkin,
     background_runtime: BackgroundRuntime,
@@ -436,6 +439,8 @@ impl AuroraApp {
             notice_seq: 0,
             last_modifiers: egui::Modifiers::default(),
             last_pointer_sent: None,
+            last_pointer_sent_at: None,
+            pending_pointer_move: None,
             pressed_mouse: [false; 3],
             held_keys: HashSet::new(),
             file_window_open: false,
@@ -447,6 +452,7 @@ impl AuroraApp {
             window_hwnd,
             native_cursor,
             native_cursor_used_this_frame: false,
+            native_cursor_used_prev_frame: false,
             applied_material,
             applied_skin,
             background_runtime: background,
@@ -793,8 +799,11 @@ impl AuroraApp {
         self.transport = None;
         self.route = None;
         self.last_pointer_sent = None;
+        self.last_pointer_sent_at = None;
+        self.pending_pointer_move = None;
         self.native_cursor.clear_cache();
         self.native_cursor_used_this_frame = false;
+        self.native_cursor_used_prev_frame = false;
         if !matches!(self.status, ControllerStatus::Stopped(_)) {
             self.status = ControllerStatus::Stopped("已断开远程会话".into());
         }
@@ -860,8 +869,11 @@ impl AuroraApp {
                         self.remote = RemoteView::default();
                         self.route = None;
                         self.last_pointer_sent = None;
+                        self.last_pointer_sent_at = None;
+                        self.pending_pointer_move = None;
                         self.native_cursor.clear_cache();
                         self.native_cursor_used_this_frame = false;
+                        self.native_cursor_used_prev_frame = false;
                         self.pressed_mouse = [false; 3];
                         self.held_keys.clear();
                         self.last_modifiers = egui::Modifiers::default();
@@ -900,7 +912,7 @@ impl AuroraApp {
                             || p.visible != cursor.visible
                             || p.monitor_id != cursor.monitor_id
                     });
-                    if meta_changed || !self.native_cursor_used_this_frame {
+                    if meta_changed || !self.native_cursor_used_prev_frame {
                         ctx.request_repaint();
                     }
                 }
@@ -967,8 +979,14 @@ impl AuroraApp {
                         self.held_keys.clear();
                         self.pressed_mouse = [false; 3];
                         self.last_pointer_sent = None;
+                        self.last_pointer_sent_at = None;
+                        self.pending_pointer_move = None;
                         self.native_cursor.clear_active();
                     } else {
+                        // 清除安全桌面期间的 hash=0 光标占位，避免退出后误请求形态 0。
+                        if self.remote.cursor.is_some_and(|c| c.hash == 0) {
+                            self.remote.cursor = None;
+                        }
                         self.remote.awaiting_keyframe = true;
                         self.remote.resync_due = true;
                     }
@@ -1261,18 +1279,14 @@ impl AuroraApp {
             }
         }
         if let Some(cursor) = self.remote.cursor {
-            if cursor.visible && !self.remote.cursor_shapes.contains_key(&cursor.hash) {
-                let due = self
-                    .remote
-                    .cursor_shape_req
-                    .map(|(hash, at)| {
-                        hash != cursor.hash || now.duration_since(at) >= Duration::from_secs(1)
-                    })
-                    .unwrap_or(true);
-                if due && self.command(ControllerCommand::RequestCursorShape { hash: cursor.hash })
-                {
-                    self.remote.cursor_shape_req = Some((cursor.hash, now));
-                }
+            if cursor_shape_request_needed(
+                cursor,
+                &self.remote.cursor_shapes,
+                self.remote.cursor_shape_req,
+                now,
+            ) && self.command(ControllerCommand::RequestCursorShape { hash: cursor.hash })
+            {
+                self.remote.cursor_shape_req = Some((cursor.hash, now));
             }
         }
     }
@@ -1663,6 +1677,8 @@ impl AuroraApp {
                     action,
                 }) {
                     self.last_pointer_sent = Some((monitor.id, x, y));
+                    self.last_pointer_sent_at = Some(Instant::now());
+                    self.pending_pointer_move = None;
                     self.pressed_mouse[index] = pressed;
                 }
             } else if !pressed {
@@ -1708,6 +1724,8 @@ impl AuroraApp {
                     action,
                 }) {
                     self.last_pointer_sent = Some((monitor.id, x, y));
+                    self.last_pointer_sent_at = Some(Instant::now());
+                    self.pending_pointer_move = None;
                     self.pressed_mouse[index] = true;
                 }
             } else if self.try_command(ControllerCommand::MouseButton { button, action }) {
@@ -1738,19 +1756,62 @@ impl AuroraApp {
                 }
             }
         }
+        let now = Instant::now();
         if let Some((x, y)) = hovered {
-            if self.last_pointer_sent != Some((monitor.id, x, y))
-                && self.try_command(ControllerCommand::PointerMove {
-                    monitor_id: monitor.id,
-                    x,
-                    y,
-                })
-            {
-                self.last_pointer_sent = Some((monitor.id, x, y));
+            if self.last_pointer_sent != Some((monitor.id, x, y)) {
+                match pointer_move_wait(self.last_pointer_sent_at, now, POINTER_SEND_INTERVAL) {
+                    None => {
+                        if self.try_command(ControllerCommand::PointerMove {
+                            monitor_id: monitor.id,
+                            x,
+                            y,
+                        }) {
+                            self.last_pointer_sent = Some((monitor.id, x, y));
+                            self.last_pointer_sent_at = Some(now);
+                            self.pending_pointer_move = None;
+                        }
+                    }
+                    Some(remaining) => {
+                        self.pending_pointer_move = Some((monitor.id, x, y));
+                        ctx.request_repaint_after(remaining);
+                    }
+                }
+            }
+        }
+        if let Some((pending_monitor, px, py)) = self.pending_pointer_move {
+            if self.last_pointer_sent == Some((pending_monitor, px, py)) {
+                self.pending_pointer_move = None;
+            } else {
+                match pointer_move_wait(self.last_pointer_sent_at, now, POINTER_SEND_INTERVAL) {
+                    None => {
+                        if self.try_command(ControllerCommand::PointerMove {
+                            monitor_id: pending_monitor,
+                            x: px,
+                            y: py,
+                        }) {
+                            self.last_pointer_sent = Some((pending_monitor, px, py));
+                            self.last_pointer_sent_at = Some(now);
+                            self.pending_pointer_move = None;
+                        }
+                    }
+                    Some(remaining) => {
+                        ctx.request_repaint_after(remaining);
+                    }
+                }
             }
         }
 
         if hovered.is_some() && scroll != Vec2::ZERO {
+            if let Some((pending_monitor, px, py)) = self.pending_pointer_move.take() {
+                if self.try_command(ControllerCommand::PointerMove {
+                    monitor_id: pending_monitor,
+                    x: px,
+                    y: py,
+                }) {
+                    self.last_pointer_sent = Some((pending_monitor, px, py));
+                    self.last_pointer_sent_at = Some(now);
+                }
+            }
             let horizontal = (-scroll.x / 40.0).round() as i32;
             let vertical = (-scroll.y / 40.0).round() as i32;
             if horizontal != 0 || vertical != 0 {
@@ -5766,6 +5827,7 @@ impl eframe::App for AuroraApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.native_cursor_used_prev_frame = self.native_cursor_used_this_frame;
         self.native_cursor_used_this_frame = false;
         self.sync_window_state();
         #[cfg(not(target_os = "android"))]
@@ -5926,6 +5988,9 @@ impl eframe::App for AuroraApp {
         };
         if !self.native_cursor_used_this_frame {
             self.native_cursor.clear_active();
+        }
+        if let Some(session) = self.session.as_ref() {
+            session.set_native_cursor_active(self.native_cursor_used_this_frame);
         }
         ctx.request_repaint_after(Duration::from_millis(refresh_ms));
     }
@@ -6510,6 +6575,35 @@ enum RemoteCursorMode {
     PassiveRemote,
 }
 
+const POINTER_SEND_INTERVAL: Duration = Duration::from_millis(8);
+
+fn pointer_move_wait(
+    last_sent_at: Option<Instant>,
+    now: Instant,
+    min_interval: Duration,
+) -> Option<Duration> {
+    let elapsed = now.saturating_duration_since(last_sent_at?);
+    if elapsed >= min_interval {
+        None
+    } else {
+        Some(min_interval - elapsed)
+    }
+}
+
+fn cursor_shape_request_needed(
+    cursor: CursorState,
+    shapes: &HashMap<u64, CursorSprite>,
+    last_req: Option<(u64, Instant)>,
+    now: Instant,
+) -> bool {
+    if !cursor.visible || cursor.hash == 0 || shapes.contains_key(&cursor.hash) {
+        return false;
+    }
+    last_req
+        .map(|(hash, at)| hash != cursor.hash || now.duration_since(at) >= Duration::from_secs(1))
+        .unwrap_or(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_remote_cursor_mode(
     live: bool,
@@ -6876,5 +6970,48 @@ mod tests {
         assert!(!image_rect.contains(outside));
         let (outside_icon, _, _) = run_frame(Some(outside), false);
         assert_eq!(outside_icon, egui::CursorIcon::Default);
+    }
+
+    #[test]
+    fn pointer_move_throttle_returns_remaining_wait_until_interval_elapses() {
+        let now = Instant::now();
+        assert_eq!(pointer_move_wait(None, now, POINTER_SEND_INTERVAL), None);
+        assert_eq!(
+            pointer_move_wait(Some(now), now + Duration::from_millis(3), POINTER_SEND_INTERVAL),
+            Some(Duration::from_millis(5))
+        );
+        assert_eq!(
+            pointer_move_wait(Some(now), now + POINTER_SEND_INTERVAL, POINTER_SEND_INTERVAL),
+            None
+        );
+    }
+
+    #[test]
+    fn cursor_shape_request_ignores_zero_hash_from_secure_desktop() {
+        let shapes = HashMap::new();
+        let now = Instant::now();
+        let zero = CursorState {
+            monitor_id: 1,
+            x: 100,
+            y: 100,
+            visible: true,
+            hash: 0,
+        };
+        assert!(!cursor_shape_request_needed(zero, &shapes, None, now));
+
+        let real = CursorState { hash: 42, ..zero };
+        assert!(cursor_shape_request_needed(real, &shapes, None, now));
+        assert!(!cursor_shape_request_needed(
+            real,
+            &shapes,
+            Some((42, now)),
+            now + Duration::from_millis(500)
+        ));
+        assert!(cursor_shape_request_needed(
+            real,
+            &shapes,
+            Some((42, now)),
+            now + Duration::from_secs(1)
+        ));
     }
 }

@@ -259,8 +259,12 @@ fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         }
     });
 
+    let present_mode = match std::env::var("AURORA_VSYNC").ok().as_deref().map(str::trim) {
+        Some("0") | Some("off") | Some("false") => wgpu::PresentMode::AutoNoVsync,
+        _ => wgpu::PresentMode::AutoVsync,
+    };
     eframe::egui_wgpu::WgpuConfiguration {
-        present_mode: wgpu::PresentMode::AutoNoVsync,
+        present_mode,
         desired_maximum_frame_latency: Some(1),
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
         on_surface_error: std::sync::Arc::new(|err| match err {

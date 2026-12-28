@@ -95,7 +95,7 @@ const SERVICE_DISPLAY_NAME: &str = "Aurora Desk Secure Desktop";
 const BROKER_PIPE: &str = r"\\.\pipe\aurora-desk-secure-broker-v1";
 const MAX_IPC_MESSAGE: usize = 48 * 1024 * 1024;
 const MAX_SECURE_WIDTH: u32 = 1920;
-const SECURE_JPEG_QUALITY: u8 = 82;
+const SECURE_JPEG_QUALITY: u8 = 72;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 const BROKER_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)";
@@ -116,7 +116,8 @@ const HELPER_MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Winlogon 画面通常完全静止。以较低频率重发未变化的帧，
 /// 以便被控端区分“画面空闲”与“采集线程已退出”，并保持交互输入通道健康。
 const SECURE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
-const SECURE_MIN_WAKE_INTERVAL: Duration = Duration::from_millis(16);
+const SECURE_MIN_WAKE_INTERVAL: Duration = Duration::from_millis(33);
+const SECURE_DESKTOP_SYNC_INTERVAL: Duration = Duration::from_millis(150);
 const SECURE_INPUT_QUEUE_CAPACITY: usize = 128;
 const MAPVK_VK_TO_VSC: u32 = 0;
 
@@ -1669,6 +1670,7 @@ fn run_session_helper(
 
     let mut held_keys: Vec<String> = Vec::new();
     let mut held_buttons = [false; 3];
+    let mut last_desktop_sync = Instant::now();
     loop {
         let request =
             match read_message_while_active::<HelperRequest>(&mut input_pipe, &service_down) {
@@ -1676,19 +1678,36 @@ fn run_session_helper(
                 Ok(None) | Err(_) => break,
             };
         // 在锁屏、UAC 确认弹窗与 SAS 界面间无缝跟随当前活动输入桌面（Winlogon <-> Default），
-        // 直到被控端关闭通道或发送 Stop。
-        if let Ok(Some(name)) = sync_input_desktop() {
-            log_service(&format!(
-                "secure helper input thread switched to desktop {name}"
-            ));
+        // 节流避免每次鼠标移动都重复打开/查询桌面句柄；若注入失败则强制同步一次并重试。
+        if last_desktop_sync.elapsed() >= SECURE_DESKTOP_SYNC_INTERVAL {
+            last_desktop_sync = Instant::now();
+            if let Ok(Some(name)) = sync_input_desktop() {
+                log_service(&format!(
+                    "secure helper input thread switched to desktop {name}"
+                ));
+            }
         }
+        let mut try_resync_and_retry = |op: &mut dyn FnMut() -> Result<()>| -> Result<()> {
+            match op() {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    last_desktop_sync = Instant::now();
+                    if let Ok(Some(name)) = sync_input_desktop() {
+                        log_service(&format!(
+                            "secure helper input thread switched to desktop {name}"
+                        ));
+                    }
+                    op()
+                }
+            }
+        };
         match request {
             HelperRequest::Pointer { x, y } => {
-                if let Err(error) = inject_pointer(x, y) {
+                if let Err(error) = try_resync_and_retry(&mut || inject_pointer(x, y)) {
                     let _ = send_helper_error(&writer, &error.to_string());
                 } else {
                     if let Some((cx, cy, visible)) = sample_winlogon_cursor(rect) {
-                        if let Ok(mut pipe) = writer.lock() {
+                        if let Ok(mut pipe) = writer.try_lock() {
                             let _ = write_message(
                                 &mut *pipe,
                                 &HelperResponse::Cursor {
@@ -1703,7 +1722,7 @@ fn run_session_helper(
                 }
             }
             HelperRequest::Button { button, action } => {
-                if let Err(error) = inject_button(button, action) {
+                if let Err(error) = try_resync_and_retry(&mut || inject_button(button, action)) {
                     let _ = send_helper_error(&writer, &error.to_string());
                 } else {
                     let index = match button {
@@ -1719,14 +1738,16 @@ fn run_session_helper(
                 horizontal,
                 vertical,
             } => {
-                if let Err(error) = inject_wheel(horizontal, vertical) {
+                if let Err(error) =
+                    try_resync_and_retry(&mut || inject_wheel(horizontal, vertical))
+                {
                     let _ = send_helper_error(&writer, &error.to_string());
                 } else {
                     notify_capture_wake(&wake);
                 }
             }
             HelperRequest::Key(event) => {
-                if let Err(error) = inject_key(&event) {
+                if let Err(error) = try_resync_and_retry(&mut || inject_key(&event)) {
                     let _ = send_helper_error(&writer, &error.to_string());
                 } else {
                     notify_capture_wake(&wake);
