@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aurora_common::proto::{RelayHttpInfo, RelayServerMessage};
+use aurora_proto::proto::{RelayHttpInfo, RelayServerMessage};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -27,7 +27,7 @@ pub struct Room {
 #[derive(Clone)]
 pub struct SharedRoom {
     pub token: [u8; 32],
-    pub slots: [Option<HostSlot>; aurora_common::proto::MAX_ROOM_CLIENTS],
+    pub slots: [Option<HostSlot>; aurora_proto::proto::MAX_ROOM_CLIENTS],
 }
 
 impl std::fmt::Debug for SharedRoom {

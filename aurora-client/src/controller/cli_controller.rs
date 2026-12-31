@@ -2,7 +2,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use aurora_common::proto::Role;
+use aurora_proto::proto::Role;
 use clap::Parser;
 
 /// 分发 `aurora-client host ...` 子命令。
@@ -14,7 +14,7 @@ pub fn run_host(args: Vec<String>) {
         )
         .init();
 
-    let host_args = match crate::service::host::run::Args::try_parse_from(
+    let host_args = match aurora_host::host::run::Args::try_parse_from(
         std::iter::once("aurora-client host".to_string()).chain(args),
     ) {
         Ok(args) => args,
@@ -24,7 +24,7 @@ pub fn run_host(args: Vec<String>) {
     };
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    if let Err(err) = rt.block_on(crate::service::host::run::run(host_args)) {
+    if let Err(err) = rt.block_on(aurora_host::host::run::run(host_args)) {
         eprintln!("aurora-client host failed: {err}");
         std::process::exit(1);
     }
@@ -35,7 +35,7 @@ pub fn run_probe(args: Vec<String>) {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "aurora_common=warn".into()),
+                .unwrap_or_else(|_| "aurora_p2p=warn".into()),
         )
         .init();
 
@@ -108,7 +108,7 @@ pub fn run_probe(args: Vec<String>) {
     });
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    if let Err(err) = rt.block_on(aurora_common::p2p::run_probe(server, code, role, timeout)) {
+    if let Err(err) = rt.block_on(aurora_p2p::p2p::run_probe(server, code, role, timeout)) {
         eprintln!("aurora-client probe failed: {err}");
         std::process::exit(1);
     }

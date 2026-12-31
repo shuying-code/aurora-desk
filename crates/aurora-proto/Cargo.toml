@@ -1,0 +1,27 @@
+[package]
+name = "aurora-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Aurora Desk 纯线协议包：DTO、bincode 编解码与 Noise/Argon2 加密握手（零 tokio/quinn，WASM 兼容）"
+
+[dependencies]
+anyhow.workspace = true
+argon2.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bincode.workspace = true
+bytes.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snow.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

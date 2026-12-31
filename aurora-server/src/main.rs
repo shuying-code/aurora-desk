@@ -16,7 +16,7 @@ mod controller;
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::Context;
-use aurora_common::p2p::{RendezvousServer, ServerConfig, DEFAULT_MAX_ROOMS as P2P_MAX_ROOMS_DEFAULT, PROBE_TTL_SECS};
+use aurora_p2p::p2p::{RendezvousServer, ServerConfig, DEFAULT_MAX_ROOMS as P2P_MAX_ROOMS_DEFAULT, PROBE_TTL_SECS};
 use axum::{
     extract::DefaultBodyLimit,
     middleware,
@@ -98,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "aurora_common=warn".into()),
+                    .unwrap_or_else(|_| "aurora_p2p=warn".into()),
             )
             .init();
         return run_probe_cli(&args[1..]).await;
@@ -165,7 +165,7 @@ enum ProbeAction {
     Run {
         server: SocketAddr,
         code: String,
-        role: aurora_common::proto::Role,
+        role: aurora_proto::proto::Role,
         timeout: Duration,
     },
 }
@@ -187,8 +187,8 @@ fn parse_probe_args(args: &[String]) -> anyhow::Result<ProbeAction> {
             "--code" => code = Some(next_value("--code")?.to_string()),
             "--role" => {
                 role = Some(match next_value("--role")? {
-                    "host" => aurora_common::proto::Role::Host,
-                    "controller" => aurora_common::proto::Role::Controller,
+                    "host" => aurora_proto::proto::Role::Host,
+                    "controller" => aurora_proto::proto::Role::Controller,
                     other => anyhow::bail!("未知角色: {other}"),
                 })
             }
@@ -232,7 +232,7 @@ async fn run_probe_cli(args: &[String]) -> anyhow::Result<()> {
             code,
             role,
             timeout,
-        } => aurora_common::p2p::run_probe(server, code, role, timeout)
+        } => aurora_p2p::p2p::run_probe(server, code, role, timeout)
             .await
             .map_err(|err| anyhow::anyhow!("aurora-server probe failed: {err}")),
     }
@@ -341,7 +341,7 @@ mod test_shims {
     #[allow(unused_imports)]
     pub(crate) use std::{net::SocketAddr, time::Duration};
 
-    pub(crate) use aurora_common::proto::{
+    pub(crate) use aurora_proto::proto::{
         RelayClientMessage, RelayError, RelayServerMessage, PROTOCOL_VERSION,
     };
     pub(crate) use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -467,7 +467,7 @@ mod probe_cli_tests {
             ProbeAction::Run {
                 server: "127.0.0.1:8765".parse().unwrap(),
                 code: "123456789".into(),
-                role: aurora_common::proto::Role::Host,
+                role: aurora_proto::proto::Role::Host,
                 timeout: Duration::from_secs(10),
             }
         );

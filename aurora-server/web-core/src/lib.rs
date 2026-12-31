@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use aurora_common::proto::{
+use aurora_proto::proto::{
     decode_host, derive_psk, encode_control, normalize_code, AssembledFrame, Codec, ControlMessage,
     FrameAssembler, FrameGate, HostInfo, HostMessage, KeyEvent, MouseButton, MouseEventKind,
     NoiseInitiator, QualityUpdate, SecureSession, MAX_CONTROL_MESSAGE, NOISE_PARAMS,
@@ -915,7 +915,7 @@ fn web_now_ms() -> u64 {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        aurora_common::proto::now_ms()
+        aurora_proto::proto::now_ms()
     }
 }
 
@@ -964,7 +964,7 @@ getrandom02::register_custom_getrandom!(fill_random_02);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aurora_common::proto::{
+    use aurora_proto::proto::{
         decode_control, encode_host, Codec, HostMessage, MouseButton, MouseEventKind,
     };
     use snow::Builder;
@@ -1052,7 +1052,7 @@ mod tests {
                 os: "windows".into(),
                 arch: "x86_64".into(),
                 app_version: "0.1.0".into(),
-                monitors: vec![aurora_common::proto::MonitorInfo {
+                monitors: vec![aurora_proto::proto::MonitorInfo {
                     id: 7,
                     x: 0,
                     y: 0,

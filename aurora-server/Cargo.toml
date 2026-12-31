@@ -1,9 +1,9 @@
 [package]
 name = "aurora-server"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-rust-version = "1.89"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 description = "Aurora Desk 服务端：集成 WebSocket 中继、P2P 会合信令、管理后台与内嵌浏览器 WASM 客户端"
 
 [[bin]]
@@ -11,23 +11,24 @@ name = "aurora-server"
 path = "src/main.rs"
 
 [dependencies]
-aurora-common = { path = "../aurora-common" }
-anyhow = "1.0"
-axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
-bytes = "1"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-hex = "0.4"
-rand = "0.8"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
+aurora-proto = { path = "../crates/aurora-proto" }
+aurora-p2p = { path = "../crates/aurora-p2p" }
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 subtle = "2.6"
-tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-zeroize = { version = "1.9", features = ["derive"] }
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite.workspace = true

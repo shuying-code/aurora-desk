@@ -1,0 +1,38 @@
+[package]
+name = "aurora-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Aurora Desk 视频管线：编解码、GPU 探测、wgpu NV12 渲染器（封印 wgpu/mozjpeg/fast_image_resize/D3D11）"
+
+[dependencies]
+aurora-proto = { path = "../aurora-proto" }
+aurora-client-core = { path = "../aurora-client-core" }
+anyhow.workspace = true
+image.workspace = true
+log.workspace = true
+tracing.workspace = true
+zune-jpeg.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe.workspace = true
+egui.workspace = true
+fast_image_resize.workspace = true
+mozjpeg.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wgpu.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

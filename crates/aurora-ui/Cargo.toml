@@ -1,0 +1,30 @@
+[package]
+name = "aurora-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Aurora Desk 纯界面库：egui 主题、毛玻璃/星空背景、控件与主界面（零 Viewer/Host/Video/P2P 依赖）"
+
+[dependencies]
+aurora-proto = { path = "../aurora-proto" }
+aurora-client-core = { path = "../aurora-client-core" }
+bytes.workspace = true
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+egui.workspace = true
+image.workspace = true
+log.workspace = true
+raw-window-handle = "0.6"
+serde_json.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+default = []
+screenshot = ["eframe/__screenshot"]

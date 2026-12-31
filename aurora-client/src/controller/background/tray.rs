@@ -11,16 +11,7 @@ use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayAction {
-    ShowWindow,
-    HideWindow,
-    ToggleWindow,
-    ShareStart,
-    ShareStop,
-    ShareRegenerate,
-    Quit,
-}
+pub use aurora_client_core::contract::TrayAction;
 
 /// 对 [tray_icon] 的薄封装。菜单事件通过平台回调转发至进程本地通道，
 /// 以便 egui 事件循环无需轮询全局菜单通道即可消费。[MenuEvent] 的处理函数

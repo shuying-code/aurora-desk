@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use aurora_common::proto::{RelayHttpInfo, PROTOCOL_VERSION};
+use aurora_proto::proto::{RelayHttpInfo, PROTOCOL_VERSION};
 use axum::{
     extract::{connect_info::ConnectInfo, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},

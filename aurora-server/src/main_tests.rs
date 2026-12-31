@@ -209,7 +209,7 @@ mod tests {
         ));
         let mut peers = Vec::new();
         let mut sockets = Vec::new();
-        for index in 0..aurora_common::proto::MAX_ROOM_CLIENTS {
+        for index in 0..aurora_proto::proto::MAX_ROOM_CLIENTS {
             let (host_tx, mut host_rx) = mpsc::channel(4);
             let (_, host) = attach_host(&state, code, &host_tx, ip, &token, index).unwrap();
             assert!(matches!(

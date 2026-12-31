@@ -585,7 +585,7 @@ jobs:
           set -euo pipefail
           # cargo-apk 在 target/release/apk/ 下调用 apksigner，相对路径会找不到
           # keystore，必须使用工作区绝对路径。
-          KS="${GITHUB_WORKSPACE}/aurora-client/android/aurora-desk.jks"
+          KS="${GITHUB_WORKSPACE}/crates/aurora-android/android/aurora-desk.jks"
           mkdir -p "$(dirname "$KS")"
           if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ]; then
             # 使用仓库 Secret 固定的 release keystore：CARGO_APK_RELEASE_* 优先于
@@ -610,13 +610,13 @@ jobs:
           set -euo pipefail
           # cargo-apk 对同一 apk_name 输出固定文件 target/release/apk/<apk_name>.apk
           # （不带架构段），必须在下次构建覆盖前按 ABI 立即另存。
-          cargo apk build --release --lib -p aurora-client --target aarch64-linux-android
+          cargo apk build --release --lib -p aurora-android --target aarch64-linux-android
           mkdir -p dist/android
           cp target/release/apk/aurora-desk-viewer.apk dist/android/aurora-desk-viewer-arm64.apk
       - name: Build viewer APK (armeabi-v7a)
         run: |
           set -euo pipefail
-          cargo apk build --release --lib -p aurora-client --target armv7-linux-androideabi
+          cargo apk build --release --lib -p aurora-android --target armv7-linux-androideabi
           cp target/release/apk/aurora-desk-viewer.apk dist/android/aurora-desk-viewer-armeabi-v7a.apk
       - name: Verify APK signatures
         run: |

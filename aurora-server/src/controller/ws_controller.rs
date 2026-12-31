@@ -7,7 +7,7 @@
 
 use std::{net::SocketAddr, time::{Duration, Instant}};
 
-use aurora_common::proto::{
+use aurora_proto::proto::{
     redact_code, RelayClientMessage, RelayError, RelayServerMessage, MAX_WS_MESSAGE,
 };
 use axum::{

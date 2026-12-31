@@ -21,7 +21,7 @@ use axum::{
 use serde::Deserialize;
 use tokio::sync::watch;
 
-use crate::controller::background::daemon_controller::{FrameImage, FramePacket, UiCommand, UiSnapshot};
+use aurora_client_core::contract::{FrameImage, FramePacket, UiCommand, UiSnapshot};
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
@@ -58,7 +58,7 @@ impl SharedState {
 
     pub fn has_active_viewer(&self) -> bool {
         let last = self.last_frame_poll_ms.load(Ordering::Relaxed);
-        last != 0 && aurora_common::proto::now_ms().saturating_sub(last) <= 5_000
+        last != 0 && aurora_proto::proto::now_ms().saturating_sub(last) <= 5_000
     }
 
     pub fn token(&self) -> &str {
@@ -296,7 +296,7 @@ async fn api_frame(
     }
     state
         .last_frame_poll_ms
-        .store(aurora_common::proto::now_ms(), Ordering::Relaxed);
+        .store(aurora_proto::proto::now_ms(), Ordering::Relaxed);
     let matches = |frame: &FramePacket| {
         query.session_id.is_none_or(|id| id == frame.session_id)
             && query.after.is_none_or(|after| frame.seq > after)

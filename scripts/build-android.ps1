@@ -11,7 +11,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$clientDir = Join-Path $repoRoot 'aurora-client'
+$clientDir = Join-Path $repoRoot 'crates\aurora-android'
 $distDir = Join-Path $repoRoot 'dist\android'
 
 # ---- Android SDK / NDK 探测（常见安装位置，可按需改写） ----
@@ -100,7 +100,7 @@ try {
         Set-Item -Path ("env:CARGO_TARGET_$($envTriple.ToUpper())_LINKER") -Value $cc
 
         Write-Host "构建 APK（$target）..."
-        cargo apk build --release --lib --target $target -p aurora-client
+        cargo apk build --release --lib --target $target -p aurora-android
         if ($LASTEXITCODE -ne 0) { throw "cargo apk 构建失败（$target）" }
 
         # cargo-apk 对同一 apk_name 只写一个固定文件名，按 ABI 立即另存

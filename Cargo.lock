@@ -292,24 +292,87 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "aurora-android"
+version = "0.1.0"
+dependencies = [
+ "aurora-client-core",
+ "aurora-ui",
+ "aurora-viewer",
+ "eframe",
+ "env_logger",
+ "log",
+ "tokio",
+ "winit",
+]
+
+[[package]]
 name = "aurora-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arboard",
- "async-trait",
- "aurora-common",
+ "aurora-client-core",
+ "aurora-host",
+ "aurora-p2p",
+ "aurora-proto",
+ "aurora-ui",
+ "aurora-video",
+ "aurora-viewer",
  "auto-launch",
  "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "eframe",
+ "futures-util",
+ "hex",
+ "image",
+ "log",
+ "parking_lot",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "tray-icon",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "aurora-client-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aurora-proto",
+ "bytes",
+ "env_logger",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "aurora-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aurora-client-core",
+ "aurora-p2p",
+ "aurora-proto",
+ "aurora-video",
+ "aurora-viewer",
  "base64 0.22.1",
  "bincode",
  "bytes",
  "clap",
  "core-foundation-sys",
- "eframe",
- "egui",
  "enigo",
- "env_logger",
  "fast_image_resize",
  "futures-util",
  "hex",
@@ -319,7 +382,6 @@ dependencies = [
  "mozjpeg",
  "parking_lot",
  "rand 0.8.8",
- "raw-window-handle",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -329,19 +391,39 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-subscriber",
- "tray-icon",
  "uuid",
- "wgpu",
  "windows 0.62.2",
  "windows-sys 0.59.0",
- "winit",
  "xcap",
  "zeroize",
- "zune-jpeg 0.4.21",
 ]
 
 [[package]]
-name = "aurora-common"
+name = "aurora-p2p"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "aurora-proto",
+ "bytes",
+ "futures-util",
+ "hex",
+ "log",
+ "quinn",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "aurora-proto"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -351,7 +433,6 @@ dependencies = [
  "bincode",
  "bytes",
  "hex",
- "quinn",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -360,8 +441,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
- "tracing-subscriber",
  "zeroize",
 ]
 
@@ -370,7 +449,8 @@ name = "aurora-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aurora-common",
+ "aurora-p2p",
+ "aurora-proto",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -390,10 +470,80 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-ui"
+version = "0.1.0"
+dependencies = [
+ "aurora-client-core",
+ "aurora-proto",
+ "bytes",
+ "eframe",
+ "egui",
+ "image",
+ "log",
+ "raw-window-handle",
+ "serde_json",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "aurora-video"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aurora-client-core",
+ "aurora-proto",
+ "eframe",
+ "egui",
+ "fast_image_resize",
+ "image",
+ "log",
+ "mozjpeg",
+ "tracing",
+ "wgpu",
+ "windows 0.62.2",
+ "windows-sys 0.59.0",
+ "zune-jpeg 0.4.21",
+]
+
+[[package]]
+name = "aurora-viewer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "aurora-client-core",
+ "aurora-p2p",
+ "aurora-proto",
+ "aurora-video",
+ "base64 0.22.1",
+ "bincode",
+ "bytes",
+ "futures-util",
+ "hex",
+ "image",
+ "log",
+ "parking_lot",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
+ "zeroize",
+ "zune-jpeg 0.4.21",
+]
+
+[[package]]
 name = "aurora-web-core"
 version = "0.1.0"
 dependencies = [
- "aurora-common",
+ "aurora-proto",
  "base64 0.22.1",
  "getrandom 0.2.17",
  "getrandom 0.3.4",

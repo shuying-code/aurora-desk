@@ -3,14 +3,17 @@
 // Windows 下按 GUI 子系统链接，双击启动不会再带出控制台黑窗口。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod controller;
+mod desktop_backend;
+
 #[cfg(not(target_os = "android"))]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // 合并后的单文件客户端同时承担 Windows 安全桌面 LocalSystem 服务与 Winlogon 助手。
     // 必须在挂接控制台或初始化 GUI 之前直接转交服务调度器。
     #[cfg(windows)]
-    if args.first().map(String::as_str) == Some(aurora_client_lib::infrastructure::system::secure::SECURE_SERVICE_FLAG) {
-        std::process::exit(aurora_client_lib::infrastructure::system::secure::service_cli_with_args(&args[1..]));
+    if args.first().map(String::as_str) == Some(aurora_host::system::secure::SECURE_SERVICE_FLAG) {
+        std::process::exit(aurora_host::system::secure::service_cli_with_args(&args[1..]));
     }
 
     // GUI 子系统进程默认没有控制台；`host` / `probe` 子命令从终端启动时先挂回
@@ -22,7 +25,7 @@ fn main() {
     // 被控端在普通权限下按需提权的输入助手进程。
     #[cfg(windows)]
     if let Some((port, token, user_sid)) = input_helper_request(&args) {
-        if let Err(err) = aurora_client_lib::infrastructure::system::elevated::run_input_helper(port, &token, user_sid.as_deref())
+        if let Err(err) = aurora_host::system::elevated::run_input_helper(port, &token, user_sid.as_deref())
         {
             eprintln!("aurora-client input helper failed: {err}");
             std::process::exit(1);
@@ -31,7 +34,7 @@ fn main() {
     }
     // 启动即强制要求管理员权限；用户拒绝 UAC 授权时直接退出，不启动程序。
     #[cfg(windows)]
-    aurora_client_lib::infrastructure::system::elevated::ensure_elevated_or_exit();
+    aurora_host::system::elevated::ensure_elevated_or_exit();
     match args.first().map(String::as_str) {
         Some("host") => cli::run_host(args[1..].to_vec()),
         Some("probe") => cli::run_probe(args[1..].to_vec()),
@@ -116,18 +119,18 @@ fn main() {
 
 #[cfg(not(target_os = "android"))]
 mod cli {
-    pub use aurora_client_lib::controller::cli_controller::{run_host, run_probe};
+    pub use crate::controller::cli_controller::{run_host, run_probe};
 }
 
 fn run_gui() -> eframe::Result {
     // 桌面端日志统一落文件（位置见 `--log-file` / `AURORA_LOG_DIR`），不再依赖控制台。
     #[cfg(not(target_os = "android"))]
-    aurora_client_lib::config::client_config::install_panic_hook();
+    aurora_client_core::config::client_config::install_panic_hook();
     #[cfg(not(target_os = "android"))]
-    if let Some(path) = aurora_client_lib::config::client_config::init() {
+    if let Some(path) = aurora_client_core::config::client_config::init() {
         log::info!("日志文件: {}", path.display());
     }
-    for gpu in aurora_client_lib::infrastructure::video::gpus() {
+    for gpu in aurora_video::gpus() {
         log::info!("GPU: {gpu}");
     }
 
@@ -162,13 +165,14 @@ fn run_gui() -> eframe::Result {
             .with_app_id("aurora-desk"),
         ..Default::default()
     };
+    let backend = std::sync::Arc::new(desktop_backend::DesktopBackend::new(runtime.handle().clone()));
     eframe::run_native(
         "Aurora Desk",
         options,
-        Box::new(|cc| {
-            Ok(Box::new(aurora_client_lib::AuroraApp::new(
+        Box::new(move |cc| {
+            Ok(Box::new(aurora_ui::AuroraApp::new(
                 cc,
-                runtime.handle().clone(),
+                backend,
                 start_hidden,
             )))
         }),
@@ -208,7 +212,7 @@ fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         }
     });
 
-    let primary_vendor = aurora_client_lib::infrastructure::video::gpu_renderer::primary_hardware_vendor(aurora_client_lib::infrastructure::video::gpus());
+    let primary_vendor = aurora_video::gpu_renderer::primary_hardware_vendor(aurora_video::gpus());
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
     setup.instance_descriptor.backends = backends;
     setup.power_preference = wgpu::PowerPreference::HighPerformance;
@@ -225,7 +229,7 @@ fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         let best = pool
             .into_iter()
             .max_by_key(|adapter| {
-                aurora_client_lib::infrastructure::video::gpu_renderer::score_adapter(&adapter.get_info(), primary_vendor)
+                aurora_video::gpu_renderer::score_adapter(&adapter.get_info(), primary_vendor)
             })
             .cloned()
             .ok_or_else(|| "no compatible wgpu adapter found".to_string())?;
@@ -282,10 +286,10 @@ fn build_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 
 #[cfg(not(target_os = "android"))]
 fn report_gui_failure(message: &str) {
-    let log = aurora_client_lib::config::client_config::resolve_log_path()
+    let log = aurora_client_core::config::client_config::resolve_log_path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "<未配置>".into());
-    let crash = aurora_client_lib::config::client_config::crash_log_path()
+    let crash = aurora_client_core::config::client_config::crash_log_path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "<未配置>".into());
     let details = format!(

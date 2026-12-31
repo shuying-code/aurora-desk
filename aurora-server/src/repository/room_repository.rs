@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aurora_common::proto::{
+use aurora_proto::proto::{
     normalize_code, redact_code, RelayError, RelayServerMessage, ROOM_LIFETIME_SECS,
     SESSION_IDLE_SECS,
 };

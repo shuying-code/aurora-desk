@@ -2,7 +2,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use aurora_common::proto::{DEFAULT_PORT, MAX_WS_MESSAGE};
+use aurora_proto::proto::{DEFAULT_PORT, MAX_WS_MESSAGE};
 
 pub const MAX_ROOMS_DEFAULT: usize = 4096;
 pub const P2P_PORT_DEFAULT: u16 = DEFAULT_PORT;

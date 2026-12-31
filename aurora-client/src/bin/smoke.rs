@@ -6,12 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aurora_client_lib::{
+use aurora_viewer::{
     ControllerCommand, ControllerConfig, ControllerEvent, ControllerSession, ControllerStatus,
     FileDirection, TransportStats,
 };
 #[cfg(windows)]
-use aurora_common::proto::{KeyEvent, MouseButton, MouseEventKind};
+use aurora_proto::proto::{KeyEvent, MouseButton, MouseEventKind};
 
 #[cfg(windows)]
 fn cursor_position() -> Result<(i32, i32), String> {
@@ -53,7 +53,7 @@ struct Args {
 impl Args {
     fn parse() -> Result<Self, String> {
         let mut relay = std::env::var("AURORA_RELAY")
-            .unwrap_or_else(|_| format!("ws://127.0.0.1:{}", aurora_common::proto::DEFAULT_PORT));
+            .unwrap_or_else(|_| format!("ws://127.0.0.1:{}", aurora_proto::proto::DEFAULT_PORT));
         let mut code = std::env::var("AURORA_CODE").unwrap_or_default();
         let mut password = std::env::var("AURORA_PASSWORD").unwrap_or_default();
         let mut output = std::env::var_os("AURORA_SMOKE_OUTPUT")
@@ -70,7 +70,7 @@ impl Args {
         let mut frames_only = false;
         let mut download_dir = std::env::var_os("AURORA_DOWNLOAD_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(aurora_client_lib::service::file_service::default_download_dir);
+            .unwrap_or_else(aurora_viewer::file_service::default_download_dir);
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -374,7 +374,7 @@ async fn run() -> Result<(), String> {
     }
 
     if let Some(upload_path) = args.upload.clone() {
-        let expected_sha = aurora_client_lib::service::file_service::hash_file(&upload_path)
+        let expected_sha = aurora_viewer::file_service::hash_file(&upload_path)
             .map_err(|err| format!("计算上传文件哈希失败: {err}"))?;
         let expected_size = std::fs::metadata(&upload_path)
             .map_err(|err| format!("读取上传文件信息失败: {err}"))?
@@ -411,7 +411,7 @@ async fn run() -> Result<(), String> {
         let (path, saved_name, saved_sha) =
             wait_for_file_completion(&mut session, FileDirection::Download, deadline).await?;
         let actual_sha =
-            aurora_client_lib::service::file_service::hash_file(&path).map_err(|err| format!("计算下载文件哈希失败: {err}"))?;
+            aurora_viewer::file_service::hash_file(&path).map_err(|err| format!("计算下载文件哈希失败: {err}"))?;
         let expected = expected_sha.unwrap_or(saved_sha);
         if saved_sha != expected || actual_sha != expected {
             return Err(format!(
@@ -552,7 +552,7 @@ async fn run() -> Result<(), String> {
     println!("frame size={}x{}", frame.width, frame.height);
     println!("frame monitor={}", frame.monitor_id);
     println!("codec={:?} bytes={}", frame.codec, frame.jpeg_bytes);
-    if frame.codec == aurora_common::proto::Codec::Jpeg {
+    if frame.codec == aurora_proto::proto::Codec::Jpeg {
         println!("jpeg bytes={}", frame.jpeg_bytes);
     }
     println!("frame via_p2p={}", frame.via_p2p);
@@ -579,8 +579,8 @@ async fn run() -> Result<(), String> {
 #[cfg(windows)]
 async fn verify_local_input(
     session: &mut ControllerSession,
-    frame: &aurora_client_lib::RemoteFrame,
-    monitor: &aurora_common::proto::MonitorInfo,
+    frame: &aurora_viewer::RemoteFrame,
+    monitor: &aurora_proto::proto::MonitorInfo,
 ) -> Result<(), String> {
     let before = cursor_position()?;
     let (target_x, target_y) = pick_target(frame.width, frame.height, monitor, before);
@@ -681,7 +681,7 @@ async fn verify_local_input(
     Ok(())
 }
 
-fn save_png(path: &std::path::Path, frame: &aurora_client_lib::RemoteFrame) -> Result<(), String> {
+fn save_png(path: &std::path::Path, frame: &aurora_viewer::RemoteFrame) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|err| format!("创建输出目录失败: {err}"))?;
@@ -712,7 +712,7 @@ fn write_marker(path: Option<&std::path::Path>) -> Result<(), String> {
 async fn wait_for_reconnect(
     session: &mut ControllerSession,
     deadline: tokio::time::Instant,
-) -> Result<aurora_client_lib::RemoteFrame, String> {
+) -> Result<aurora_viewer::RemoteFrame, String> {
     let mut saw_disconnect = false;
     let mut saw_connected = false;
     loop {
@@ -846,7 +846,7 @@ async fn wait_for_file_completion(
 fn pick_target(
     frame_width: u32,
     frame_height: u32,
-    monitor: &aurora_common::proto::MonitorInfo,
+    monitor: &aurora_proto::proto::MonitorInfo,
     current: (i32, i32),
 ) -> (u32, u32) {
     let scale = if monitor.scale_factor.is_finite() && monitor.scale_factor > 0.0 {

@@ -2,8 +2,8 @@
 
 use std::time::Instant;
 
-use aurora_common::p2p::RendezvousServer;
-use aurora_common::proto::{RelayServerMessage, PROTOCOL_VERSION};
+use aurora_p2p::p2p::RendezvousServer;
+use aurora_proto::proto::{RelayServerMessage, PROTOCOL_VERSION};
 
 use crate::{
     model::{P2pStatusInfo, PeerHandle, Role, SessionInfo, StatusResponse},

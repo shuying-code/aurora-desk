@@ -1,10 +1,10 @@
 [package]
 name = "aurora-client"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-rust-version = "1.89"
-description = "Aurora Desk 客户端：统一集成控制端 GUI、被控端 Host、视频编解码、文件/剪贴板同步与双栈网络层"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Aurora Desk 桌面客户端二进制：CLI、后台守护/托盘/本地 Axum 控制台与 Windows UAC 清单（无 cdylib）"
 
 [[bin]]
 name = "aurora-client"
@@ -14,93 +14,41 @@ path = "src/main.rs"
 name = "aurora-smoke"
 path = "src/bin/smoke.rs"
 
-[lib]
-name = "aurora_client_lib"
-path = "src/lib.rs"
-crate-type = ["cdylib", "rlib"]
-
 [dependencies]
-aurora-common = { path = "../aurora-common" }
-anyhow = "1.0"
-async-trait = "0.1"
-axum = { version = "0.8", features = ["ws"] }
-base64 = "0.22"
-bincode = "1.3"
-bytes = "1"
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wgpu", "wayland", "x11", "android-native-activity"] }
-egui = "0.31.1"
-env_logger = "0.11"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-hex = "0.4"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-log = "0.4"
-parking_lot = "0.12"
-rand = "0.8"
-raw-window-handle = "0.6"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-thiserror = "2"
-tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-tracing = "0.1"
-uuid = { version = "1", features = ["v4", "serde"] }
-zeroize = { version = "1.9", features = ["derive"] }
-zune-jpeg = "0.4.14"
-
-[target.'cfg(not(target_os = "android"))'.dependencies]
-arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+aurora-proto = { path = "../crates/aurora-proto" }
+aurora-p2p = { path = "../crates/aurora-p2p" }
+aurora-client-core = { path = "../crates/aurora-client-core" }
+aurora-video = { path = "../crates/aurora-video" }
+aurora-viewer = { path = "../crates/aurora-viewer" }
+aurora-host = { path = "../crates/aurora-host" }
+aurora-ui = { path = "../crates/aurora-ui" }
+anyhow.workspace = true
 auto-launch = "0.5"
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
 clap = { version = "4.5", features = ["derive"] }
-enigo = "0.6.1"
-fast_image_resize = "6"
-mozjpeg = "0.10"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+eframe.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+image.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 tray-icon = "0.20"
-
-[target.'cfg(all(not(windows), not(target_os = "android")))'.dependencies]
-xcap = "0.9.11"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-core-foundation-sys = "0.8"
-
-[target.'cfg(target_os = "android")'.dependencies]
-winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-xcap = "0.9.11"
-wgpu = { version = "24.0", default-features = false, features = ["dx12", "wgsl"] }
-windows = { version = "0.62", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
-] }
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
-    "Win32_System_IO",
-    "Win32_System_JobObjects",
-    "Win32_System_LibraryLoader",
-    "Win32_System_Pipes",
-    "Win32_System_RemoteDesktop",
-    "Win32_System_Services",
-    "Win32_System_StationsAndDesktops",
-    "Win32_System_Threading",
-    "Win32_UI_Controls",
-    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -109,33 +57,4 @@ tempfile = "3"
 
 [features]
 default = []
-screenshot = ["eframe/__screenshot"]
-
-[package.metadata.android]
-apk_name = "aurora-desk-viewer"
-build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
-resources = "android/res"
-package = "io.auroradesk.viewer"
-
-[package.metadata.android.sdk]
-min_sdk_version = 23
-target_sdk_version = 34
-
-[package.metadata.android.application]
-label = "Aurora Desk"
-icon = "@mipmap/ic_launcher"
-
-[package.metadata.android.application.activity]
-config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|layoutDirection|locale|touchscreen|colorMode"
-intent_filter = [{ actions = ["android.intent.action.MAIN"], categories = ["android.intent.category.LAUNCHER", "android.intent.category.LEANBACK_LAUNCHER"] }]
-
-[[package.metadata.android.uses_permission]]
-name = "android.permission.INTERNET"
-
-[[package.metadata.android.uses_feature]]
-name = "android.software.leanback"
-required = false
-
-[package.metadata.android.signing.release]
-path = "android/aurora-desk.jks"
-keystore_password = "aurora-desk-dev"
+screenshot = ["aurora-ui/screenshot"]
