@@ -1,280 +1,280 @@
 <!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <meta name="referrer" content="no-referrer">
-  <meta name="aurora-token" content="__AURORA_TOKEN__">
-  <title>Aurora Desk · 浏览器控制台</title>
-  <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/assets/app.css">
-</head>
-<body>
-  <div class="backdrop" aria-hidden="true">
-    <span class="aurora aurora-a"></span>
-    <span class="aurora aurora-b"></span>
-    <span class="aurora aurora-c"></span>
-    <span class="star-field"></span>
-  </div>
+<html lang="zh-CN"> <!-- HTML 文档根元素 -->
+<head> <!-- 文档头部元数据 -->
+  <meta charset="utf-8"> <!-- 页面元信息 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1"> <!-- 页面元信息 -->
+  <meta name="color-scheme" content="dark"> <!-- 页面元信息 -->
+  <meta name="referrer" content="no-referrer"> <!-- 页面元信息 -->
+  <meta name="aurora-token" content="__AURORA_TOKEN__"> <!-- 页面元信息 -->
+  <title>Aurora Desk · 浏览器控制台</title> <!-- 页面标题 -->
+  <link rel="icon" href="data:,"> <!-- 引入外部资源 -->
+  <link rel="stylesheet" href="/assets/app.css"> <!-- 引入外部资源 -->
+</head> <!-- 闭合 head 标签 -->
+<body> <!-- 页面主体内容 -->
+  <div class="backdrop" aria-hidden="true"> <!-- 布局容器 -->
+    <span class="aurora aurora-a"></span> <!-- 行内文本容器 -->
+    <span class="aurora aurora-b"></span> <!-- 行内文本容器 -->
+    <span class="aurora aurora-c"></span> <!-- 行内文本容器 -->
+    <span class="star-field"></span> <!-- 行内文本容器 -->
+  </div> <!-- 闭合 div 标签 -->
 
-  <div class="app-shell">
-    <header class="topbar glass">
-      <a class="brand" href="#" aria-label="Aurora Desk">
-        <span class="brand-mark">A</span>
-        <span class="brand-copy">
-          <strong>Aurora Desk</strong>
-          <small>浏览器控制台 · 端到端加密</small>
-        </span>
-      </a>
+  <div class="app-shell"> <!-- 布局容器 -->
+    <header class="topbar glass"> <!-- 页面/区块头部 -->
+      <a class="brand" href="#" aria-label="Aurora Desk"> <!-- 超链接 -->
+        <span class="brand-mark">A</span> <!-- 行内文本容器 -->
+        <span class="brand-copy"> <!-- 行内文本容器 -->
+          <strong>Aurora Desk</strong> <!-- strong 元素 -->
+          <small>浏览器控制台 · 端到端加密</small> <!-- small 元素 -->
+        </span> <!-- 闭合 span 标签 -->
+      </a> <!-- 闭合 a 标签 -->
 
-      <div class="top-center">
-        <span class="status-pill idle" id="connection-pill" hidden>
-          <i></i><span id="connection-text">中继检测中…</span>
-        </span>
-        <span class="status-pill subtle" id="background-pill">
-          <i></i><span id="background-text">后台待命</span>
-        </span>
-      </div>
+      <div class="top-center"> <!-- 布局容器 -->
+        <span class="status-pill idle" id="connection-pill" hidden> <!-- 行内文本容器 -->
+          <i></i><span id="connection-text">中继检测中…</span> <!-- i 元素 -->
+        </span> <!-- 闭合 span 标签 -->
+        <span class="status-pill subtle" id="background-pill"> <!-- 行内文本容器 -->
+          <i></i><span id="background-text">后台待命</span> <!-- i 元素 -->
+        </span> <!-- 闭合 span 标签 -->
+      </div> <!-- 闭合 div 标签 -->
 
-      <div class="top-actions">
-        <button class="btn ghost" id="show-client" type="button" title="把桌面客户端窗口带到前台">
-          <span class="btn-icon">◈</span>召唤客户端
-        </button>
-        <button class="btn ghost" id="hide-client" type="button" title="隐藏桌面客户端窗口，进程继续在后台运行">
-          <span class="btn-icon">◌</span>隐藏客户端
-        </button>
-        <button class="btn danger" id="quit-client" type="button">
-          <span class="btn-icon">⏻</span>彻底退出
-        </button>
-      </div>
-    </header>
+      <div class="top-actions"> <!-- 布局容器 -->
+        <button class="btn ghost" id="show-client" type="button" title="把桌面客户端窗口带到前台"> <!-- 操作按钮 -->
+          <span class="btn-icon">◈</span>召唤客户端 <!-- 行内文本容器 -->
+        </button> <!-- 闭合 button 标签 -->
+        <button class="btn ghost" id="hide-client" type="button" title="隐藏桌面客户端窗口，进程继续在后台运行"> <!-- 操作按钮 -->
+          <span class="btn-icon">◌</span>隐藏客户端 <!-- 行内文本容器 -->
+        </button> <!-- 闭合 button 标签 -->
+        <button class="btn danger" id="quit-client" type="button"> <!-- 操作按钮 -->
+          <span class="btn-icon">⏻</span>彻底退出 <!-- 行内文本容器 -->
+        </button> <!-- 闭合 button 标签 -->
+      </div> <!-- 闭合 div 标签 -->
+    </header> <!-- 闭合 header 标签 -->
 
-    <nav class="tabs" aria-label="主导航">
-      <button class="tab active" data-page="connect" type="button">
-        <span class="tab-dot"></span>连接远程
-      </button>
-      <button class="tab" data-page="share" type="button">
-        <span class="tab-dot"></span>允许被控
-      </button>
-      <button class="tab" data-page="settings" type="button">
-        <span class="tab-dot"></span>设置
-      </button>
-      <span class="tabs-fill"></span>
-      <span class="tabs-note" id="hotkey-note">Ctrl+Alt+Shift+A 召唤 / 隐藏客户端</span>
-    </nav>
+    <nav class="tabs" aria-label="主导航"> <!-- 导航栏 -->
+      <button class="tab active" data-page="connect" type="button"> <!-- 操作按钮 -->
+        <span class="tab-dot"></span>连接远程 <!-- 行内文本容器 -->
+      </button> <!-- 闭合 button 标签 -->
+      <button class="tab" data-page="share" type="button"> <!-- 操作按钮 -->
+        <span class="tab-dot"></span>允许被控 <!-- 行内文本容器 -->
+      </button> <!-- 闭合 button 标签 -->
+      <button class="tab" data-page="settings" type="button"> <!-- 操作按钮 -->
+        <span class="tab-dot"></span>设置 <!-- 行内文本容器 -->
+      </button> <!-- 闭合 button 标签 -->
+      <span class="tabs-fill"></span> <!-- 行内文本容器 -->
+      <span class="tabs-note" id="hotkey-note">Ctrl+Alt+Shift+A 召唤 / 隐藏客户端</span> <!-- 行内文本容器 -->
+    </nav> <!-- 闭合 nav 标签 -->
 
-    <main>
-      <section class="page active" id="page-connect">
-        <div class="hero-grid">
-          <section class="hero glass">
-            <p class="eyebrow">REMOTE SESSION</p>
-            <h1>连接另一台 Aurora 设备</h1>
-            <p class="lede">输入对方「允许被控」页上的会话码与密码。Noise 握手、密码派生和画面解密都在本机完成，中继只会看到密文。</p>
+    <main> <!-- 主内容区域 -->
+      <section class="page active" id="page-connect"> <!-- 内容区块 -->
+        <div class="hero-grid"> <!-- 布局容器 -->
+          <section class="hero glass"> <!-- 内容区块 -->
+            <p class="eyebrow">REMOTE SESSION</p> <!-- 段落文本 -->
+            <h1>连接另一台 Aurora 设备</h1> <!-- 一级标题 -->
+            <p class="lede">输入对方「允许被控」页上的会话码与密码。Noise 握手、密码派生和画面解密都在本机完成，中继只会看到密文。</p> <!-- 段落文本 -->
 
-            <div class="session-state" hidden>
-              <span class="state-dot" id="controller-dot"></span>
-              <div class="state-copy">
-                <strong id="controller-status">尚未连接</strong>
-                <small id="controller-detail">支持鼠标、滚轮、键盘与多显示器切换</small>
-              </div>
-              <span class="chip" id="transport-chip">待命</span>
-            </div>
+            <div class="session-state" hidden> <!-- 布局容器 -->
+              <span class="state-dot" id="controller-dot"></span> <!-- 行内文本容器 -->
+              <div class="state-copy"> <!-- 布局容器 -->
+                <strong id="controller-status">尚未连接</strong> <!-- strong 元素 -->
+                <small id="controller-detail">支持鼠标、滚轮、键盘与多显示器切换</small> <!-- small 元素 -->
+              </div> <!-- 闭合 div 标签 -->
+              <span class="chip" id="transport-chip">待命</span> <!-- 行内文本容器 -->
+            </div> <!-- 闭合 div 标签 -->
 
-            <form class="connect-form" id="connect-form" autocomplete="off">
-              <label class="field">
-                <span>会话码</span>
-                <input id="code-input" name="code" placeholder="ABC-DEF-GHI" maxlength="256" spellcheck="false" required>
-              </label>
-              <label class="field">
-                <span>密码</span>
-                <input id="password-input" name="password" type="password" placeholder="可留空（无密码）或输入密码">
-              </label>
-              <button class="btn primary wide" type="submit" id="connect-button">
-                建立加密连接 <span class="arrow">→</span>
-              </button>
-              <button class="btn danger wide" id="connect-cancel" type="button" hidden>
-                退出当前连接
-              </button>
-              <p class="form-hint" id="connect-hint">同一台被控端同时只允许一个主控端。</p>
-            </form>
-          </section>
+            <form class="connect-form" id="connect-form" autocomplete="off"> <!-- 表单容器 -->
+              <label class="field"> <!-- 表单标签 -->
+                <span>会话码</span> <!-- 行内文本容器 -->
+                <input id="code-input" name="code" placeholder="ABC-DEF-GHI" maxlength="256" spellcheck="false" required> <!-- 输入框控件 -->
+              </label> <!-- 闭合 label 标签 -->
+              <label class="field"> <!-- 表单标签 -->
+                <span>密码</span> <!-- 行内文本容器 -->
+                <input id="password-input" name="password" type="password" placeholder="可留空（无密码）或输入密码"> <!-- 输入框控件 -->
+              </label> <!-- 闭合 label 标签 -->
+              <button class="btn primary wide" type="submit" id="connect-button"> <!-- 操作按钮 -->
+                建立加密连接 <span class="arrow">→</span> <!-- 页面文本内容 -->
+              </button> <!-- 闭合 button 标签 -->
+              <button class="btn danger wide" id="connect-cancel" type="button" hidden> <!-- 操作按钮 -->
+                退出当前连接 <!-- 页面文本内容 -->
+              </button> <!-- 闭合 button 标签 -->
+              <p class="form-hint" id="connect-hint">同一台被控端同时只允许一个主控端。</p> <!-- 段落文本 -->
+            </form> <!-- 闭合 form 标签 -->
+          </section> <!-- 闭合 section 标签 -->
 
-          <aside class="side-stack">
-            <section class="glass info-card">
-              <div class="card-head">
-                <span class="card-icon">✦</span>
-                <div><strong>本机后台</strong><small>浏览器与客户端共享同一个进程</small></div>
-              </div>
-              <dl class="facts">
-                <div><dt>后台运行</dt><dd id="fact-background">开启</dd></div>
-                <div><dt>浏览器 UI</dt><dd id="fact-web">监听中</dd></div>
-                <div><dt>全局快捷键</dt><dd id="fact-hotkey">Ctrl+Alt+Shift+A</dd></div>
-              </dl>
-              <p class="fineprint" id="hotkey-warning" hidden></p>
-            </section>
-            <section class="glass info-card">
-              <div class="card-head">
-                <span class="card-icon violet">⛨</span>
-                <div><strong>安全边界</strong><small>本页面仅监听 127.0.0.1</small></div>
-              </div>
-              <ul class="bullet-list">
-                <li>访问令牌随客户端启动随机生成，URL 不公开。</li>
-                <li>密码只在内存中用于派生 PSK，不写入磁盘，也不发给中继。</li>
-                <li>关闭窗口或标签页都不会结束后台进程；只有「彻底退出」会。</li>
-              </ul>
-            </section>
-          </aside>
-        </div>
+          <aside class="side-stack"> <!-- 侧边栏区域 -->
+            <section class="glass info-card"> <!-- 内容区块 -->
+              <div class="card-head"> <!-- 布局容器 -->
+                <span class="card-icon">✦</span> <!-- 行内文本容器 -->
+                <div><strong>本机后台</strong><small>浏览器与客户端共享同一个进程</small></div> <!-- 布局容器 -->
+              </div> <!-- 闭合 div 标签 -->
+              <dl class="facts"> <!-- dl 元素 -->
+                <div><dt>后台运行</dt><dd id="fact-background">开启</dd></div> <!-- 布局容器 -->
+                <div><dt>浏览器 UI</dt><dd id="fact-web">监听中</dd></div> <!-- 布局容器 -->
+                <div><dt>全局快捷键</dt><dd id="fact-hotkey">Ctrl+Alt+Shift+A</dd></div> <!-- 布局容器 -->
+              </dl> <!-- 闭合 dl 标签 -->
+              <p class="fineprint" id="hotkey-warning" hidden></p> <!-- 段落文本 -->
+            </section> <!-- 闭合 section 标签 -->
+            <section class="glass info-card"> <!-- 内容区块 -->
+              <div class="card-head"> <!-- 布局容器 -->
+                <span class="card-icon violet">⛨</span> <!-- 行内文本容器 -->
+                <div><strong>安全边界</strong><small>本页面仅监听 127.0.0.1</small></div> <!-- 布局容器 -->
+              </div> <!-- 闭合 div 标签 -->
+              <ul class="bullet-list"> <!-- 无序列表 -->
+                <li>访问令牌随客户端启动随机生成，URL 不公开。</li> <!-- 列表项 -->
+                <li>密码只在内存中用于派生 PSK，不写入磁盘，也不发给中继。</li> <!-- 列表项 -->
+                <li>关闭窗口或标签页都不会结束后台进程；只有「彻底退出」会。</li> <!-- 列表项 -->
+              </ul> <!-- 闭合 ul 标签 -->
+            </section> <!-- 闭合 section 标签 -->
+          </aside> <!-- 闭合 aside 标签 -->
+        </div> <!-- 闭合 div 标签 -->
 
-        <section class="viewer glass" id="viewer" hidden>
-          <div class="viewer-bar">
-            <div class="viewer-title">
-              <span class="live-dot"></span>
-              <div>
-                <strong id="remote-host">远程桌面</strong>
-                <small id="remote-meta">等待首帧…</small>
-              </div>
-            </div>
-            <div class="viewer-actions">
-              <span class="inline-select">清晰度 · 原画</span>
-              <label class="inline-select" id="monitor-wrap" hidden>
-                <span>显示器</span>
-                <select id="monitor-select"></select>
-              </label>
-              <button class="btn ghost compact" id="keyframe-button" type="button">关键帧</button>
-              <button class="btn danger compact" id="disconnect-button" type="button">退出连接</button>
-            </div>
-          </div>
-          <div class="canvas-wrap" id="canvas-wrap">
-            <canvas id="screen" width="1280" height="720" tabindex="0"></canvas>
-            <div class="canvas-empty" id="canvas-empty">
-              <span class="scan-ring"></span>
-              <strong>等待远端画面…</strong>
-              <small>连接建立后，画面会在这里以原始 JPEG 帧播放</small>
-            </div>
-            <div class="hud hud-left">
-              <span>键鼠接管</span>
-              <small id="hud-input">点击画面后可直接操作远端</small>
-            </div>
-            <div class="hud hud-right" hidden>
-              <span id="hud-transport">加密中继</span>
-              <small id="hud-stats">-- ms · -- Mbps</small>
-            </div>
-          </div>
-          <div class="viewer-foot">
-            <span id="frame-meta">0 × 0 · 0 fps</span>
-            <span id="frame-bytes">JPEG -- KiB</span>
-            <span class="viewer-tip">Ctrl+Alt+Shift+Q 在本机客户端快速断开</span>
-          </div>
-        </section>
-      </section>
+        <section class="viewer glass" id="viewer" hidden> <!-- 内容区块 -->
+          <div class="viewer-bar"> <!-- 布局容器 -->
+            <div class="viewer-title"> <!-- 布局容器 -->
+              <span class="live-dot"></span> <!-- 行内文本容器 -->
+              <div> <!-- 布局容器 -->
+                <strong id="remote-host">远程桌面</strong> <!-- strong 元素 -->
+                <small id="remote-meta">等待首帧…</small> <!-- small 元素 -->
+              </div> <!-- 闭合 div 标签 -->
+            </div> <!-- 闭合 div 标签 -->
+            <div class="viewer-actions"> <!-- 布局容器 -->
+              <span class="inline-select">清晰度 · 原画</span> <!-- 行内文本容器 -->
+              <label class="inline-select" id="monitor-wrap" hidden> <!-- 表单标签 -->
+                <span>显示器</span> <!-- 行内文本容器 -->
+                <select id="monitor-select"></select> <!-- 下拉选择框 -->
+              </label> <!-- 闭合 label 标签 -->
+              <button class="btn ghost compact" id="keyframe-button" type="button">关键帧</button> <!-- 操作按钮 -->
+              <button class="btn danger compact" id="disconnect-button" type="button">退出连接</button> <!-- 操作按钮 -->
+            </div> <!-- 闭合 div 标签 -->
+          </div> <!-- 闭合 div 标签 -->
+          <div class="canvas-wrap" id="canvas-wrap"> <!-- 布局容器 -->
+            <canvas id="screen" width="1280" height="720" tabindex="0"></canvas> <!-- 画布元素 -->
+            <div class="canvas-empty" id="canvas-empty"> <!-- 布局容器 -->
+              <span class="scan-ring"></span> <!-- 行内文本容器 -->
+              <strong>等待远端画面…</strong> <!-- strong 元素 -->
+              <small>连接建立后，画面会在这里以原始 JPEG 帧播放</small> <!-- small 元素 -->
+            </div> <!-- 闭合 div 标签 -->
+            <div class="hud hud-left"> <!-- 布局容器 -->
+              <span>键鼠接管</span> <!-- 行内文本容器 -->
+              <small id="hud-input">点击画面后可直接操作远端</small> <!-- small 元素 -->
+            </div> <!-- 闭合 div 标签 -->
+            <div class="hud hud-right" hidden> <!-- 布局容器 -->
+              <span id="hud-transport">加密中继</span> <!-- 行内文本容器 -->
+              <small id="hud-stats">-- ms · -- Mbps</small> <!-- small 元素 -->
+            </div> <!-- 闭合 div 标签 -->
+          </div> <!-- 闭合 div 标签 -->
+          <div class="viewer-foot"> <!-- 布局容器 -->
+            <span id="frame-meta">0 × 0 · 0 fps</span> <!-- 行内文本容器 -->
+            <span id="frame-bytes">JPEG -- KiB</span> <!-- 行内文本容器 -->
+            <span class="viewer-tip">Ctrl+Alt+Shift+Q 在本机客户端快速断开</span> <!-- 行内文本容器 -->
+          </div> <!-- 闭合 div 标签 -->
+        </section> <!-- 闭合 section 标签 -->
+      </section> <!-- 闭合 section 标签 -->
 
-      <section class="page" id="page-share">
-        <div class="page-head">
-          <div>
-            <p class="eyebrow">HOST SESSION · 本机共享</p>
-            <h1>允许对方控制这台电脑</h1>
-            <p class="lede">分享屏幕、键鼠与文件通道。彻底退出后，所有远程控制立即失效。</p>
-          </div>
-          <span class="status-pill idle" id="share-pill"><i></i><span id="share-pill-text">尚未启动</span></span>
-        </div>
+      <section class="page" id="page-share"> <!-- 内容区块 -->
+        <div class="page-head"> <!-- 布局容器 -->
+          <div> <!-- 布局容器 -->
+            <p class="eyebrow">HOST SESSION · 本机共享</p> <!-- 段落文本 -->
+            <h1>允许对方控制这台电脑</h1> <!-- 一级标题 -->
+            <p class="lede">分享屏幕、键鼠与文件通道。彻底退出后，所有远程控制立即失效。</p> <!-- 段落文本 -->
+          </div> <!-- 闭合 div 标签 -->
+          <span class="status-pill idle" id="share-pill"><i></i><span id="share-pill-text">尚未启动</span></span> <!-- 行内文本容器 -->
+        </div> <!-- 闭合 div 标签 -->
 
-        <div class="share-grid">
-          <section class="glass share-card">
-            <div class="share-top">
-              <div>
-                <span class="label">本次会话码</span>
-                <div class="code-groups" id="share-code">
-                  <span>---</span><span>---</span><span>---</span>
-                </div>
-              </div>
-              <button class="icon-btn" id="copy-code" type="button" title="复制会话码与密码">⧉</button>
-            </div>
-            <div class="share-password">
-              <span class="label">密码</span>
-              <code id="share-password">••••••••••••</code>
-              <button class="icon-btn" id="copy-password" type="button" title="复制会话码与密码">⧉</button>
-            </div>
-            <div class="share-actions">
-              <button class="btn primary" id="share-start" type="button" disabled>被控端始终运行中</button>
-              <button class="btn ghost" id="share-regenerate" type="button">重新生成</button>
-            </div>
-            <p class="hint">被控端始终运行，重新生成会话码后已连接的主控端会被断开。</p>
-          </section>
+        <div class="share-grid"> <!-- 布局容器 -->
+          <section class="glass share-card"> <!-- 内容区块 -->
+            <div class="share-top"> <!-- 布局容器 -->
+              <div> <!-- 布局容器 -->
+                <span class="label">本次会话码</span> <!-- 行内文本容器 -->
+                <div class="code-groups" id="share-code"> <!-- 布局容器 -->
+                  <span>---</span><span>---</span><span>---</span> <!-- 行内文本容器 -->
+                </div> <!-- 闭合 div 标签 -->
+              </div> <!-- 闭合 div 标签 -->
+              <button class="icon-btn" id="copy-code" type="button" title="复制会话码与密码">⧉</button> <!-- 操作按钮 -->
+            </div> <!-- 闭合 div 标签 -->
+            <div class="share-password"> <!-- 布局容器 -->
+              <span class="label">密码</span> <!-- 行内文本容器 -->
+              <code id="share-password">••••••••••••</code> <!-- code 元素 -->
+              <button class="icon-btn" id="copy-password" type="button" title="复制会话码与密码">⧉</button> <!-- 操作按钮 -->
+            </div> <!-- 闭合 div 标签 -->
+            <div class="share-actions"> <!-- 布局容器 -->
+              <button class="btn primary" id="share-start" type="button" disabled>被控端始终运行中</button> <!-- 操作按钮 -->
+              <button class="btn ghost" id="share-regenerate" type="button">重新生成</button> <!-- 操作按钮 -->
+            </div> <!-- 闭合 div 标签 -->
+            <p class="hint">被控端始终运行，重新生成会话码后已连接的主控端会被断开。</p> <!-- 段落文本 -->
+          </section> <!-- 闭合 section 标签 -->
 
-          <aside class="side-stack">
-            <section class="glass info-card">
-              <div class="card-head">
-                <span class="card-icon teal">●</span>
-                <div><strong>共享状态</strong><small id="share-status-text">本机待机</small></div>
-              </div>
-              <p class="message" id="share-message">启动后，把会话码和密码发给对方。</p>
-              <p class="fineprint">屏幕采集由本机进行；不会上传桌面预览或通知内容。</p>
-            </section>
-            <section class="glass info-card">
-              <div class="card-head">
-                <span class="card-icon warning">!</span>
-                <div><strong>分享前检查</strong><small>这些内容可能被对方看到</small></div>
-              </div>
-              <ul class="bullet-list">
-                <li>任务栏、未读消息与系统通知。</li>
-                <li>浏览器标签页与剪贴板内容。</li>
-                <li>屏幕上的密钥、密码或私人文件。</li>
-              </ul>
-            </section>
-          </aside>
-        </div>
-      </section>
+          <aside class="side-stack"> <!-- 侧边栏区域 -->
+            <section class="glass info-card"> <!-- 内容区块 -->
+              <div class="card-head"> <!-- 布局容器 -->
+                <span class="card-icon teal">●</span> <!-- 行内文本容器 -->
+                <div><strong>共享状态</strong><small id="share-status-text">本机待机</small></div> <!-- 布局容器 -->
+              </div> <!-- 闭合 div 标签 -->
+              <p class="message" id="share-message">启动后，把会话码和密码发给对方。</p> <!-- 段落文本 -->
+              <p class="fineprint">屏幕采集由本机进行；不会上传桌面预览或通知内容。</p> <!-- 段落文本 -->
+            </section> <!-- 闭合 section 标签 -->
+            <section class="glass info-card"> <!-- 内容区块 -->
+              <div class="card-head"> <!-- 布局容器 -->
+                <span class="card-icon warning">!</span> <!-- 行内文本容器 -->
+                <div><strong>分享前检查</strong><small>这些内容可能被对方看到</small></div> <!-- 布局容器 -->
+              </div> <!-- 闭合 div 标签 -->
+              <ul class="bullet-list"> <!-- 无序列表 -->
+                <li>任务栏、未读消息与系统通知。</li> <!-- 列表项 -->
+                <li>浏览器标签页与剪贴板内容。</li> <!-- 列表项 -->
+                <li>屏幕上的密钥、密码或私人文件。</li> <!-- 列表项 -->
+              </ul> <!-- 闭合 ul 标签 -->
+            </section> <!-- 闭合 section 标签 -->
+          </aside> <!-- 闭合 aside 标签 -->
+        </div> <!-- 闭合 div 标签 -->
+      </section> <!-- 闭合 section 标签 -->
 
-      <section class="page" id="page-settings">
-        <div class="page-head">
-          <div>
-            <p class="eyebrow">PREFERENCES</p>
-            <h1>设置</h1>
-            <p class="lede">设置只保存在本机。后台运行、浏览器 UI 与全局快捷键保存后立即生效。</p>
-          </div>
-          <span class="save-state" id="save-state">所有更改已保存</span>
-        </div>
-        <form id="settings-form">
-          <div class="settings-grid" id="settings-sections"></div>
-          <div class="settings-foot glass">
-            <p class="fineprint">浏览器 UI 只监听 <code>127.0.0.1</code>，访问令牌随进程随机生成。修改端口后请从客户端重新打开浏览器界面。</p>
-            <div class="settings-actions">
-              <button class="btn ghost" id="settings-reload" type="button">重新读取</button>
-              <button class="btn primary" id="settings-save" type="submit">保存设置</button>
-            </div>
-          </div>
-        </form>
-      </section>
-    </main>
+      <section class="page" id="page-settings"> <!-- 内容区块 -->
+        <div class="page-head"> <!-- 布局容器 -->
+          <div> <!-- 布局容器 -->
+            <p class="eyebrow">PREFERENCES</p> <!-- 段落文本 -->
+            <h1>设置</h1> <!-- 一级标题 -->
+            <p class="lede">设置只保存在本机。后台运行、浏览器 UI 与全局快捷键保存后立即生效。</p> <!-- 段落文本 -->
+          </div> <!-- 闭合 div 标签 -->
+          <span class="save-state" id="save-state">所有更改已保存</span> <!-- 行内文本容器 -->
+        </div> <!-- 闭合 div 标签 -->
+        <form id="settings-form"> <!-- 表单容器 -->
+          <div class="settings-grid" id="settings-sections"></div> <!-- 布局容器 -->
+          <div class="settings-foot glass"> <!-- 布局容器 -->
+            <p class="fineprint">浏览器 UI 只监听 <code>127.0.0.1</code>，访问令牌随进程随机生成。修改端口后请从客户端重新打开浏览器界面。</p> <!-- 段落文本 -->
+            <div class="settings-actions"> <!-- 布局容器 -->
+              <button class="btn ghost" id="settings-reload" type="button">重新读取</button> <!-- 操作按钮 -->
+              <button class="btn primary" id="settings-save" type="submit">保存设置</button> <!-- 操作按钮 -->
+            </div> <!-- 闭合 div 标签 -->
+          </div> <!-- 闭合 div 标签 -->
+        </form> <!-- 闭合 form 标签 -->
+      </section> <!-- 闭合 section 标签 -->
+    </main> <!-- 闭合 main 标签 -->
 
-    <footer class="footer">
-      <span>Aurora Desk · 本机浏览器控制台</span>
-      <span id="footer-meta">--</span>
-    </footer>
-  </div>
+    <footer class="footer"> <!-- 页面/区块底部 -->
+      <span>Aurora Desk · 本机浏览器控制台</span> <!-- 行内文本容器 -->
+      <span id="footer-meta">--</span> <!-- 行内文本容器 -->
+    </footer> <!-- 闭合 footer 标签 -->
+  </div> <!-- 闭合 div 标签 -->
 
-  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <div class="toasts" id="toasts" aria-live="polite"></div> <!-- 布局容器 -->
 
-  <dialog class="quit-dialog" id="quit-dialog">
-    <div class="quit-icon">⏻</div>
-    <h2>彻底退出 Aurora Desk？</h2>
-    <p>这会停止屏幕共享、远程会话、浏览器 UI 与全局快捷键，并结束后台进程。</p>
-    <div class="dialog-actions">
-      <button class="btn ghost" id="quit-cancel" type="button">取消</button>
-      <button class="btn danger" id="quit-confirm" type="button">彻底退出</button>
-    </div>
-  </dialog>
+  <dialog class="quit-dialog" id="quit-dialog"> <!-- dialog 元素 -->
+    <div class="quit-icon">⏻</div> <!-- 布局容器 -->
+    <h2>彻底退出 Aurora Desk？</h2> <!-- 二级标题 -->
+    <p>这会停止屏幕共享、远程会话、浏览器 UI 与全局快捷键，并结束后台进程。</p> <!-- 段落文本 -->
+    <div class="dialog-actions"> <!-- 布局容器 -->
+      <button class="btn ghost" id="quit-cancel" type="button">取消</button> <!-- 操作按钮 -->
+      <button class="btn danger" id="quit-confirm" type="button">彻底退出</button> <!-- 操作按钮 -->
+    </div> <!-- 闭合 div 标签 -->
+  </dialog> <!-- 闭合 dialog 标签 -->
 
-  <div class="shutdown-overlay" id="shutdown-overlay" hidden>
-    <div class="shutdown-card glass">
-      <span class="brand-mark large">A</span>
-      <h2>后台进程已退出</h2>
-      <p>屏幕共享、远程会话和浏览器 UI 都已停止。可以安全关闭此页面。</p>
-    </div>
-  </div>
+  <div class="shutdown-overlay" id="shutdown-overlay" hidden> <!-- 布局容器 -->
+    <div class="shutdown-card glass"> <!-- 布局容器 -->
+      <span class="brand-mark large">A</span> <!-- 行内文本容器 -->
+      <h2>后台进程已退出</h2> <!-- 二级标题 -->
+      <p>屏幕共享、远程会话和浏览器 UI 都已停止。可以安全关闭此页面。</p> <!-- 段落文本 -->
+    </div> <!-- 闭合 div 标签 -->
+  </div> <!-- 闭合 div 标签 -->
 
-  <script src="/assets/app.js"></script>
-</body>
-</html>
+  <script src="/assets/app.js"></script> <!-- 脚本块 -->
+</body> <!-- 闭合 body 标签 -->
+</html> <!-- 闭合 html 标签 -->

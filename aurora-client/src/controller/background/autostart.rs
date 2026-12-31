@@ -5,26 +5,26 @@
 
 /// 根据 `enabled` 同步登录自启动注册状态。该操作幂等；失败会以错误返回，
 /// 供 UI 提示用户而不会导致崩溃。
-pub fn apply(enabled: bool) -> Result<(), String> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = enabled;
-        return Ok(());
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-        let mut builder = auto_launch::AutoLaunchBuilder::new();
-        builder
-            .set_app_name("Aurora Desk")
-            .set_app_path(&executable.to_string_lossy())
-            .set_args(&["--hidden"]);
-        let launcher = builder.build().map_err(|error| error.to_string())?;
-        let result = if enabled {
-            launcher.enable()
-        } else {
-            launcher.disable()
-        };
-        result.map_err(|error| error.to_string())
-    }
-}
+pub fn apply(enabled: bool) -> Result<(), String> { // 定义公开函数 apply
+    #[cfg(target_os = "android")] // 条件编译属性
+    { // 开始代码块
+        let _ = enabled; // 绑定变量 _
+        return Ok(()); // 返回结果
+    } // 结束代码块
+    #[cfg(not(target_os = "android"))] // 条件编译属性
+    { // 开始代码块
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?; // 绑定变量 executable
+        let mut builder = auto_launch::AutoLaunchBuilder::new(); // 声明可变变量 builder
+        builder // 执行语句
+            .set_app_name("Aurora Desk") // 调用方法 set_app_name
+            .set_app_path(&executable.to_string_lossy()) // 调用方法 set_app_path
+            .set_args(&["--hidden"]); // 调用方法 set_args
+        let launcher = builder.build().map_err(|error| error.to_string())?; // 绑定变量 launcher
+        let result = if enabled { // 绑定变量 result
+            launcher.enable() // 执行语句
+        } else { // 否则分支
+            launcher.disable() // 执行语句
+        }; // 结束代码块
+        result.map_err(|error| error.to_string()) // 执行语句
+    } // 结束代码块
+} // 结束代码块

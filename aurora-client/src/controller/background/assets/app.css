@@ -1,659 +1,659 @@
-:root {
-  color-scheme: dark;
-  --bg: #05080d;
-  --space-deep: #070c14;
-  --space-elevated: #0b111b;
-  --space-raised: #0f1724;
-  --glass: rgba(14, 22, 35, 0.68);
-  --glass-strong: rgba(18, 28, 44, 0.88);
-  --line: rgba(178, 211, 255, 0.13);
-  --line-soft: rgba(178, 211, 255, 0.07);
-  --text: #edf6ff;
-  --text-mid: #a8b8cc;
-  --text-low: #7d8fa5;
-  --text-disabled: #586a7f;
-  --accent: #5cd7ff;
-  --accent-ice: #a8f0ff;
-  --accent-violet: #8d7cff;
-  --accent-teal: #4fe3b0;
-  --accent-blue: #3e8dff;
-  --success: #4fe3b0;
-  --warning: #ffc56e;
-  --danger: #ff7b8f;
-  --radius: 18px;
-  --radius-sm: 11px;
-  --font: "Segoe UI Variable", "Segoe UI", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
-  --mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
-}
-
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
-html { min-height: 100%; }
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  overflow-x: hidden;
-  color: var(--text);
-  background: var(--bg);
-  font-family: var(--font);
-  font-size: 14px;
-  line-height: 1.55;
-  -webkit-font-smoothing: antialiased;
-}
-
-button, input, select, textarea { font: inherit; }
-button { color: inherit; }
-h1, h2, h3, p, dl, dd, dt { margin: 0; }
-code { font-family: var(--mono); }
-
-.backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  overflow: hidden;
-  background:
-    radial-gradient(1000px 600px at 8% -12%, rgba(58, 176, 255, 0.25), transparent 62%),
-    radial-gradient(920px 580px at 98% -8%, rgba(136, 84, 255, 0.22), transparent 60%),
-    radial-gradient(800px 560px at 54% 108%, rgba(32, 216, 178, 0.12), transparent 62%),
-    linear-gradient(180deg, #05080d 0%, #070c14 48%, #05080d 100%);
-}
-
-.aurora {
-  position: absolute;
-  display: block;
-  border-radius: 50%;
-  filter: blur(70px);
-  opacity: 0.55;
-  animation: drift 22s ease-in-out infinite alternate;
-}
-
-.aurora-a {
-  width: 620px; height: 420px;
-  left: -160px; top: -180px;
-  background: radial-gradient(circle, rgba(79, 227, 176, 0.2), rgba(92, 215, 255, 0.18), transparent 70%);
-}
-
-.aurora-b {
-  width: 560px; height: 460px;
-  right: -160px; top: -160px;
-  background: radial-gradient(circle, rgba(141, 124, 255, 0.22), rgba(62, 141, 255, 0.12), transparent 70%);
-  animation-delay: -7s;
-}
-
-.aurora-c {
-  width: 700px; height: 380px;
-  left: 32%; bottom: -280px;
-  background: radial-gradient(circle, rgba(32, 216, 178, 0.12), transparent 70%);
-  animation-delay: -13s;
-}
-
-.star-field {
-  position: absolute;
-  inset: 0;
-  opacity: 0.7;
-  background-image:
-    radial-gradient(1px 1px at 12% 22%, rgba(236, 250, 255, 0.8), transparent),
-    radial-gradient(1px 1px at 28% 68%, rgba(178, 224, 255, 0.6), transparent),
-    radial-gradient(1.5px 1.5px at 41% 34%, rgba(255, 255, 255, 0.9), transparent),
-    radial-gradient(1px 1px at 55% 12%, rgba(184, 194, 255, 0.7), transparent),
-    radial-gradient(1px 1px at 67% 76%, rgba(225, 244, 255, 0.8), transparent),
-    radial-gradient(1.5px 1.5px at 79% 28%, rgba(132, 240, 220, 0.7), transparent),
-    radial-gradient(1px 1px at 88% 58%, rgba(255, 255, 255, 0.6), transparent),
-    radial-gradient(1px 1px at 6% 84%, rgba(186, 214, 255, 0.60), transparent),
-    radial-gradient(1px 1px at 34% 92%, rgba(255, 255, 255, 0.45), transparent),
-    radial-gradient(1px 1px at 72% 44%, rgba(205, 237, 255, 0.55), transparent);
-  background-size: 100% 100%;
-}
-
-.app-shell {
-  width: min(1320px, calc(100% - 44px));
-  margin: 0 auto;
-  padding: 22px 0 24px;
-}
-
-.glass {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background:
-    linear-gradient(135deg, rgba(255, 255, 255, 0.035), transparent 38%),
-    var(--glass);
-  box-shadow:
-    0 24px 60px rgba(0, 0, 0, 0.38),
-    inset 0 1px 0 rgba(255, 255, 255, 0.055);
-  backdrop-filter: blur(22px) saturate(1.15);
-}
-
-.topbar {
-  position: sticky;
-  top: 12px;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  gap: 22px;
-  min-height: 70px;
-  padding: 12px 18px;
-  border-radius: 20px;
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 228px;
-  color: inherit;
-  text-decoration: none;
-}
-
-.brand-mark {
-  width: 40px;
-  height: 40px;
-  display: grid;
-  place-items: center;
-  border-radius: 12px;
-  font-weight: 800;
-  font-size: 20px;
-  color: #041018;
-  background: linear-gradient(135deg, #62d5ff, #a5f3fc 46%, #8d7cff);
-  box-shadow: 0 10px 30px rgba(92, 215, 255, 0.26), inset 0 1px 0 rgba(255,255,255,.55);
-}
-
-.brand-mark.large { width: 58px; height: 58px; font-size: 28px; border-radius: 16px; }
-
-.brand-copy { display: flex; flex-direction: column; line-height: 1.25; }
-.brand-copy strong { font-size: 16px; letter-spacing: 0.01em; }
-.brand-copy small { margin-top: 3px; color: var(--text-low); font-size: 10.5px; }
-
-.top-center {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  justify-content: center;
-}
-
-.top-actions { display: flex; align-items: center; gap: 8px; }
-
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 28px;
-  padding: 0 12px;
-  white-space: nowrap;
-  border-radius: 999px;
-  border: 1px solid var(--line-soft);
-  background: rgba(8, 14, 24, 0.48);
-  color: var(--text-mid);
-  font-size: 11.5px;
-}
-
-.status-pill i {
-  width: 7px; height: 7px;
-  border-radius: 50%;
-  background: var(--text-disabled);
-  box-shadow: 0 0 0 4px rgba(88, 106, 127, 0.11);
-}
-
-.status-pill.online { color: #d6fff2; border-color: rgba(79, 227, 176, 0.3); }
-.status-pill.online i { background: var(--success); box-shadow: 0 0 0 4px rgba(79, 227, 176, 0.14), 0 0 16px rgba(79,227,176,.45); }
-.status-pill.working { color: #fff3d7; border-color: rgba(255, 197, 110, 0.32); }
-.status-pill.working i { background: var(--warning); box-shadow: 0 0 0 4px rgba(255, 197, 110, 0.13); animation: pulse 1.6s ease-in-out infinite; }
-.status-pill.offline { color: #ffe1e7; border-color: rgba(255, 123, 143, 0.34); }
-.status-pill.offline i { background: var(--danger); box-shadow: 0 0 0 4px rgba(255, 123, 143, 0.13); }
-.status-pill.subtle { color: var(--text-low); }
-
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  min-height: 34px;
-  padding: 0 14px;
-  border: 1px solid transparent;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--text);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background .18s ease, border-color .18s ease, transform .12s ease, box-shadow .18s ease;
-}
-
-.btn:hover { transform: translateY(-1px); }
-.btn:active { transform: translateY(0); }
-.btn:disabled { opacity: .4; pointer-events: none; }
-
-.btn.ghost {
-  border-color: var(--line);
-  background: rgba(9, 16, 27, 0.46);
-  color: var(--text-mid);
-}
-
-.btn.ghost:hover { color: var(--text); background: rgba(28, 43, 66, 0.55); border-color: rgba(178, 211, 255, 0.22); }
-
-.btn.primary {
-  color: #03121b;
-  background: linear-gradient(135deg, #62d5ff, #8ef4df 52%, #7c8cff);
-  box-shadow: 0 12px 32px rgba(92, 215, 255, 0.22), inset 0 1px 0 rgba(255,255,255,.45);
-}
-
-.btn.primary:hover { box-shadow: 0 16px 40px rgba(92, 215, 255, 0.3), inset 0 1px 0 rgba(255,255,255,.45); }
-
-.btn.danger {
-  color: #ffdbe1;
-  border-color: rgba(255, 123, 143, 0.28);
-  background: rgba(255, 90, 112, 0.1);
-}
-
-.btn.danger:hover { background: rgba(255, 90, 112, 0.18); border-color: rgba(255, 123, 143, 0.45); }
-
-.btn.wide { width: 100%; min-height: 44px; border-radius: 12px; font-size: 13px; }
-.btn.compact { min-height: 30px; padding: 0 11px; font-size: 11px; }
-.btn-icon { font-size: 13px; line-height: 1; opacity: .9; }
-.arrow { font-size: 16px; line-height: 1; margin-left: 2px; }
-
-.tabs {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin: 16px 0 18px;
-  padding: 5px 8px;
-  border: 1px solid var(--line-soft);
-  border-radius: 14px;
-  background: rgba(7, 12, 20, 0.42);
-}
-
-.tab {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 15px;
-  border: 1px solid transparent;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--text-low);
-  font-size: 12.5px;
-  cursor: pointer;
-  transition: all .18s ease;
-}
-
-.tab:hover { color: var(--text-mid); background: rgba(255,255,255,.025); }
-.tab.active {
-  color: var(--text);
-  border-color: var(--line);
-  background: linear-gradient(135deg, rgba(92, 215, 255, 0.09), rgba(141, 124, 255, 0.06));
-}
-.tab.active::after {
-  content: "";
-  position: absolute;
-  left: 14px; right: 14px; bottom: -6px;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--accent), transparent);
-  opacity: .8;
-}
-
-.tab-dot {
-  width: 6px; height: 6px;
-  border-radius: 50%;
-  background: var(--text-disabled);
-}
-.tab.active .tab-dot { background: var(--accent); box-shadow: 0 0 10px rgba(92,215,255,.6); }
-.tabs-fill { flex: 1; }
-.tabs-note { padding-right: 10px; color: var(--text-disabled); font-size: 10.5px; font-family: var(--mono); }
-
-.page { display: none; animation: fade-in .22s ease; }
-.page.active { display: block; }
-
-.hero-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.72fr);
-  gap: 16px;
-  align-items: stretch;
-}
-
-.hero { padding: 34px 36px 30px; position: relative; overflow: hidden; }
-.hero::after {
-  content: "";
-  position: absolute;
-  right: -140px; top: -140px;
-  width: 360px; height: 360px;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(92, 215, 255, 0.12), transparent 65%);
-  pointer-events: none;
-}
-
-.eyebrow {
-  color: var(--accent);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: .19em;
-  margin-bottom: 12px;
-}
-
-h1 { font-size: clamp(28px, 3vw, 38px); line-height: 1.18; letter-spacing: -.025em; font-weight: 700; }
-.lede { max-width: 620px; margin-top: 12px; color: var(--text-mid); font-size: 13px; line-height: 1.8; }
-
-.session-state {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin: 24px 0 20px;
-  padding: 13px 15px;
-  border: 1px solid var(--line-soft);
-  border-radius: 13px;
-  background: rgba(4, 9, 16, 0.28);
-}
-
-.state-dot {
-  width: 10px; height: 10px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--text-disabled);
-  box-shadow: 0 0 0 5px rgba(88, 106, 127, 0.1);
-}
-.state-dot.live { background: var(--success); box-shadow: 0 0 0 5px rgba(79, 227, 176, 0.1), 0 0 18px rgba(79,227,176,.5); }
-.state-dot.working { background: var(--warning); box-shadow: 0 0 0 5px rgba(255, 197, 110, 0.1); animation: pulse 1.5s infinite; }
-.state-dot.error { background: var(--danger); box-shadow: 0 0 0 5px rgba(255, 123, 143, 0.1); }
-
-.state-copy { display: flex; flex-direction: column; flex: 1; min-width: 0; }
-.state-copy strong { font-size: 12.5px; font-weight: 600; }
-.state-copy small { margin-top: 2px; color: var(--text-low); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-.chip {
-  height: 24px;
-  padding: 0 10px;
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--line-soft);
-  border-radius: 999px;
-  color: var(--text-low);
-  font-size: 10px;
-  font-family: var(--mono);
-  white-space: nowrap;
-}
-
-.connect-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 14px; }
-.connect-form .btn, .connect-form .form-hint { grid-column: 1 / -1; }
-
-.field { display: flex; flex-direction: column; gap: 7px; }
-.field > span { color: var(--text-mid); font-size: 10.5px; letter-spacing: .04em; }
-
-.field input, .field select, .settings-field input, .settings-field select {
-  width: 100%;
-  height: 38px;
-  padding: 0 12px;
-  border: 1px solid var(--line-soft);
-  border-radius: 10px;
-  outline: none;
-  color: var(--text);
-  background: rgba(2, 7, 13, 0.58);
-  font-size: 12.5px;
-  transition: border-color .18s ease, box-shadow .18s ease, background .18s ease;
-}
-
-.field input::placeholder { color: var(--text-disabled); }
-.field input:focus, .field select:focus, .settings-field input:focus, .settings-field select:focus {
-  border-color: rgba(92, 215, 255, 0.48);
-  background: rgba(4, 12, 20, 0.76);
-  box-shadow: 0 0 0 3px rgba(92, 215, 255, 0.09);
-}
-
-.form-hint { min-height: 16px; color: var(--text-low); font-size: 10.5px; }
-.form-hint.error { color: var(--danger); }
-
-.side-stack { display: flex; flex-direction: column; gap: 14px; }
-.info-card { padding: 20px; flex: 1; }
-.card-head { display: flex; align-items: flex-start; gap: 11px; margin-bottom: 16px; }
-.card-head > div { display: flex; flex-direction: column; }
-.card-head strong { font-size: 13px; font-weight: 600; }
-.card-head small { margin-top: 2px; color: var(--text-low); font-size: 10px; }
-.card-icon {
-  width: 30px; height: 30px;
-  display: grid;
-  place-items: center;
-  flex: none;
-  border-radius: 9px;
-  background: rgba(92, 215, 255, 0.1);
-  color: var(--accent);
-  font-size: 13px;
-}
-.card-icon.violet { background: rgba(141, 124, 255, 0.1); color: var(--accent-violet); }
-.card-icon.teal { background: rgba(79, 227, 176, 0.1); color: var(--success); }
-.card-icon.warning { background: rgba(255, 197, 110, 0.1); color: var(--warning); }
-
-.facts { display: flex; flex-direction: column; gap: 10px; }
-.facts > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 9px; border-bottom: 1px solid var(--line-soft); }
-.facts > div:last-child { border-bottom: 0; padding-bottom: 0; }
-.facts dt { color: var(--text-low); font-size: 10.5px; }
-.facts dd { color: var(--text-mid); font-size: 10.5px; font-family: var(--mono); text-align: right; word-break: break-all; }
-.fineprint { margin-top: 12px; color: var(--text-disabled); font-size: 10px; line-height: 1.7; }
-.fineprint code { color: var(--text-low); }
-
-.bullet-list { display: flex; flex-direction: column; gap: 9px; padding: 0; margin: 0; list-style: none; }
-.bullet-list li { position: relative; padding-left: 14px; color: var(--text-low); font-size: 10.5px; line-height: 1.65; }
-.bullet-list li::before {
-  content: "";
-  position: absolute;
-  left: 0; top: 7px;
-  width: 4px; height: 4px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 8px rgba(92,215,255,.5);
-}
-
-.viewer { margin-top: 16px; padding: 14px; }
-.viewer-bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 2px 4px 12px; }
-.viewer-title { display: flex; align-items: center; gap: 11px; }
-.viewer-title > div { display: flex; flex-direction: column; }
-.viewer-title strong { font-size: 13px; }
-.viewer-title small { color: var(--text-low); font-size: 10px; margin-top: 1px; }
-.live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); box-shadow: 0 0 0 4px rgba(79,227,176,.1), 0 0 14px rgba(79,227,176,.5); }
-.viewer-actions { display: flex; align-items: center; gap: 7px; }
-
-.inline-select { display: inline-flex; align-items: center; gap: 6px; color: var(--text-low); font-size: 10px; }
-.inline-select select {
-  height: 30px;
-  padding: 0 8px;
-  border: 1px solid var(--line-soft);
-  border-radius: 8px;
-  background: rgba(4, 10, 17, 0.65);
-  color: var(--text-mid);
-  font-size: 10.5px;
-  outline: none;
-}
-
-.canvas-wrap {
-  position: relative;
-  display: grid;
-  place-items: center;
-  min-height: 320px;
-  max-height: calc(100vh - 260px);
-  overflow: hidden;
-  border: 1px solid rgba(92, 215, 255, 0.09);
-  border-radius: 13px;
-  background:
-    radial-gradient(700px 400px at 50% 40%, rgba(18, 34, 53, 0.5), transparent 70%),
-    #03060a;
-}
-
-#screen { display: block; max-width: 100%; max-height: calc(100vh - 260px); cursor: default; outline: none; }
-#screen.remote-cursor-hidden { cursor: none; }
-
-.canvas-empty { position: absolute; display: flex; flex-direction: column; align-items: center; gap: 7px; color: var(--text-low); }
-.canvas-empty strong { color: var(--text-mid); font-size: 13px; font-weight: 500; }
-.canvas-empty small { color: var(--text-disabled); font-size: 10px; }
-.scan-ring {
-  width: 58px; height: 58px;
-  margin-bottom: 6px;
-  border: 1px solid rgba(92, 215, 255, 0.16);
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(92,215,255,.06), transparent 65%);
-  box-shadow: inset 0 0 0 14px rgba(92, 215, 255, 0.02);
-  animation: breathe 2.4s ease-in-out infinite;
-}
-
-.hud {
-  position: absolute;
-  top: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 12px;
-  border: 1px solid var(--line-soft);
-  border-radius: 9px;
-  background: rgba(5, 10, 17, 0.62);
-  backdrop-filter: blur(12px);
-  pointer-events: none;
-}
-.hud-left { left: 12px; }
-.hud-right { right: 12px; text-align: right; }
-.hud span { color: var(--text-mid); font-size: 10px; }
-.hud small { color: var(--text-disabled); font-size: 9px; font-family: var(--mono); }
-
-.viewer-foot { display: flex; align-items: center; gap: 18px; padding: 10px 4px 0; color: var(--text-low); font-size: 10px; }
-.viewer-foot span { font-family: var(--mono); }
-.viewer-tip { margin-left: auto; color: var(--text-disabled); font-family: var(--font) !important; }
-
-.page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 22px; padding: 8px 4px 24px; }
-.page-head .lede { max-width: 660px; }
-.share-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.72fr); gap: 16px; }
-.share-card { padding: 30px 34px; }
-.share-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; }
-.label { color: var(--text-low); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
-.code-groups { display: flex; gap: 10px; margin-top: 10px; }
-.code-groups span {
-  min-width: 108px;
-  padding: 13px 0;
-  text-align: center;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: rgba(2, 7, 13, 0.62);
-  color: var(--accent-ice);
-  font-family: var(--mono);
-  font-size: clamp(20px, 2.4vw, 28px);
-  letter-spacing: .12em;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.035);
-}
-.share-password { display: flex; align-items: center; gap: 12px; margin-top: 20px; padding: 12px 14px; border: 1px solid var(--line-soft); border-radius: 11px; background: rgba(4, 9, 16, 0.3); }
-.share-password code { flex: 1; color: var(--text); font-size: 14px; letter-spacing: .04em; }
-.icon-btn { width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--line-soft); border-radius: 8px; background: transparent; color: var(--text-low); cursor: pointer; transition: all .16s ease; }
-.icon-btn:hover { color: var(--accent); border-color: rgba(92,215,255,.3); background: rgba(92,215,255,.06); }
-.share-actions { display: flex; gap: 9px; margin-top: 24px; }
-.share-actions .btn { min-height: 40px; }
-.hint { margin-top: 14px; color: var(--text-disabled); font-size: 10px; }
-.message { color: var(--text-mid); font-size: 11.5px; line-height: 1.75; }
-
-.save-state { color: var(--success); font-size: 10.5px; white-space: nowrap; }
-.save-state.dirty { color: var(--warning); }
-.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.settings-section { padding: 20px 22px; }
-.settings-section-head { display: flex; align-items: center; gap: 9px; margin-bottom: 6px; }
-.settings-section-head .section-glyph { color: var(--accent); font-size: 13px; }
-.settings-section-head strong { font-size: 13px; }
-.settings-divider { height: 1px; margin: 10px 0 4px; background: var(--line-soft); }
-
-.settings-field { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 46px; padding: 4px 0; }
-.settings-field > .settings-label { display: flex; flex-direction: column; min-width: 150px; }
-.settings-label span { color: var(--text); font-size: 11px; }
-.settings-label small { margin-top: 1px; color: var(--text-disabled); font-size: 9px; line-height: 1.45; }
-.settings-control { width: min(230px, 52%); display: flex; justify-content: flex-end; align-items: center; }
-.settings-control input[type="text"], .settings-control input[type="number"], .settings-control select { height: 32px; font-size: 11px; }
-.settings-control input[type="range"] { width: 132px; accent-color: var(--accent); }
-.settings-note { color: var(--text-mid); font-size: 11px; }
-.range-wrap { display: flex; align-items: center; gap: 9px; }
-.range-value { min-width: 52px; text-align: right; color: var(--text-mid); font-family: var(--mono); font-size: 10px; }
-.switch { position: relative; display: inline-flex; width: 38px; height: 21px; flex: none; }
-.switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 2; }
-.switch span { position: absolute; inset: 0; border: 1px solid rgba(205,232,255,.12); border-radius: 999px; background: rgba(156,179,202,.13); transition: all .18s ease; }
-.switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 13px; height: 13px; border-radius: 50%; background: #9daec2; transition: all .18s ease; }
-.switch input:checked + span { background: rgba(79, 227, 176, 0.32); border-color: rgba(79,227,176,.35); }
-.switch input:checked + span::after { left: 20px; background: #f0feff; }
-
-.settings-foot { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-top: 14px; padding: 14px 18px; }
-.settings-foot .fineprint { margin: 0; max-width: 680px; }
-.settings-actions { display: flex; gap: 8px; flex: none; }
-
-.footer { display: flex; justify-content: space-between; padding: 18px 6px 4px; color: var(--text-disabled); font-size: 9.5px; }
-
-.toasts { position: fixed; right: 24px; bottom: 24px; z-index: 80; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
-.toast {
-  min-width: 240px;
-  max-width: 380px;
-  padding: 11px 14px;
-  border: 1px solid var(--line);
-  border-radius: 11px;
-  background: rgba(12, 20, 32, 0.94);
-  color: var(--text-mid);
-  font-size: 11px;
-  box-shadow: 0 16px 48px rgba(0,0,0,.45);
-  backdrop-filter: blur(16px);
-  animation: toast-in .2s ease;
-}
-.toast.success { border-color: rgba(79,227,176,.3); color: #d9fff4; }
-.toast.error { border-color: rgba(255,123,143,.35); color: #ffe2e7; }
-.toast.warning { border-color: rgba(255,197,110,.35); color: #fff2d8; }
-
-.quit-dialog {
-  width: min(430px, calc(100% - 40px));
-  padding: 28px;
-  border: 1px solid var(--line);
-  border-radius: 20px;
-  background: var(--glass-strong);
-  color: var(--text);
-  box-shadow: 0 30px 90px rgba(0,0,0,.6);
-  backdrop-filter: blur(26px);
-}
-.quit-dialog::backdrop { background: rgba(2, 5, 9, 0.72); backdrop-filter: blur(4px); }
-.quit-icon { width: 42px; height: 42px; display: grid; place-items: center; margin-bottom: 16px; border-radius: 12px; color: var(--danger); background: rgba(255,123,143,.1); font-size: 19px; }
-.quit-dialog h2 { font-size: 20px; }
-.quit-dialog p { margin-top: 10px; color: var(--text-low); font-size: 11.5px; line-height: 1.75; }
-.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
-
-.shutdown-overlay { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; background: rgba(3, 6, 10, 0.88); backdrop-filter: blur(10px); }
-.shutdown-card { width: min(420px, calc(100% - 40px)); padding: 34px; text-align: center; }
-.shutdown-card .brand-mark { margin: 0 auto 18px; }
-.shutdown-card h2 { font-size: 21px; }
-.shutdown-card p { margin-top: 10px; color: var(--text-low); font-size: 11.5px; line-height: 1.8; }
-
-@keyframes drift { from { transform: translate3d(0, 0, 0) scale(1); } to { transform: translate3d(28px, 18px, 0) scale(1.08); } }
-@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
-@keyframes breathe { 0%, 100% { transform: scale(.94); opacity: .65; } 50% { transform: scale(1.04); opacity: 1; } }
-@keyframes fade-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
-@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-
-@media (max-width: 1120px) {
-  .topbar { flex-wrap: wrap; gap: 12px; }
-  .top-center { order: 3; flex-basis: 100%; justify-content: flex-start; }
-  .hero-grid, .share-grid { grid-template-columns: 1fr; }
-  .side-stack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-
-@media (max-width: 820px) {
-  .app-shell { width: min(100% - 24px, 1320px); padding-top: 12px; }
-  .topbar { position: relative; top: 0; padding: 12px; }
-  .brand { min-width: 0; flex: 1; }
-  .brand-copy small { display: none; }
-  .top-actions { width: 100%; justify-content: flex-end; }
-  .top-actions .btn { flex: 1; padding: 0 6px; }
-  .tabs-note { display: none; }
-  .hero { padding: 26px 22px; }
-  .connect-form { grid-template-columns: 1fr; }
-  .side-stack { grid-template-columns: 1fr; }
-  .settings-grid { grid-template-columns: 1fr; }
-  .share-card { padding: 24px 20px; }
-  .code-groups span { min-width: 0; flex: 1; font-size: 20px; }
-  .settings-field { align-items: flex-start; flex-direction: column; gap: 6px; padding: 7px 0; }
-  .settings-control { width: 100%; justify-content: flex-start; }
-  .settings-control input[type="text"], .settings-control input[type="number"], .settings-control select { width: 100%; }
-  .settings-foot { flex-direction: column; align-items: flex-start; }
-  .page-head { flex-direction: column; align-items: flex-start; }
-  .viewer-tip { display: none; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
-}
+:root { /* 样式选择器规则 */
+  color-scheme: dark; /* 设置样式属性 color-scheme */
+  --bg: #05080d; /* 设置样式属性 --bg */
+  --space-deep: #070c14; /* 设置样式属性 --space-deep */
+  --space-elevated: #0b111b; /* 设置样式属性 --space-elevated */
+  --space-raised: #0f1724; /* 设置样式属性 --space-raised */
+  --glass: rgba(14, 22, 35, 0.68); /* 设置样式属性 --glass */
+  --glass-strong: rgba(18, 28, 44, 0.88); /* 设置样式属性 --glass-strong */
+  --line: rgba(178, 211, 255, 0.13); /* 设置样式属性 --line */
+  --line-soft: rgba(178, 211, 255, 0.07); /* 设置样式属性 --line-soft */
+  --text: #edf6ff; /* 设置样式属性 --text */
+  --text-mid: #a8b8cc; /* 设置样式属性 --text-mid */
+  --text-low: #7d8fa5; /* 设置样式属性 --text-low */
+  --text-disabled: #586a7f; /* 设置样式属性 --text-disabled */
+  --accent: #5cd7ff; /* 设置样式属性 --accent */
+  --accent-ice: #a8f0ff; /* 设置样式属性 --accent-ice */
+  --accent-violet: #8d7cff; /* 设置样式属性 --accent-violet */
+  --accent-teal: #4fe3b0; /* 设置样式属性 --accent-teal */
+  --accent-blue: #3e8dff; /* 设置样式属性 --accent-blue */
+  --success: #4fe3b0; /* 设置样式属性 --success */
+  --warning: #ffc56e; /* 设置样式属性 --warning */
+  --danger: #ff7b8f; /* 设置样式属性 --danger */
+  --radius: 18px; /* 设置样式属性 --radius */
+  --radius-sm: 11px; /* 设置样式属性 --radius-sm */
+  --font: "Segoe UI Variable", "Segoe UI", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; /* 设置样式属性 --font */
+  --mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace; /* 设置样式属性 --mono */
+} /* 结束样式规则 */
+
+* { box-sizing: border-box; } /* CSS 样式定义 */
+[hidden] { display: none !important; } /* CSS 样式定义 */
+html { min-height: 100%; } /* CSS 样式定义 */
+
+body { /* 样式选择器规则 */
+  margin: 0; /* 设置样式属性 margin */
+  min-height: 100vh; /* 设置样式属性 min-height */
+  overflow-x: hidden; /* 设置样式属性 overflow-x */
+  color: var(--text); /* 设置样式属性 color */
+  background: var(--bg); /* 设置样式属性 background */
+  font-family: var(--font); /* 设置样式属性 font-family */
+  font-size: 14px; /* 设置样式属性 font-size */
+  line-height: 1.55; /* 设置样式属性 line-height */
+  -webkit-font-smoothing: antialiased; /* 设置样式属性 -webkit-font-smoothing */
+} /* 结束样式规则 */
+
+button, input, select, textarea { font: inherit; } /* CSS 样式定义 */
+button { color: inherit; } /* CSS 样式定义 */
+h1, h2, h3, p, dl, dd, dt { margin: 0; } /* CSS 样式定义 */
+code { font-family: var(--mono); } /* CSS 样式定义 */
+
+.backdrop { /* 样式选择器规则 */
+  position: fixed; /* 设置样式属性 position */
+  inset: 0; /* 设置样式属性 inset */
+  z-index: -1; /* 设置样式属性 z-index */
+  overflow: hidden; /* 设置样式属性 overflow */
+  background: /* 设置样式属性 background */
+    radial-gradient(1000px 600px at 8% -12%, rgba(58, 176, 255, 0.25), transparent 62%), /* CSS 样式定义 */
+    radial-gradient(920px 580px at 98% -8%, rgba(136, 84, 255, 0.22), transparent 60%), /* CSS 样式定义 */
+    radial-gradient(800px 560px at 54% 108%, rgba(32, 216, 178, 0.12), transparent 62%), /* CSS 样式定义 */
+    linear-gradient(180deg, #05080d 0%, #070c14 48%, #05080d 100%); /* CSS 样式定义 */
+} /* 结束样式规则 */
+
+.aurora { /* 样式选择器规则 */
+  position: absolute; /* 设置样式属性 position */
+  display: block; /* 设置样式属性 display */
+  border-radius: 50%; /* 设置样式属性 border-radius */
+  filter: blur(70px); /* 设置样式属性 filter */
+  opacity: 0.55; /* 设置样式属性 opacity */
+  animation: drift 22s ease-in-out infinite alternate; /* 设置样式属性 animation */
+} /* 结束样式规则 */
+
+.aurora-a { /* 样式选择器规则 */
+  width: 620px; height: 420px; /* 设置样式属性 width */
+  left: -160px; top: -180px; /* 设置样式属性 left */
+  background: radial-gradient(circle, rgba(79, 227, 176, 0.2), rgba(92, 215, 255, 0.18), transparent 70%); /* 设置样式属性 background */
+} /* 结束样式规则 */
+
+.aurora-b { /* 样式选择器规则 */
+  width: 560px; height: 460px; /* 设置样式属性 width */
+  right: -160px; top: -160px; /* 设置样式属性 right */
+  background: radial-gradient(circle, rgba(141, 124, 255, 0.22), rgba(62, 141, 255, 0.12), transparent 70%); /* 设置样式属性 background */
+  animation-delay: -7s; /* 设置样式属性 animation-delay */
+} /* 结束样式规则 */
+
+.aurora-c { /* 样式选择器规则 */
+  width: 700px; height: 380px; /* 设置样式属性 width */
+  left: 32%; bottom: -280px; /* 设置样式属性 left */
+  background: radial-gradient(circle, rgba(32, 216, 178, 0.12), transparent 70%); /* 设置样式属性 background */
+  animation-delay: -13s; /* 设置样式属性 animation-delay */
+} /* 结束样式规则 */
+
+.star-field { /* 样式选择器规则 */
+  position: absolute; /* 设置样式属性 position */
+  inset: 0; /* 设置样式属性 inset */
+  opacity: 0.7; /* 设置样式属性 opacity */
+  background-image: /* 设置样式属性 background-image */
+    radial-gradient(1px 1px at 12% 22%, rgba(236, 250, 255, 0.8), transparent), /* CSS 样式定义 */
+    radial-gradient(1px 1px at 28% 68%, rgba(178, 224, 255, 0.6), transparent), /* CSS 样式定义 */
+    radial-gradient(1.5px 1.5px at 41% 34%, rgba(255, 255, 255, 0.9), transparent), /* CSS 样式定义 */
+    radial-gradient(1px 1px at 55% 12%, rgba(184, 194, 255, 0.7), transparent), /* CSS 样式定义 */
+    radial-gradient(1px 1px at 67% 76%, rgba(225, 244, 255, 0.8), transparent), /* CSS 样式定义 */
+    radial-gradient(1.5px 1.5px at 79% 28%, rgba(132, 240, 220, 0.7), transparent), /* CSS 样式定义 */
+    radial-gradient(1px 1px at 88% 58%, rgba(255, 255, 255, 0.6), transparent), /* CSS 样式定义 */
+    radial-gradient(1px 1px at 6% 84%, rgba(186, 214, 255, 0.60), transparent), /* CSS 样式定义 */
+    radial-gradient(1px 1px at 34% 92%, rgba(255, 255, 255, 0.45), transparent), /* CSS 样式定义 */
+    radial-gradient(1px 1px at 72% 44%, rgba(205, 237, 255, 0.55), transparent); /* CSS 样式定义 */
+  background-size: 100% 100%; /* 设置样式属性 background-size */
+} /* 结束样式规则 */
+
+.app-shell { /* 样式选择器规则 */
+  width: min(1320px, calc(100% - 44px)); /* 设置样式属性 width */
+  margin: 0 auto; /* 设置样式属性 margin */
+  padding: 22px 0 24px; /* 设置样式属性 padding */
+} /* 结束样式规则 */
+
+.glass { /* 样式选择器规则 */
+  border: 1px solid var(--line); /* 设置样式属性 border */
+  border-radius: var(--radius); /* 设置样式属性 border-radius */
+  background: /* 设置样式属性 background */
+    linear-gradient(135deg, rgba(255, 255, 255, 0.035), transparent 38%), /* CSS 样式定义 */
+    var(--glass); /* CSS 样式定义 */
+  box-shadow: /* 设置样式属性 box-shadow */
+    0 24px 60px rgba(0, 0, 0, 0.38), /* CSS 样式定义 */
+    inset 0 1px 0 rgba(255, 255, 255, 0.055); /* CSS 样式定义 */
+  backdrop-filter: blur(22px) saturate(1.15); /* 设置样式属性 backdrop-filter */
+} /* 结束样式规则 */
+
+.topbar { /* 样式选择器规则 */
+  position: sticky; /* 设置样式属性 position */
+  top: 12px; /* 设置样式属性 top */
+  z-index: 20; /* 设置样式属性 z-index */
+  display: flex; /* 设置样式属性 display */
+  align-items: center; /* 设置样式属性 align-items */
+  gap: 22px; /* 设置样式属性 gap */
+  min-height: 70px; /* 设置样式属性 min-height */
+  padding: 12px 18px; /* 设置样式属性 padding */
+  border-radius: 20px; /* 设置样式属性 border-radius */
+} /* 结束样式规则 */
+
+.brand { /* 样式选择器规则 */
+  display: flex; /* 设置样式属性 display */
+  align-items: center; /* 设置样式属性 align-items */
+  gap: 12px; /* 设置样式属性 gap */
+  min-width: 228px; /* 设置样式属性 min-width */
+  color: inherit; /* 设置样式属性 color */
+  text-decoration: none; /* 设置样式属性 text-decoration */
+} /* 结束样式规则 */
+
+.brand-mark { /* 样式选择器规则 */
+  width: 40px; /* 设置样式属性 width */
+  height: 40px; /* 设置样式属性 height */
+  display: grid; /* 设置样式属性 display */
+  place-items: center; /* 设置样式属性 place-items */
+  border-radius: 12px; /* 设置样式属性 border-radius */
+  font-weight: 800; /* 设置样式属性 font-weight */
+  font-size: 20px; /* 设置样式属性 font-size */
+  color: #041018; /* 设置样式属性 color */
+  background: linear-gradient(135deg, #62d5ff, #a5f3fc 46%, #8d7cff); /* 设置样式属性 background */
+  box-shadow: 0 10px 30px rgba(92, 215, 255, 0.26), inset 0 1px 0 rgba(255,255,255,.55); /* 设置样式属性 box-shadow */
+} /* 结束样式规则 */
+
+.brand-mark.large { width: 58px; height: 58px; font-size: 28px; border-radius: 16px; } /* CSS 样式定义 */
+
+.brand-copy { display: flex; flex-direction: column; line-height: 1.25; } /* CSS 样式定义 */
+.brand-copy strong { font-size: 16px; letter-spacing: 0.01em; } /* CSS 样式定义 */
+.brand-copy small { margin-top: 3px; color: var(--text-low); font-size: 10.5px; } /* CSS 样式定义 */
+
+.top-center { /* 样式选择器规则 */
+  display: flex; /* 设置样式属性 display */
+  align-items: center; /* 设置样式属性 align-items */
+  gap: 8px; /* 设置样式属性 gap */
+  flex: 1; /* 设置样式属性 flex */
+  justify-content: center; /* 设置样式属性 justify-content */
+} /* 结束样式规则 */
+
+.top-actions { display: flex; align-items: center; gap: 8px; } /* CSS 样式定义 */
+
+.status-pill { /* 样式选择器规则 */
+  display: inline-flex; /* 设置样式属性 display */
+  align-items: center; /* 设置样式属性 align-items */
+  gap: 8px; /* 设置样式属性 gap */
+  height: 28px; /* 设置样式属性 height */
+  padding: 0 12px; /* 设置样式属性 padding */
+  white-space: nowrap; /* 设置样式属性 white-space */
+  border-radius: 999px; /* 设置样式属性 border-radius */
+  border: 1px solid var(--line-soft); /* 设置样式属性 border */
+  background: rgba(8, 14, 24, 0.48); /* 设置样式属性 background */
+  color: var(--text-mid); /* 设置样式属性 color */
+  font-size: 11.5px; /* 设置样式属性 font-size */
+} /* 结束样式规则 */
+
+.status-pill i { /* 样式选择器规则 */
+  width: 7px; height: 7px; /* 设置样式属性 width */
+  border-radius: 50%; /* 设置样式属性 border-radius */
+  background: var(--text-disabled); /* 设置样式属性 background */
+  box-shadow: 0 0 0 4px rgba(88, 106, 127, 0.11); /* 设置样式属性 box-shadow */
+} /* 结束样式规则 */
+
+.status-pill.online { color: #d6fff2; border-color: rgba(79, 227, 176, 0.3); } /* CSS 样式定义 */
+.status-pill.online i { background: var(--success); box-shadow: 0 0 0 4px rgba(79, 227, 176, 0.14), 0 0 16px rgba(79,227,176,.45); } /* CSS 样式定义 */
+.status-pill.working { color: #fff3d7; border-color: rgba(255, 197, 110, 0.32); } /* CSS 样式定义 */
+.status-pill.working i { background: var(--warning); box-shadow: 0 0 0 4px rgba(255, 197, 110, 0.13); animation: pulse 1.6s ease-in-out infinite; } /* CSS 样式定义 */
+.status-pill.offline { color: #ffe1e7; border-color: rgba(255, 123, 143, 0.34); } /* CSS 样式定义 */
+.status-pill.offline i { background: var(--danger); box-shadow: 0 0 0 4px rgba(255, 123, 143, 0.13); } /* CSS 样式定义 */
+.status-pill.subtle { color: var(--text-low); } /* CSS 样式定义 */
+
+.btn { /* 样式选择器规则 */
+  display: inline-flex; /* 设置样式属性 display */
+  align-items: center; /* 设置样式属性 align-items */
+  justify-content: center; /* 设置样式属性 justify-content */
+  gap: 7px; /* 设置样式属性 gap */
+  min-height: 34px; /* 设置样式属性 min-height */
+  padding: 0 14px; /* 设置样式属性 padding */
+  border: 1px solid transparent; /* 设置样式属性 border */
+  border-radius: 10px; /* 设置样式属性 border-radius */
+  background: transparent; /* 设置样式属性 background */
+  color: var(--text); /* 设置样式属性 color */
+  font-size: 12px; /* 设置样式属性 font-size */
+  font-weight: 600; /* 设置样式属性 font-weight */
+  white-space: nowrap; /* 设置样式属性 white-space */
+  cursor: pointer; /* 设置样式属性 cursor */
+  transition: background .18s ease, border-color .18s ease, transform .12s ease, box-shadow .18s ease; /* 设置样式属性 transition */
+} /* 结束样式规则 */
+
+.btn:hover { transform: translateY(-1px); } /* CSS 样式定义 */
+.btn:active { transform: translateY(0); } /* CSS 样式定义 */
+.btn:disabled { opacity: .4; pointer-events: none; } /* CSS 样式定义 */
+
+.btn.ghost { /* 样式选择器规则 */
+  border-color: var(--line); /* 设置样式属性 border-color */
+  background: rgba(9, 16, 27, 0.46); /* 设置样式属性 background */
+  color: var(--text-mid); /* 设置样式属性 color */
+} /* 结束样式规则 */
+
+.btn.ghost:hover { color: var(--text); background: rgba(28, 43, 66, 0.55); border-color: rgba(178, 211, 255, 0.22); } /* CSS 样式定义 */
+
+.btn.primary { /* 样式选择器规则 */
+  color: #03121b; /* 设置样式属性 color */
+  background: linear-gradient(135deg, #62d5ff, #8ef4df 52%, #7c8cff); /* 设置样式属性 background */
+  box-shadow: 0 12px 32px rgba(92, 215, 255, 0.22), inset 0 1px 0 rgba(255,255,255,.45); /* 设置样式属性 box-shadow */
+} /* 结束样式规则 */
+
+.btn.primary:hover { box-shadow: 0 16px 40px rgba(92, 215, 255, 0.3), inset 0 1px 0 rgba(255,255,255,.45); } /* CSS 样式定义 */
+
+.btn.danger { /* 样式选择器规则 */
+  color: #ffdbe1; /* 设置样式属性 color */
+  border-color: rgba(255, 123, 143, 0.28); /* 设置样式属性 border-color */
+  background: rgba(255, 90, 112, 0.1); /* 设置样式属性 background */
+} /* 结束样式规则 */
+
+.btn.danger:hover { background: rgba(255, 90, 112, 0.18); border-color: rgba(255, 123, 143, 0.45); } /* CSS 样式定义 */
+
+.btn.wide { width: 100%; min-height: 44px; border-radius: 12px; font-size: 13px; } /* CSS 样式定义 */
+.btn.compact { min-height: 30px; padding: 0 11px; font-size: 11px; } /* CSS 样式定义 */
+.btn-icon { font-size: 13px; line-height: 1; opacity: .9; } /* CSS 样式定义 */
+.arrow { font-size: 16px; line-height: 1; margin-left: 2px; } /* CSS 样式定义 */
+
+.tabs { /* 样式选择器规则 */
+  display: flex; /* 设置样式属性 display */
+  align-items: center; /* 设置样式属性 align-items */
+  gap: 5px; /* 设置样式属性 gap */
+  margin: 16px 0 18px; /* 设置样式属性 margin */
+  padding: 5px 8px; /* 设置样式属性 padding */
+  border: 1px solid var(--line-soft); /* 设置样式属性 border */
+  border-radius: 14px; /* 设置样式属性 border-radius */
+  background: rgba(7, 12, 20, 0.42); /* 设置样式属性 background */
+} /* 结束样式规则 */
+
+.tab { /* 样式选择器规则 */
+  position: relative; /* 设置样式属性 position */
+  display: inline-flex; /* 设置样式属性 display */
+  align-items: center; /* 设置样式属性 align-items */
+  gap: 8px; /* 设置样式属性 gap */
+  height: 34px; /* 设置样式属性 height */
+  padding: 0 15px; /* 设置样式属性 padding */
+  border: 1px solid transparent; /* 设置样式属性 border */
+  border-radius: 10px; /* 设置样式属性 border-radius */
+  background: transparent; /* 设置样式属性 background */
+  color: var(--text-low); /* 设置样式属性 color */
+  font-size: 12.5px; /* 设置样式属性 font-size */
+  cursor: pointer; /* 设置样式属性 cursor */
+  transition: all .18s ease; /* 设置样式属性 transition */
+} /* 结束样式规则 */
+
+.tab:hover { color: var(--text-mid); background: rgba(255,255,255,.025); } /* CSS 样式定义 */
+.tab.active { /* 样式选择器规则 */
+  color: var(--text); /* 设置样式属性 color */
+  border-color: var(--line); /* 设置样式属性 border-color */
+  background: linear-gradient(135deg, rgba(92, 215, 255, 0.09), rgba(141, 124, 255, 0.06)); /* 设置样式属性 background */
+} /* 结束样式规则 */
+.tab.active::after { /* 样式选择器规则 */
+  content: ""; /* 设置样式属性 content */
+  position: absolute; /* 设置样式属性 position */
+  left: 14px; right: 14px; bottom: -6px; /* 设置样式属性 left */
+  height: 1px; /* 设置样式属性 height */
+  background: linear-gradient(90deg, transparent, var(--accent), transparent); /* 设置样式属性 background */
+  opacity: .8; /* 设置样式属性 opacity */
+} /* 结束样式规则 */
+
+.tab-dot { /* 样式选择器规则 */
+  width: 6px; height: 6px; /* 设置样式属性 width */
+  border-radius: 50%; /* 设置样式属性 border-radius */
+  background: var(--text-disabled); /* 设置样式属性 background */
+} /* 结束样式规则 */
+.tab.active .tab-dot { background: var(--accent); box-shadow: 0 0 10px rgba(92,215,255,.6); } /* CSS 样式定义 */
+.tabs-fill { flex: 1; } /* CSS 样式定义 */
+.tabs-note { padding-right: 10px; color: var(--text-disabled); font-size: 10.5px; font-family: var(--mono); } /* CSS 样式定义 */
+
+.page { display: none; animation: fade-in .22s ease; } /* CSS 样式定义 */
+.page.active { display: block; } /* CSS 样式定义 */
+
+.hero-grid { /* 样式选择器规则 */
+  display: grid; /* 设置样式属性 display */
+  grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.72fr); /* 设置样式属性 grid-template-columns */
+  gap: 16px; /* 设置样式属性 gap */
+  align-items: stretch; /* 设置样式属性 align-items */
+} /* 结束样式规则 */
+
+.hero { padding: 34px 36px 30px; position: relative; overflow: hidden; } /* CSS 样式定义 */
+.hero::after { /* 样式选择器规则 */
+  content: ""; /* 设置样式属性 content */
+  position: absolute; /* 设置样式属性 position */
+  right: -140px; top: -140px; /* 设置样式属性 right */
+  width: 360px; height: 360px; /* 设置样式属性 width */
+  border-radius: 50%; /* 设置样式属性 border-radius */
+  background: radial-gradient(circle, rgba(92, 215, 255, 0.12), transparent 65%); /* 设置样式属性 background */
+  pointer-events: none; /* 设置样式属性 pointer-events */
+} /* 结束样式规则 */
+
+.eyebrow { /* 样式选择器规则 */
+  color: var(--accent); /* 设置样式属性 color */
+  font-size: 10px; /* 设置样式属性 font-size */
+  font-weight: 700; /* 设置样式属性 font-weight */
+  letter-spacing: .19em; /* 设置样式属性 letter-spacing */
+  margin-bottom: 12px; /* 设置样式属性 margin-bottom */
+} /* 结束样式规则 */
+
+h1 { font-size: clamp(28px, 3vw, 38px); line-height: 1.18; letter-spacing: -.025em; font-weight: 700; } /* CSS 样式定义 */
+.lede { max-width: 620px; margin-top: 12px; color: var(--text-mid); font-size: 13px; line-height: 1.8; } /* CSS 样式定义 */
+
+.session-state { /* 样式选择器规则 */
+  display: flex; /* 设置样式属性 display */
+  align-items: center; /* 设置样式属性 align-items */
+  gap: 12px; /* 设置样式属性 gap */
+  margin: 24px 0 20px; /* 设置样式属性 margin */
+  padding: 13px 15px; /* 设置样式属性 padding */
+  border: 1px solid var(--line-soft); /* 设置样式属性 border */
+  border-radius: 13px; /* 设置样式属性 border-radius */
+  background: rgba(4, 9, 16, 0.28); /* 设置样式属性 background */
+} /* 结束样式规则 */
+
+.state-dot { /* 样式选择器规则 */
+  width: 10px; height: 10px; /* 设置样式属性 width */
+  border-radius: 50%; /* 设置样式属性 border-radius */
+  flex: none; /* 设置样式属性 flex */
+  background: var(--text-disabled); /* 设置样式属性 background */
+  box-shadow: 0 0 0 5px rgba(88, 106, 127, 0.1); /* 设置样式属性 box-shadow */
+} /* 结束样式规则 */
+.state-dot.live { background: var(--success); box-shadow: 0 0 0 5px rgba(79, 227, 176, 0.1), 0 0 18px rgba(79,227,176,.5); } /* CSS 样式定义 */
+.state-dot.working { background: var(--warning); box-shadow: 0 0 0 5px rgba(255, 197, 110, 0.1); animation: pulse 1.5s infinite; } /* CSS 样式定义 */
+.state-dot.error { background: var(--danger); box-shadow: 0 0 0 5px rgba(255, 123, 143, 0.1); } /* CSS 样式定义 */
+
+.state-copy { display: flex; flex-direction: column; flex: 1; min-width: 0; } /* CSS 样式定义 */
+.state-copy strong { font-size: 12.5px; font-weight: 600; } /* CSS 样式定义 */
+.state-copy small { margin-top: 2px; color: var(--text-low); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* CSS 样式定义 */
+
+.chip { /* 样式选择器规则 */
+  height: 24px; /* 设置样式属性 height */
+  padding: 0 10px; /* 设置样式属性 padding */
+  display: inline-flex; /* 设置样式属性 display */
+  align-items: center; /* 设置样式属性 align-items */
+  border: 1px solid var(--line-soft); /* 设置样式属性 border */
+  border-radius: 999px; /* 设置样式属性 border-radius */
+  color: var(--text-low); /* 设置样式属性 color */
+  font-size: 10px; /* 设置样式属性 font-size */
+  font-family: var(--mono); /* 设置样式属性 font-family */
+  white-space: nowrap; /* 设置样式属性 white-space */
+} /* 结束样式规则 */
+
+.connect-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 14px; } /* CSS 样式定义 */
+.connect-form .btn, .connect-form .form-hint { grid-column: 1 / -1; } /* CSS 样式定义 */
+
+.field { display: flex; flex-direction: column; gap: 7px; } /* CSS 样式定义 */
+.field > span { color: var(--text-mid); font-size: 10.5px; letter-spacing: .04em; } /* CSS 样式定义 */
+
+.field input, .field select, .settings-field input, .settings-field select { /* 样式选择器规则 */
+  width: 100%; /* 设置样式属性 width */
+  height: 38px; /* 设置样式属性 height */
+  padding: 0 12px; /* 设置样式属性 padding */
+  border: 1px solid var(--line-soft); /* 设置样式属性 border */
+  border-radius: 10px; /* 设置样式属性 border-radius */
+  outline: none; /* 设置样式属性 outline */
+  color: var(--text); /* 设置样式属性 color */
+  background: rgba(2, 7, 13, 0.58); /* 设置样式属性 background */
+  font-size: 12.5px; /* 设置样式属性 font-size */
+  transition: border-color .18s ease, box-shadow .18s ease, background .18s ease; /* 设置样式属性 transition */
+} /* 结束样式规则 */
+
+.field input::placeholder { color: var(--text-disabled); } /* CSS 样式定义 */
+.field input:focus, .field select:focus, .settings-field input:focus, .settings-field select:focus { /* 样式选择器规则 */
+  border-color: rgba(92, 215, 255, 0.48); /* 设置样式属性 border-color */
+  background: rgba(4, 12, 20, 0.76); /* 设置样式属性 background */
+  box-shadow: 0 0 0 3px rgba(92, 215, 255, 0.09); /* 设置样式属性 box-shadow */
+} /* 结束样式规则 */
+
+.form-hint { min-height: 16px; color: var(--text-low); font-size: 10.5px; } /* CSS 样式定义 */
+.form-hint.error { color: var(--danger); } /* CSS 样式定义 */
+
+.side-stack { display: flex; flex-direction: column; gap: 14px; } /* CSS 样式定义 */
+.info-card { padding: 20px; flex: 1; } /* CSS 样式定义 */
+.card-head { display: flex; align-items: flex-start; gap: 11px; margin-bottom: 16px; } /* CSS 样式定义 */
+.card-head > div { display: flex; flex-direction: column; } /* CSS 样式定义 */
+.card-head strong { font-size: 13px; font-weight: 600; } /* CSS 样式定义 */
+.card-head small { margin-top: 2px; color: var(--text-low); font-size: 10px; } /* CSS 样式定义 */
+.card-icon { /* 样式选择器规则 */
+  width: 30px; height: 30px; /* 设置样式属性 width */
+  display: grid; /* 设置样式属性 display */
+  place-items: center; /* 设置样式属性 place-items */
+  flex: none; /* 设置样式属性 flex */
+  border-radius: 9px; /* 设置样式属性 border-radius */
+  background: rgba(92, 215, 255, 0.1); /* 设置样式属性 background */
+  color: var(--accent); /* 设置样式属性 color */
+  font-size: 13px; /* 设置样式属性 font-size */
+} /* 结束样式规则 */
+.card-icon.violet { background: rgba(141, 124, 255, 0.1); color: var(--accent-violet); } /* CSS 样式定义 */
+.card-icon.teal { background: rgba(79, 227, 176, 0.1); color: var(--success); } /* CSS 样式定义 */
+.card-icon.warning { background: rgba(255, 197, 110, 0.1); color: var(--warning); } /* CSS 样式定义 */
+
+.facts { display: flex; flex-direction: column; gap: 10px; } /* CSS 样式定义 */
+.facts > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 9px; border-bottom: 1px solid var(--line-soft); } /* CSS 样式定义 */
+.facts > div:last-child { border-bottom: 0; padding-bottom: 0; } /* CSS 样式定义 */
+.facts dt { color: var(--text-low); font-size: 10.5px; } /* CSS 样式定义 */
+.facts dd { color: var(--text-mid); font-size: 10.5px; font-family: var(--mono); text-align: right; word-break: break-all; } /* CSS 样式定义 */
+.fineprint { margin-top: 12px; color: var(--text-disabled); font-size: 10px; line-height: 1.7; } /* CSS 样式定义 */
+.fineprint code { color: var(--text-low); } /* CSS 样式定义 */
+
+.bullet-list { display: flex; flex-direction: column; gap: 9px; padding: 0; margin: 0; list-style: none; } /* CSS 样式定义 */
+.bullet-list li { position: relative; padding-left: 14px; color: var(--text-low); font-size: 10.5px; line-height: 1.65; } /* CSS 样式定义 */
+.bullet-list li::before { /* 样式选择器规则 */
+  content: ""; /* 设置样式属性 content */
+  position: absolute; /* 设置样式属性 position */
+  left: 0; top: 7px; /* 设置样式属性 left */
+  width: 4px; height: 4px; /* 设置样式属性 width */
+  border-radius: 50%; /* 设置样式属性 border-radius */
+  background: var(--accent); /* 设置样式属性 background */
+  box-shadow: 0 0 8px rgba(92,215,255,.5); /* 设置样式属性 box-shadow */
+} /* 结束样式规则 */
+
+.viewer { margin-top: 16px; padding: 14px; } /* CSS 样式定义 */
+.viewer-bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 2px 4px 12px; } /* CSS 样式定义 */
+.viewer-title { display: flex; align-items: center; gap: 11px; } /* CSS 样式定义 */
+.viewer-title > div { display: flex; flex-direction: column; } /* CSS 样式定义 */
+.viewer-title strong { font-size: 13px; } /* CSS 样式定义 */
+.viewer-title small { color: var(--text-low); font-size: 10px; margin-top: 1px; } /* CSS 样式定义 */
+.live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); box-shadow: 0 0 0 4px rgba(79,227,176,.1), 0 0 14px rgba(79,227,176,.5); } /* CSS 样式定义 */
+.viewer-actions { display: flex; align-items: center; gap: 7px; } /* CSS 样式定义 */
+
+.inline-select { display: inline-flex; align-items: center; gap: 6px; color: var(--text-low); font-size: 10px; } /* CSS 样式定义 */
+.inline-select select { /* 样式选择器规则 */
+  height: 30px; /* 设置样式属性 height */
+  padding: 0 8px; /* 设置样式属性 padding */
+  border: 1px solid var(--line-soft); /* 设置样式属性 border */
+  border-radius: 8px; /* 设置样式属性 border-radius */
+  background: rgba(4, 10, 17, 0.65); /* 设置样式属性 background */
+  color: var(--text-mid); /* 设置样式属性 color */
+  font-size: 10.5px; /* 设置样式属性 font-size */
+  outline: none; /* 设置样式属性 outline */
+} /* 结束样式规则 */
+
+.canvas-wrap { /* 样式选择器规则 */
+  position: relative; /* 设置样式属性 position */
+  display: grid; /* 设置样式属性 display */
+  place-items: center; /* 设置样式属性 place-items */
+  min-height: 320px; /* 设置样式属性 min-height */
+  max-height: calc(100vh - 260px); /* 设置样式属性 max-height */
+  overflow: hidden; /* 设置样式属性 overflow */
+  border: 1px solid rgba(92, 215, 255, 0.09); /* 设置样式属性 border */
+  border-radius: 13px; /* 设置样式属性 border-radius */
+  background: /* 设置样式属性 background */
+    radial-gradient(700px 400px at 50% 40%, rgba(18, 34, 53, 0.5), transparent 70%), /* CSS 样式定义 */
+    #03060a; /* CSS 样式定义 */
+} /* 结束样式规则 */
+
+#screen { display: block; max-width: 100%; max-height: calc(100vh - 260px); cursor: default; outline: none; } /* CSS 样式定义 */
+#screen.remote-cursor-hidden { cursor: none; } /* CSS 样式定义 */
+
+.canvas-empty { position: absolute; display: flex; flex-direction: column; align-items: center; gap: 7px; color: var(--text-low); } /* CSS 样式定义 */
+.canvas-empty strong { color: var(--text-mid); font-size: 13px; font-weight: 500; } /* CSS 样式定义 */
+.canvas-empty small { color: var(--text-disabled); font-size: 10px; } /* CSS 样式定义 */
+.scan-ring { /* 样式选择器规则 */
+  width: 58px; height: 58px; /* 设置样式属性 width */
+  margin-bottom: 6px; /* 设置样式属性 margin-bottom */
+  border: 1px solid rgba(92, 215, 255, 0.16); /* 设置样式属性 border */
+  border-radius: 50%; /* 设置样式属性 border-radius */
+  background: radial-gradient(circle, rgba(92,215,255,.06), transparent 65%); /* 设置样式属性 background */
+  box-shadow: inset 0 0 0 14px rgba(92, 215, 255, 0.02); /* 设置样式属性 box-shadow */
+  animation: breathe 2.4s ease-in-out infinite; /* 设置样式属性 animation */
+} /* 结束样式规则 */
+
+.hud { /* 样式选择器规则 */
+  position: absolute; /* 设置样式属性 position */
+  top: 12px; /* 设置样式属性 top */
+  display: flex; /* 设置样式属性 display */
+  flex-direction: column; /* 设置样式属性 flex-direction */
+  gap: 2px; /* 设置样式属性 gap */
+  padding: 8px 12px; /* 设置样式属性 padding */
+  border: 1px solid var(--line-soft); /* 设置样式属性 border */
+  border-radius: 9px; /* 设置样式属性 border-radius */
+  background: rgba(5, 10, 17, 0.62); /* 设置样式属性 background */
+  backdrop-filter: blur(12px); /* 设置样式属性 backdrop-filter */
+  pointer-events: none; /* 设置样式属性 pointer-events */
+} /* 结束样式规则 */
+.hud-left { left: 12px; } /* CSS 样式定义 */
+.hud-right { right: 12px; text-align: right; } /* CSS 样式定义 */
+.hud span { color: var(--text-mid); font-size: 10px; } /* CSS 样式定义 */
+.hud small { color: var(--text-disabled); font-size: 9px; font-family: var(--mono); } /* CSS 样式定义 */
+
+.viewer-foot { display: flex; align-items: center; gap: 18px; padding: 10px 4px 0; color: var(--text-low); font-size: 10px; } /* CSS 样式定义 */
+.viewer-foot span { font-family: var(--mono); } /* CSS 样式定义 */
+.viewer-tip { margin-left: auto; color: var(--text-disabled); font-family: var(--font) !important; } /* CSS 样式定义 */
+
+.page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 22px; padding: 8px 4px 24px; } /* CSS 样式定义 */
+.page-head .lede { max-width: 660px; } /* CSS 样式定义 */
+.share-grid { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(280px, 0.72fr); gap: 16px; } /* CSS 样式定义 */
+.share-card { padding: 30px 34px; } /* CSS 样式定义 */
+.share-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; } /* CSS 样式定义 */
+.label { color: var(--text-low); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; } /* CSS 样式定义 */
+.code-groups { display: flex; gap: 10px; margin-top: 10px; } /* CSS 样式定义 */
+.code-groups span { /* 样式选择器规则 */
+  min-width: 108px; /* 设置样式属性 min-width */
+  padding: 13px 0; /* 设置样式属性 padding */
+  text-align: center; /* 设置样式属性 text-align */
+  border: 1px solid var(--line); /* 设置样式属性 border */
+  border-radius: 12px; /* 设置样式属性 border-radius */
+  background: rgba(2, 7, 13, 0.62); /* 设置样式属性 background */
+  color: var(--accent-ice); /* 设置样式属性 color */
+  font-family: var(--mono); /* 设置样式属性 font-family */
+  font-size: clamp(20px, 2.4vw, 28px); /* 设置样式属性 font-size */
+  letter-spacing: .12em; /* 设置样式属性 letter-spacing */
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.035); /* 设置样式属性 box-shadow */
+} /* 结束样式规则 */
+.share-password { display: flex; align-items: center; gap: 12px; margin-top: 20px; padding: 12px 14px; border: 1px solid var(--line-soft); border-radius: 11px; background: rgba(4, 9, 16, 0.3); } /* CSS 样式定义 */
+.share-password code { flex: 1; color: var(--text); font-size: 14px; letter-spacing: .04em; } /* CSS 样式定义 */
+.icon-btn { width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--line-soft); border-radius: 8px; background: transparent; color: var(--text-low); cursor: pointer; transition: all .16s ease; } /* CSS 样式定义 */
+.icon-btn:hover { color: var(--accent); border-color: rgba(92,215,255,.3); background: rgba(92,215,255,.06); } /* CSS 样式定义 */
+.share-actions { display: flex; gap: 9px; margin-top: 24px; } /* CSS 样式定义 */
+.share-actions .btn { min-height: 40px; } /* CSS 样式定义 */
+.hint { margin-top: 14px; color: var(--text-disabled); font-size: 10px; } /* CSS 样式定义 */
+.message { color: var(--text-mid); font-size: 11.5px; line-height: 1.75; } /* CSS 样式定义 */
+
+.save-state { color: var(--success); font-size: 10.5px; white-space: nowrap; } /* CSS 样式定义 */
+.save-state.dirty { color: var(--warning); } /* CSS 样式定义 */
+.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; } /* CSS 样式定义 */
+.settings-section { padding: 20px 22px; } /* CSS 样式定义 */
+.settings-section-head { display: flex; align-items: center; gap: 9px; margin-bottom: 6px; } /* CSS 样式定义 */
+.settings-section-head .section-glyph { color: var(--accent); font-size: 13px; } /* CSS 样式定义 */
+.settings-section-head strong { font-size: 13px; } /* CSS 样式定义 */
+.settings-divider { height: 1px; margin: 10px 0 4px; background: var(--line-soft); } /* CSS 样式定义 */
+
+.settings-field { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 46px; padding: 4px 0; } /* CSS 样式定义 */
+.settings-field > .settings-label { display: flex; flex-direction: column; min-width: 150px; } /* CSS 样式定义 */
+.settings-label span { color: var(--text); font-size: 11px; } /* CSS 样式定义 */
+.settings-label small { margin-top: 1px; color: var(--text-disabled); font-size: 9px; line-height: 1.45; } /* CSS 样式定义 */
+.settings-control { width: min(230px, 52%); display: flex; justify-content: flex-end; align-items: center; } /* CSS 样式定义 */
+.settings-control input[type="text"], .settings-control input[type="number"], .settings-control select { height: 32px; font-size: 11px; } /* CSS 样式定义 */
+.settings-control input[type="range"] { width: 132px; accent-color: var(--accent); } /* CSS 样式定义 */
+.settings-note { color: var(--text-mid); font-size: 11px; } /* CSS 样式定义 */
+.range-wrap { display: flex; align-items: center; gap: 9px; } /* CSS 样式定义 */
+.range-value { min-width: 52px; text-align: right; color: var(--text-mid); font-family: var(--mono); font-size: 10px; } /* CSS 样式定义 */
+.switch { position: relative; display: inline-flex; width: 38px; height: 21px; flex: none; } /* CSS 样式定义 */
+.switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 2; } /* CSS 样式定义 */
+.switch span { position: absolute; inset: 0; border: 1px solid rgba(205,232,255,.12); border-radius: 999px; background: rgba(156,179,202,.13); transition: all .18s ease; } /* CSS 样式定义 */
+.switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 13px; height: 13px; border-radius: 50%; background: #9daec2; transition: all .18s ease; } /* CSS 样式定义 */
+.switch input:checked + span { background: rgba(79, 227, 176, 0.32); border-color: rgba(79,227,176,.35); } /* CSS 样式定义 */
+.switch input:checked + span::after { left: 20px; background: #f0feff; } /* CSS 样式定义 */
+
+.settings-foot { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-top: 14px; padding: 14px 18px; } /* CSS 样式定义 */
+.settings-foot .fineprint { margin: 0; max-width: 680px; } /* CSS 样式定义 */
+.settings-actions { display: flex; gap: 8px; flex: none; } /* CSS 样式定义 */
+
+.footer { display: flex; justify-content: space-between; padding: 18px 6px 4px; color: var(--text-disabled); font-size: 9.5px; } /* CSS 样式定义 */
+
+.toasts { position: fixed; right: 24px; bottom: 24px; z-index: 80; display: flex; flex-direction: column; gap: 8px; pointer-events: none; } /* CSS 样式定义 */
+.toast { /* 样式选择器规则 */
+  min-width: 240px; /* 设置样式属性 min-width */
+  max-width: 380px; /* 设置样式属性 max-width */
+  padding: 11px 14px; /* 设置样式属性 padding */
+  border: 1px solid var(--line); /* 设置样式属性 border */
+  border-radius: 11px; /* 设置样式属性 border-radius */
+  background: rgba(12, 20, 32, 0.94); /* 设置样式属性 background */
+  color: var(--text-mid); /* 设置样式属性 color */
+  font-size: 11px; /* 设置样式属性 font-size */
+  box-shadow: 0 16px 48px rgba(0,0,0,.45); /* 设置样式属性 box-shadow */
+  backdrop-filter: blur(16px); /* 设置样式属性 backdrop-filter */
+  animation: toast-in .2s ease; /* 设置样式属性 animation */
+} /* 结束样式规则 */
+.toast.success { border-color: rgba(79,227,176,.3); color: #d9fff4; } /* CSS 样式定义 */
+.toast.error { border-color: rgba(255,123,143,.35); color: #ffe2e7; } /* CSS 样式定义 */
+.toast.warning { border-color: rgba(255,197,110,.35); color: #fff2d8; } /* CSS 样式定义 */
+
+.quit-dialog { /* 样式选择器规则 */
+  width: min(430px, calc(100% - 40px)); /* 设置样式属性 width */
+  padding: 28px; /* 设置样式属性 padding */
+  border: 1px solid var(--line); /* 设置样式属性 border */
+  border-radius: 20px; /* 设置样式属性 border-radius */
+  background: var(--glass-strong); /* 设置样式属性 background */
+  color: var(--text); /* 设置样式属性 color */
+  box-shadow: 0 30px 90px rgba(0,0,0,.6); /* 设置样式属性 box-shadow */
+  backdrop-filter: blur(26px); /* 设置样式属性 backdrop-filter */
+} /* 结束样式规则 */
+.quit-dialog::backdrop { background: rgba(2, 5, 9, 0.72); backdrop-filter: blur(4px); } /* CSS 样式定义 */
+.quit-icon { width: 42px; height: 42px; display: grid; place-items: center; margin-bottom: 16px; border-radius: 12px; color: var(--danger); background: rgba(255,123,143,.1); font-size: 19px; } /* CSS 样式定义 */
+.quit-dialog h2 { font-size: 20px; } /* CSS 样式定义 */
+.quit-dialog p { margin-top: 10px; color: var(--text-low); font-size: 11.5px; line-height: 1.75; } /* CSS 样式定义 */
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; } /* CSS 样式定义 */
+
+.shutdown-overlay { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; background: rgba(3, 6, 10, 0.88); backdrop-filter: blur(10px); } /* CSS 样式定义 */
+.shutdown-card { width: min(420px, calc(100% - 40px)); padding: 34px; text-align: center; } /* CSS 样式定义 */
+.shutdown-card .brand-mark { margin: 0 auto 18px; } /* CSS 样式定义 */
+.shutdown-card h2 { font-size: 21px; } /* CSS 样式定义 */
+.shutdown-card p { margin-top: 10px; color: var(--text-low); font-size: 11.5px; line-height: 1.8; } /* CSS 样式定义 */
+
+@keyframes drift { from { transform: translate3d(0, 0, 0) scale(1); } to { transform: translate3d(28px, 18px, 0) scale(1.08); } } /* 定义动画关键帧 */
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } } /* 定义动画关键帧 */
+@keyframes breathe { 0%, 100% { transform: scale(.94); opacity: .65; } 50% { transform: scale(1.04); opacity: 1; } } /* 定义动画关键帧 */
+@keyframes fade-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } } /* 定义动画关键帧 */
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } } /* 定义动画关键帧 */
+
+@media (max-width: 1120px) { /* 响应式媒体查询 */
+  .topbar { flex-wrap: wrap; gap: 12px; } /* CSS 样式定义 */
+  .top-center { order: 3; flex-basis: 100%; justify-content: flex-start; } /* CSS 样式定义 */
+  .hero-grid, .share-grid { grid-template-columns: 1fr; } /* CSS 样式定义 */
+  .side-stack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } /* CSS 样式定义 */
+} /* 结束样式规则 */
+
+@media (max-width: 820px) { /* 响应式媒体查询 */
+  .app-shell { width: min(100% - 24px, 1320px); padding-top: 12px; } /* CSS 样式定义 */
+  .topbar { position: relative; top: 0; padding: 12px; } /* CSS 样式定义 */
+  .brand { min-width: 0; flex: 1; } /* CSS 样式定义 */
+  .brand-copy small { display: none; } /* CSS 样式定义 */
+  .top-actions { width: 100%; justify-content: flex-end; } /* CSS 样式定义 */
+  .top-actions .btn { flex: 1; padding: 0 6px; } /* CSS 样式定义 */
+  .tabs-note { display: none; } /* CSS 样式定义 */
+  .hero { padding: 26px 22px; } /* CSS 样式定义 */
+  .connect-form { grid-template-columns: 1fr; } /* CSS 样式定义 */
+  .side-stack { grid-template-columns: 1fr; } /* CSS 样式定义 */
+  .settings-grid { grid-template-columns: 1fr; } /* CSS 样式定义 */
+  .share-card { padding: 24px 20px; } /* CSS 样式定义 */
+  .code-groups span { min-width: 0; flex: 1; font-size: 20px; } /* CSS 样式定义 */
+  .settings-field { align-items: flex-start; flex-direction: column; gap: 6px; padding: 7px 0; } /* CSS 样式定义 */
+  .settings-control { width: 100%; justify-content: flex-start; } /* CSS 样式定义 */
+  .settings-control input[type="text"], .settings-control input[type="number"], .settings-control select { width: 100%; } /* CSS 样式定义 */
+  .settings-foot { flex-direction: column; align-items: flex-start; } /* CSS 样式定义 */
+  .page-head { flex-direction: column; align-items: flex-start; } /* CSS 样式定义 */
+  .viewer-tip { display: none; } /* CSS 样式定义 */
+} /* 结束样式规则 */
+
+@media (prefers-reduced-motion: reduce) { /* 响应式媒体查询 */
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; } /* CSS 样式定义 */
+} /* 结束样式规则 */
