@@ -522,6 +522,7 @@ dependencies = [
  "futures-util",
  "hex",
  "image",
+ "libc",
  "log",
  "parking_lot",
  "rand 0.8.8",
