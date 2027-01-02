@@ -23,7 +23,7 @@ aurora-viewer = { path = "../crates/aurora-viewer" }
 aurora-host = { path = "../crates/aurora-host" }
 aurora-ui = { path = "../crates/aurora-ui" }
 anyhow.workspace = true
-auto-launch = "0.5"
+auto-launch = "0.6"
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
