@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check WASM web core
+        run: cargo check -p aurora-web-core --target wasm32-unknown-unknown
+      - name: Check relay server
+        run: cargo check -p aurora-server --bin aurora-server
+      - name: Test protocol & P2P crates
+        run: cargo test -p aurora-proto -p aurora-p2p

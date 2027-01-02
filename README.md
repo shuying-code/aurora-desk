@@ -1,3 +1,12 @@
+<a id="readme-top"></a>
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img alt="Aurora Desk" src="assets/banner-dark.svg" width="100%" />
+  </picture>
+</div>
 # Aurora Desk
 
 <p align="center">🌐 <b>语言 / Language</b>：<a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.ru.md">Русский</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.de.md">Deutsch</a> · <a href="README.pt-BR.md">Português</a></p>
@@ -5,6 +14,7 @@
 Aurora Desk 是一个用 **Rust** 编写的端到端加密远程桌面项目，目标形态是单个桌面应用同时提供「连接远程」「允许被控」「设置」「帮助」四个入口。`0.1.0` 已在 Windows 本机跑通一条真实核心闭环：中继配对、被控端屏幕采集、JPEG 帧传输、主控端显示、键鼠回注和错误密码拒绝均有对应实现或可复现验证。服务端由单二进制 `aurora-server`（WebSocket 中继 + 同源 Web 控制台 + 内嵌 WASM 浏览器客户端 + 内置 P2P rendezvous/STUN，默认启用，无需独立进程）组成；屏幕数据面支持 P2P 直连优先，失败自动回退中继。
 
 <p>
+  <a href="https://github.com/shuying-code/aurora-desk/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/shuying-code/aurora-desk/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Release Build" src="https://github.com/shuying-code/aurora-desk/actions/workflows/release.yml/badge.svg">
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.89%2B-orange">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20Web%20PWA-2f6fed">
@@ -730,3 +740,14 @@ cargo build --workspace --release --offline -> 通过
 ## 许可
 
 项目计划采用非商业授权：允许个人学习、研究和非商业使用；商业使用、托管服务或再分发需获得单独书面许可。当前 Cargo 元数据仍是 `license = "MIT"`，且仓库没有 `LICENSE` 文件；正式发布前必须补齐授权文本并与本条说明保持一致。
+
+---
+
+<div align="center">
+  <p>
+    <a href="#readme-top">⬆️ 返回顶部</a> ·
+    <a href="https://github.com/shuying-code/aurora-desk/releases">Releases</a> ·
+    <a href="https://github.com/shuying-code/aurora-desk/issues">Issues</a> ·
+    <a href="https://github.com/shuying-code">更多开源项目 (@shuying-code)</a>
+  </p>
+</div>

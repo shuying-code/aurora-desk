@@ -1,3 +1,12 @@
+<a id="readme-top"></a>
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg" />
+    <img alt="Aurora Desk" src="assets/banner-dark.svg" width="100%" />
+  </picture>
+</div>
 # Aurora Desk
 
 <p align="center">🌐 <b>语言 / Language</b>：<a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.ru.md">Русский</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.de.md">Deutsch</a> · <a href="README.pt-BR.md">Português</a></p>
@@ -5,6 +14,7 @@
 Aurora Desk is an end-to-end encrypted remote desktop application written in **Rust**. Its target design packs **Connect**, **Share (Host)**, **Settings**, and **Help** into a single desktop app. `0.1.0` completes a real loopback end-to-end flow on Windows: relay room pairing, host screen capture, JPEG frame streaming, controller display, keyboard/mouse injection, and wrong-password rejection. The backend is a single binary, `aurora-server` (WebSocket relay + same-origin admin console + embedded WASM browser client + built-in UDP P2P rendezvous/STUN, enabled by default with no extra process). The screen data plane prefers direct P2P and falls back to relay automatically on failure.
 
 <p>
+  <a href="https://github.com/shuying-code/aurora-desk/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/shuying-code/aurora-desk/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Release Build" src="https://github.com/shuying-code/aurora-desk/actions/workflows/release.yml/badge.svg">
   <img alt="Rust" src="https://img.shields.io/badge/rust-1.89%2B-orange">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20Web%20PWA-2f6fed">
@@ -390,3 +400,14 @@ Report bugs or suggestions at <https://github.com/shuying-code/aurora-desk/issue
 ## License
 
 Planned non-commercial license: free for personal learning, research, and non-commercial use; commercial use, hosted services, or redistribution require separate written permission. Cargo metadata currently still lists `license = "MIT"`, and the repository has no `LICENSE` file; official releases must supply the license text matching this notice.
+
+---
+
+<div align="center">
+  <p>
+    <a href="#readme-top">⬆️ Back to Top</a> ·
+    <a href="https://github.com/shuying-code/aurora-desk/releases">Releases</a> ·
+    <a href="https://github.com/shuying-code/aurora-desk/issues">Issues</a> ·
+    <a href="https://github.com/shuying-code">More by @shuying-code</a>
+  </p>
+</div>
