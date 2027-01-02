@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 📖 README / 使用文档
+    url: https://github.com/shuying-code/aurora-desk#readme
+    about: 架构说明、功能矩阵、配置与部署文档
+  - name: 📦 已发布版本 / 下载
+    url: https://github.com/shuying-code/aurora-desk/releases
+    about: Windows / Web WASM / Android / 服务端预编译产物
+  - name: 🔐 安全漏洞报告
+    url: https://github.com/shuying-code/aurora-desk/security/advisories/new
+    about: 私密提交安全问题
