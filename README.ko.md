@@ -77,6 +77,48 @@ Cargo의 병렬 처리 및 증분 캐시 단위는 `.rs` 파일이 아니라 **C
 
 기존 1.25 MB `aurora-client` 모놀리스(`app_controller.rs` 299 KB / 7,017줄)는 5개 무거운 스택과 `bin`/`cdylib` 이중 링크가 섞여 있었고, 구 `aurora-common`은 순수 프로토콜을 `quinn`/`tokio`에 묶어 두었습니다. `default-members = ["aurora-server", "aurora-client"]` 기준 11개 Crate로 다음과 같이 분리했습니다.
 
+```mermaid
+flowchart BT
+    subgraph L0["L0: tokio / GUI 제로 기반 (1-2s .rmeta)"]
+        PROTO["aurora-proto<br/>WASM 호환"]
+        CC["aurora-client-core<br/>Settings / UiSnapshot / UiCommand"]
+    end
+
+    subgraph L1["L1: 5방향 멀티코어 병렬 계층"]
+        P2P["aurora-p2p<br/>quinn / STUN"]
+        WEB["aurora-web-core<br/>WASM cdylib"]
+        VID["aurora-video<br/>wgpu / mozjpeg"]
+        HOST["aurora-host<br/>xcap / enigo / Win32"]
+        UI["aurora-ui<br/>383 KB 순수 egui"]
+    end
+
+    subgraph L2["L2: 공용 뷰어 lib 및 3개 배포 타깃"]
+        SRV["aurora-server<br/>bin · default-members"]
+        VWR["aurora-viewer<br/>데스크톱 + Android 공용"]
+        CLI["aurora-client<br/>bin + UAC build.rs · cdylib 없음 · default-members"]
+        AND["aurora-android<br/>cdylib: aurora_client_lib · Host/Axum/트레이 제외"]
+    end
+
+    PROTO --> P2P
+    PROTO --> WEB
+    PROTO --> CC
+    PROTO --> SRV
+    P2P --> SRV
+    P2P --> VWR
+    P2P --> HOST
+    CC --> VID
+    CC --> HOST
+    CC --> UI
+    CC --> VWR
+    VID --> VWR
+    VID --> HOST
+    VWR --> CLI
+    HOST --> CLI
+    UI --> CLI
+    VWR --> AND
+    UI --> AND
+```
+
 | 계층 / Crate | 격리된 무거운 의존성 / 경계 | 직접적 이점 |
 | --- | --- | --- |
 | `crates/aurora-proto` | `tokio`/`quinn` 제로, WASM 호환 | 1–2s `.rmeta`; 서버·데스크톱·`aurora-web-core` 공용 |

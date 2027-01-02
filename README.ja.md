@@ -77,6 +77,48 @@ Cargo の並列化と増分キャッシュの単位は `.rs` ファイルでは�
 
 旧 `aurora-client` モノリス（1.25 MB、`app_controller.rs` 299 KB / 7,017 行）は 5 つの重いスタックと `bin`/`cdylib` 二重リンクを抱え、旧 `aurora-common` は純プロトコルを `quinn`/`tokio` に結合していました。`default-members = ["aurora-server", "aurora-client"]` の 11 Crate 構成で次のように分離しています。
 
+```mermaid
+flowchart BT
+    subgraph L0["L0: tokio / GUI ゼロ基盤（1-2s .rmeta）"]
+        PROTO["aurora-proto<br/>WASM 対応"]
+        CC["aurora-client-core<br/>Settings / UiSnapshot / UiCommand"]
+    end
+
+    subgraph L1["L1: 5 並列マルチコア層"]
+        P2P["aurora-p2p<br/>quinn / STUN"]
+        WEB["aurora-web-core<br/>WASM cdylib"]
+        VID["aurora-video<br/>wgpu / mozjpeg"]
+        HOST["aurora-host<br/>xcap / enigo / Win32"]
+        UI["aurora-ui<br/>383 KB 純 egui"]
+    end
+
+    subgraph L2["L2: 共有ビューア lib と 3 配布ターゲット"]
+        SRV["aurora-server<br/>bin · default-members"]
+        VWR["aurora-viewer<br/>デスクトップ + Android 共有"]
+        CLI["aurora-client<br/>bin + UAC build.rs · cdylib なし · default-members"]
+        AND["aurora-android<br/>cdylib: aurora_client_lib · Host/Axum/トレイ除外"]
+    end
+
+    PROTO --> P2P
+    PROTO --> WEB
+    PROTO --> CC
+    PROTO --> SRV
+    P2P --> SRV
+    P2P --> VWR
+    P2P --> HOST
+    CC --> VID
+    CC --> HOST
+    CC --> UI
+    CC --> VWR
+    VID --> VWR
+    VID --> HOST
+    VWR --> CLI
+    HOST --> CLI
+    UI --> CLI
+    VWR --> AND
+    UI --> AND
+```
+
 | レイヤー / Crate | 分離した重い依存 / 境界 | 直接的メリット |
 | --- | --- | --- |
 | `crates/aurora-proto` | `tokio`/`quinn` ゼロ、WASM 対応 | 1–2s で `.rmeta` 出力、サーバー・デスクトップ・`aurora-web-core` で共有 |

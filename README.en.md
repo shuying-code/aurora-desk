@@ -84,6 +84,48 @@ Cargo's concurrency and incremental cache unit is the **Crate** (not individual 
 
 Previously, the 1.25 MB `aurora-client` monolith (`app_controller.rs`: 299 KB / 7,017 lines) mixed 5 heavy stacks with `bin`/`cdylib` double-linking, and `aurora-common` tied pure wire types to `quinn`/`tokio`. Splitting into 11 crates (`default-members = ["aurora-server", "aurora-client"]`) isolates heavy dependencies and decouples targets:
 
+```mermaid
+flowchart BT
+    subgraph L0["L0: Zero tokio / GUI Foundation (1-2s .rmeta)"]
+        PROTO["aurora-proto<br/>WASM compatible"]
+        CC["aurora-client-core<br/>Settings / UiSnapshot / UiCommand"]
+    end
+
+    subgraph L1["L1: 5-Way Multi-Core Parallel Layer"]
+        P2P["aurora-p2p<br/>quinn / STUN"]
+        WEB["aurora-web-core<br/>WASM cdylib"]
+        VID["aurora-video<br/>wgpu / mozjpeg"]
+        HOST["aurora-host<br/>xcap / enigo / Win32"]
+        UI["aurora-ui<br/>383 KB pure egui"]
+    end
+
+    subgraph L2["L2: Shared Viewer Lib & 3 Delivery Targets"]
+        SRV["aurora-server<br/>bin · default-members"]
+        VWR["aurora-viewer<br/>Desktop + Android shared"]
+        CLI["aurora-client<br/>bin + UAC build.rs · no cdylib · default-members"]
+        AND["aurora-android<br/>cdylib: aurora_client_lib · skips Host/Axum/Tray"]
+    end
+
+    PROTO --> P2P
+    PROTO --> WEB
+    PROTO --> CC
+    PROTO --> SRV
+    P2P --> SRV
+    P2P --> VWR
+    P2P --> HOST
+    CC --> VID
+    CC --> HOST
+    CC --> UI
+    CC --> VWR
+    VID --> VWR
+    VID --> HOST
+    VWR --> CLI
+    HOST --> CLI
+    UI --> CLI
+    VWR --> AND
+    UI --> AND
+```
+
 | Layer / Crate | Isolated heavy deps or decoupling boundary | Direct benefit |
 | --- | --- | --- |
 | `crates/aurora-proto` | Zero `tokio`/`quinn`, pure wire/Noise/Argon2id, WASM-compatible | 1–2s `.rmeta`; reused by server, desktop, and `aurora-web-core` WASM |

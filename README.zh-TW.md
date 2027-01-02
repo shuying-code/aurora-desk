@@ -77,6 +77,48 @@ Cargo 的並行排程與增量快取最小單位是 **Crate**（而非單一 `.r
 
 過去 1.25 MB 的 `aurora-client` 單體（`app_controller.rs` 299 KB / 7,017 行）混入 5 套重型技術棧並同時產生 `bin`/`cdylib` 雙重連結，而舊 `aurora-common` 又將純協定與 `quinn`/`tokio` 綁死。重切為 11 個 Crate（`default-members = ["aurora-server", "aurora-client"]`）後：
 
+```mermaid
+flowchart BT
+    subgraph L0["L0: 零 tokio / GUI 底座（1-2s .rmeta）"]
+        PROTO["aurora-proto<br/>WASM 相容"]
+        CC["aurora-client-core<br/>Settings / UiSnapshot / UiCommand"]
+    end
+
+    subgraph L1["L1: 5 路多核平行層"]
+        P2P["aurora-p2p<br/>quinn / STUN"]
+        WEB["aurora-web-core<br/>WASM cdylib"]
+        VID["aurora-video<br/>wgpu / mozjpeg"]
+        HOST["aurora-host<br/>xcap / enigo / Win32"]
+        UI["aurora-ui<br/>383 KB 純 egui"]
+    end
+
+    subgraph L2["L2: 共用控制端函式庫與 3 個交付目標"]
+        SRV["aurora-server<br/>bin · default-members"]
+        VWR["aurora-viewer<br/>桌面 + Android 共用"]
+        CLI["aurora-client<br/>bin + UAC build.rs · 無 cdylib · default-members"]
+        AND["aurora-android<br/>cdylib: aurora_client_lib · 略過 Host/Axum/系統匣"]
+    end
+
+    PROTO --> P2P
+    PROTO --> WEB
+    PROTO --> CC
+    PROTO --> SRV
+    P2P --> SRV
+    P2P --> VWR
+    P2P --> HOST
+    CC --> VID
+    CC --> HOST
+    CC --> UI
+    CC --> VWR
+    VID --> VWR
+    VID --> HOST
+    VWR --> CLI
+    HOST --> CLI
+    UI --> CLI
+    VWR --> AND
+    UI --> AND
+```
+
 | 層級 / Crate | 隔離的重型依賴或解耦邊界 | 直接效益 |
 | --- | --- | --- |
 | `crates/aurora-proto` | 零 `tokio`/`quinn`，WASM 相容 | 1–2s 產出 `.rmeta`，由服務端、桌面端與 `aurora-web-core` 共用 |

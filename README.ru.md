@@ -77,6 +77,48 @@ flowchart LR
 
 Ранее монолит `aurora-client` на 1.25 MB (`app_controller.rs`: 299 KB / 7,017 строк) смешивал 5 тяжёлых стеков и двойную линковку `bin`/`cdylib`, а старый `aurora-common` привязывал протокол к `quinn`/`tokio`. Разделение на 11 Crate (`default-members = ["aurora-server", "aurora-client"]`):
 
+```mermaid
+flowchart BT
+    subgraph L0["L0: База без tokio / GUI (1-2s .rmeta)"]
+        PROTO["aurora-proto<br/>совместим с WASM"]
+        CC["aurora-client-core<br/>Settings / UiSnapshot / UiCommand"]
+    end
+
+    subgraph L1["L1: 5-поточный параллельный слой"]
+        P2P["aurora-p2p<br/>quinn / STUN"]
+        WEB["aurora-web-core<br/>WASM cdylib"]
+        VID["aurora-video<br/>wgpu / mozjpeg"]
+        HOST["aurora-host<br/>xcap / enigo / Win32"]
+        UI["aurora-ui<br/>383 KB чистый egui"]
+    end
+
+    subgraph L2["L2: Общая библиотека viewer и 3 цели сборки"]
+        SRV["aurora-server<br/>bin · default-members"]
+        VWR["aurora-viewer<br/>общий для десктопа и Android"]
+        CLI["aurora-client<br/>bin + UAC build.rs · без cdylib · default-members"]
+        AND["aurora-android<br/>cdylib: aurora_client_lib · без Host/Axum/трея"]
+    end
+
+    PROTO --> P2P
+    PROTO --> WEB
+    PROTO --> CC
+    PROTO --> SRV
+    P2P --> SRV
+    P2P --> VWR
+    P2P --> HOST
+    CC --> VID
+    CC --> HOST
+    CC --> UI
+    CC --> VWR
+    VID --> VWR
+    VID --> HOST
+    VWR --> CLI
+    HOST --> CLI
+    UI --> CLI
+    VWR --> AND
+    UI --> AND
+```
+
 | Слой / Crate | Изолированные зависимости / граница | Прямой выигрыш |
 | --- | --- | --- |
 | `crates/aurora-proto` | Без `tokio`/`quinn`, совместим с WASM | `.rmeta` за 1–2s; общий для сервера, десктопа и `aurora-web-core` |

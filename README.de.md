@@ -77,6 +77,48 @@ Die Parallelisierungs- und inkrementelle Cache-Einheit von Cargo ist das **Crate
 
 Früher vermischte der 1.25 MB große `aurora-client`-Monolith (`app_controller.rs`: 299 KB / 7,017 Zeilen) 5 schwere Stacks samt `bin`/`cdylib`-Doppellinking, während `aurora-common` reines Protokoll an `quinn`/`tokio` band. Mit `default-members = ["aurora-server", "aurora-client"]`:
 
+```mermaid
+flowchart BT
+    subgraph L0["L0: Basis ohne tokio / GUI (1-2s .rmeta)"]
+        PROTO["aurora-proto<br/>WASM-kompatibel"]
+        CC["aurora-client-core<br/>Settings / UiSnapshot / UiCommand"]
+    end
+
+    subgraph L1["L1: 5-fach parallele Multicore-Schicht"]
+        P2P["aurora-p2p<br/>quinn / STUN"]
+        WEB["aurora-web-core<br/>WASM cdylib"]
+        VID["aurora-video<br/>wgpu / mozjpeg"]
+        HOST["aurora-host<br/>xcap / enigo / Win32"]
+        UI["aurora-ui<br/>383 KB reines egui"]
+    end
+
+    subgraph L2["L2: Geteilte Viewer-Lib und 3 Ziele"]
+        SRV["aurora-server<br/>bin · default-members"]
+        VWR["aurora-viewer<br/>Desktop + Android geteilt"]
+        CLI["aurora-client<br/>bin + UAC build.rs · kein cdylib · default-members"]
+        AND["aurora-android<br/>cdylib: aurora_client_lib · ohne Host/Axum/Tray"]
+    end
+
+    PROTO --> P2P
+    PROTO --> WEB
+    PROTO --> CC
+    PROTO --> SRV
+    P2P --> SRV
+    P2P --> VWR
+    P2P --> HOST
+    CC --> VID
+    CC --> HOST
+    CC --> UI
+    CC --> VWR
+    VID --> VWR
+    VID --> HOST
+    VWR --> CLI
+    HOST --> CLI
+    UI --> CLI
+    VWR --> AND
+    UI --> AND
+```
+
 | Schicht / Crate | Isolierte schwere Deps / Grenze | Direkter Nutzen |
 | --- | --- | --- |
 | `crates/aurora-proto` | Null `tokio`/`quinn`, WASM-kompatibel | `.rmeta` in 1–2s; geteilt von Server, Desktop und `aurora-web-core` |

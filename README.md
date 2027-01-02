@@ -186,6 +186,48 @@ Cargo 的并行调度与增量缓存最小单元是 **Crate（包）**，而不�
 
 历史版本存在两大瓶颈：一是旧 `aurora-client` 高达 1.25 MB（其中 `app_controller.rs` 单文件 299 KB / 7,017 行），把 5 套重型技术栈耦合在一起且同时输出 `bin` 与 `cdylib` 造成双重链接；二是旧 `aurora-common` 将纯协议类型与 `quinn`/`tokio` 绑定，无法直接复用至浏览器 WASM。按职责重切为 `default-members = ["aurora-server", "aurora-client"]` 的 11 个 Crate 后，边界与收益如下：
 
+```mermaid
+flowchart BT
+    subgraph L0["L0: 零 tokio / GUI 底座（1-2s .rmeta）"]
+        PROTO["aurora-proto<br/>WASM 兼容"]
+        CC["aurora-client-core<br/>Settings / UiSnapshot / UiCommand"]
+    end
+
+    subgraph L1["L1: 5 路多核并行层"]
+        P2P["aurora-p2p<br/>quinn / STUN"]
+        WEB["aurora-web-core<br/>WASM cdylib"]
+        VID["aurora-video<br/>wgpu / mozjpeg"]
+        HOST["aurora-host<br/>xcap / enigo / Win32"]
+        UI["aurora-ui<br/>383 KB 纯 egui"]
+    end
+
+    subgraph L2["L2: 共享控制端库与 3 个交付目标"]
+        SRV["aurora-server<br/>bin · default-members"]
+        VWR["aurora-viewer<br/>桌面 + Android 共享"]
+        CLI["aurora-client<br/>bin + UAC build.rs · 无 cdylib · default-members"]
+        AND["aurora-android<br/>cdylib: aurora_client_lib · 跳过 Host/Axum/托盘"]
+    end
+
+    PROTO --> P2P
+    PROTO --> WEB
+    PROTO --> CC
+    PROTO --> SRV
+    P2P --> SRV
+    P2P --> VWR
+    P2P --> HOST
+    CC --> VID
+    CC --> HOST
+    CC --> UI
+    CC --> VWR
+    VID --> VWR
+    VID --> HOST
+    VWR --> CLI
+    HOST --> CLI
+    UI --> CLI
+    VWR --> AND
+    UI --> AND
+```
+
 | 层级 / Crate | 隔离的重型依赖或解耦边界 | 直接收益 |
 | --- | --- | --- |
 | `crates/aurora-proto` | 零 `tokio`/`quinn`，纯线协议 / Noise / Argon2id，WASM 兼容 | 1–2s 生成 `.rmeta`，由服务端、桌面端及 `aurora-web-core` WASM 三端复用 |
