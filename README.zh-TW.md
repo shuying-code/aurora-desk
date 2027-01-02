@@ -67,6 +67,37 @@ flowchart LR
 
 11 個 Workspace 成員：`crates/aurora-proto`、`crates/aurora-p2p`、`aurora-server/web-core`、`aurora-server`、`crates/aurora-client-core`、`crates/aurora-video`、`crates/aurora-viewer`、`crates/aurora-host`、`crates/aurora-ui`、`aurora-client`、`aurora-android`。
 
+### 為什麼按 Crate（套件）劃分 —— Cargo Workspace 多 Crate 平行編譯
+
+**為何採用 Cargo Workspace 多 Crate 平行編譯（最常見、ROI 最高）**
+
+Cargo 的並行排程與增量快取最小單位是 **Crate**（而非單一 `.rs` 檔案）。單一 Crate 的前端型別檢查、借用檢查與巨集展開皆為單執行緒，只要改一行就會讓整個 Crate 失效重編。拆成寬而扁平的 DAG 後，上游 Crate 只要輸出 `.rmeta` 中繼資料，下游 Crate 即可立即平行編譯，無須等待 LLVM codegen。再搭配 `default-members`、`[target.'cfg(...)'.dependencies]` 與分層 Profile（`[profile.dev]` 使用 `debug = "line-tables-only"` 與依賴 `opt-level = 2`、`[profile.release-fast]`、`[profile.release]` 使用 `thin LTO` / `lto = "thin"`），即可大幅縮短日常增量與發布建置時間。
+
+**為何 `aurora-desk` 恰好拆為這 11 個 Crate**
+
+過去 1.25 MB 的 `aurora-client` 單體（`app_controller.rs` 299 KB / 7,017 行）混入 5 套重型技術棧並同時產生 `bin`/`cdylib` 雙重連結，而舊 `aurora-common` 又將純協定與 `quinn`/`tokio` 綁死。重切為 11 個 Crate（`default-members = ["aurora-server", "aurora-client"]`）後：
+
+| 層級 / Crate | 隔離的重型依賴或解耦邊界 | 直接效益 |
+| --- | --- | --- |
+| `crates/aurora-proto` | 零 `tokio`/`quinn`，WASM 相容 | 1–2s 產出 `.rmeta`，由服務端、桌面端與 `aurora-web-core` 共用 |
+| `crates/aurora-p2p` | 隔離 `quinn`、rendezvous、STUN/NAT 打洞與雙棧傳輸 | 協定修改不牽動 QUIC，WASM 零引入 |
+| `aurora-server/web-core` | 瀏覽器 WASM `cdylib`，僅重用 `crates/aurora-proto` | 獨立輕量 WASM 建置 |
+| `aurora-server` | WS 中繼 + 內嵌 P2P + `/admin` + `/app` 服務端 `bin` | 與桌面 GUI / 擷取依賴完全隔離 |
+| `crates/aurora-client-core` | 設定、`Settings` 倉庫、DTO、`UiSnapshot`/`UiCommand` 契約 | 打破 `model <-> video/clipboard` 循環依賴，讓 `aurora-p2p`/`aurora-video`/`aurora-host`/`aurora-ui` 可 5 路平行編譯 |
+| `crates/aurora-video` | `wgpu 24` / `mozjpeg` / `fast_image_resize` / D3D11 / FFmpeg H.264 | 改介面或網路時跳過重型影像與著色器編譯 |
+| `crates/aurora-viewer` | `ControllerSession`、檔案傳輸、剪貼簿、游標 | 桌面端與 Android 共用同一套控制端邏輯 |
+| `crates/aurora-host` | 僅桌面端：`xcap`、`enigo`、Win32 安全桌面、`HostSession`、錄影 | Android 與 WASM 完全排除 |
+| `crates/aurora-ui` | 383 KB 純 `egui` 介面庫 | 無重型 I/O 或媒體依賴，改 UI 秒級重編 |
+| `aurora-client` | 桌面純 `bin`（`aurora-client` 與 `aurora-smoke`）、CLI、系統匣、本機 Axum 控制台、Windows UAC `build.rs`，無 `cdylib` | 消除 `bin`/`cdylib` 雙重連結開銷 |
+| `crates/aurora-android` | Android 純 `cdylib`（`aurora_client_lib`），略過 `aurora-host`/`axum`/系統匣 | 精簡 NDK 建置，不拉入桌面專屬套件 |
+
+**增量與跨目標建置效益**
+
+- 修改 `crates/aurora-ui`（383 KB 純 `egui`）僅重編 `aurora-ui` 與薄連結，跳過 `wgpu`/`mozjpeg`/`xcap`/`quinn`。
+- 修改 `crates/aurora-proto` 約 1–2s 產出 `.rmeta`，立即並行推動下游各 Crate，不被 LLVM codegen 卡住。
+- `default-members = ["aurora-server", "aurora-client"]` 在日常桌面建置中跳過 WASM 與 Android；`aurora-client` 去除 `cdylib`，`aurora-android` 排除桌面專屬依賴。
+- 分層 Profile：`[profile.dev]`（`debug = "line-tables-only"` + 依賴 `opt-level = 2`）、`[profile.release-fast]` 與 `[profile.release]`（`thin LTO` / `lto = "thin"`）兼顧開發體驗與發布效能。
+
 ---
 
 ## 控制台、瀏覽器用戶端與本機工作台

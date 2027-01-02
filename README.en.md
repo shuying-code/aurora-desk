@@ -74,6 +74,37 @@ flowchart LR
 
 11-member workspace: `crates/aurora-proto`, `crates/aurora-p2p`, `aurora-server/web-core`, `aurora-server`, `crates/aurora-client-core`, `crates/aurora-video`, `crates/aurora-viewer`, `crates/aurora-host`, `aurora-ui`, `aurora-client`, `crates/aurora-android`.
 
+### Why Split by Crate — Cargo Workspace Multi-Crate Parallelism
+
+**Why Cargo Workspace multi-crate parallelism (most common, highest ROI)**
+
+Cargo's concurrency and incremental cache unit is the **Crate** (not individual `.rs` files). Inside a single crate, front-end type-checking, borrow-checking, and proc-macro expansion are single-threaded, and one edit invalidates the whole crate. A wide, flat DAG lets downstream crates compile in parallel as soon as upstream `.rmeta` metadata is emitted (without waiting for LLVM codegen). Combined with `default-members`, `[target.'cfg(...)'.dependencies]`, and tiered profiles (`[profile.dev]` with `debug = "line-tables-only"` and `opt-level = 2` deps, `[profile.release-fast]`, and `[profile.release]` with `thin LTO` / `lto = "thin"`), iteration and release builds both stay fast.
+
+**Why `aurora-desk` is split into these exact 11 crates**
+
+Previously, the 1.25 MB `aurora-client` monolith (`app_controller.rs`: 299 KB / 7,017 lines) mixed 5 heavy stacks with `bin`/`cdylib` double-linking, and `aurora-common` tied pure wire types to `quinn`/`tokio`. Splitting into 11 crates (`default-members = ["aurora-server", "aurora-client"]`) isolates heavy dependencies and decouples targets:
+
+| Layer / Crate | Isolated heavy deps or decoupling boundary | Direct benefit |
+| --- | --- | --- |
+| `crates/aurora-proto` | Zero `tokio`/`quinn`, pure wire/Noise/Argon2id, WASM-compatible | 1–2s `.rmeta`; reused by server, desktop, and `aurora-web-core` WASM |
+| `crates/aurora-p2p` | Isolates `quinn`, rendezvous, STUN/NAT punch, dual-stack transport | Keeps QUIC out of WASM and out of pure-protocol rebuilds |
+| `aurora-server/web-core` | Browser WASM `cdylib`, reuses `crates/aurora-proto` | Minimal browser build, decoupled from desktop/server stacks |
+| `aurora-server` | WS relay + embedded P2P + `/admin` + `/app` server `bin` | Never pulls GUI, capture, or codec crates; lean Docker builds |
+| `crates/aurora-client-core` | Config, `Settings` repo, DTOs, `UiSnapshot`/`UiCommand` contracts | Breaks `model <-> video/clipboard` cycles so `aurora-p2p`, `aurora-video`, `aurora-host`, and `aurora-ui` build in 5-way parallel |
+| `crates/aurora-video` | Isolates `wgpu 24`, `mozjpeg`, `fast_image_resize`, D3D11, FFmpeg H.264 | UI/network edits skip heavy GPU and codec recompilation |
+| `crates/aurora-viewer` | `ControllerSession`, file transfer, clipboard, cursor | Shared cleanly by both desktop and Android |
+| `crates/aurora-host` | Desktop-only: `xcap`, `enigo`, Win32 secure desktop, `HostSession`, recording | Excluded from Android and WASM targets |
+| `crates/aurora-ui` | 383 KB pure `egui` UI library | Fast standalone UI iteration with no heavy media/I/O deps |
+| `aurora-client` | Desktop pure `bin` (`aurora-client` & `aurora-smoke`), CLI, tray, local Axum console, Windows UAC `build.rs` (NO `cdylib`) | Eliminates `bin`/`cdylib` double-linking overhead |
+| `crates/aurora-android` | Android pure `cdylib` (`aurora_client_lib`), skips `aurora-host`/`axum`/tray | Lean NDK builds with no desktop-only dependencies |
+
+**Incremental & cross-target build wins**
+
+- **Fast UI iteration**: Editing `crates/aurora-ui` (383 KB pure `egui`) only rebuilds `aurora-ui` and the thin final link, skipping `wgpu`, `mozjpeg`, `xcap`, and `quinn`.
+- **`.rmeta` pipelining**: Changes in `crates/aurora-proto` emit `.rmeta` in ~1–2s and immediately fan out to `aurora-p2p`, `aurora-server`, `aurora-web-core`, and client crates without blocking on LLVM codegen.
+- **Target hygiene**: `default-members = ["aurora-server", "aurora-client"]` skips WASM and Android during routine desktop builds; `aurora-client` drops `cdylib` double-linking while `aurora-android` drops `aurora-host`/`axum`/tray.
+- **Tiered profiles**: `[profile.dev]` (`debug = "line-tables-only"`, `opt-level = 2` deps) keeps runtime codecs/UI responsive and rebuilds fast; `[profile.release-fast]` speeds up release checks; `[profile.release]` uses `thin LTO` (`lto = "thin"`) for shipping binaries.
+
 ---
 
 ## Console, Browser Client & Local Workbench

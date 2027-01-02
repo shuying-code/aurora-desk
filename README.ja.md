@@ -67,6 +67,37 @@ flowchart LR
 
 11 メンバー：`crates/aurora-proto`、`crates/aurora-p2p`、`aurora-server/web-core`、`aurora-server`、`crates/aurora-client-core`、`crates/aurora-video`、`crates/aurora-viewer`、`crates/aurora-host`、`crates/aurora-ui`、`aurora-client`、`aurora-android`。
 
+### なぜ Crate 単位で分割するか —— Cargo Workspace マルチ Crate 並列ビルド
+
+**Cargo Workspace マルチ Crate 並列ビルドの理由（最も一般的で ROI 最大）**
+
+Cargo の並列化と増分キャッシュの単位は `.rs` ファイルではなく **Crate** です。単一 Crate 内では型検査・借用検査・proc-macro 展開がシングルスレッドで走り、1 行の編集で Crate 全体が無効化されます。広くフラットな DAG に分割すると、上流の `.rmeta` が出力された時点で LLVM codegen を待たずに下流 Crate を並列コンパイルできます。さらに `default-members`、`[target.'cfg(...)'.dependencies]`、段階的プロファイル（`[profile.dev]` の `debug = "line-tables-only"` + 依存 `opt-level = 2`、`[profile.release-fast]`、`[profile.release]` の `thin LTO` / `lto = "thin"`）を組み合わせることでビルド時間を最小化します。
+
+**`aurora-desk` をこの 11 Crate に分割する理由**
+
+旧 `aurora-client` モノリス（1.25 MB、`app_controller.rs` 299 KB / 7,017 行）は 5 つの重いスタックと `bin`/`cdylib` 二重リンクを抱え、旧 `aurora-common` は純プロトコルを `quinn`/`tokio` に結合していました。`default-members = ["aurora-server", "aurora-client"]` の 11 Crate 構成で次のように分離しています。
+
+| レイヤー / Crate | 分離した重い依存 / 境界 | 直接的メリット |
+| --- | --- | --- |
+| `crates/aurora-proto` | `tokio`/`quinn` ゼロ、WASM 対応 | 1–2s で `.rmeta` 出力、サーバー・デスクトップ・`aurora-web-core` で共有 |
+| `crates/aurora-p2p` | `quinn`、rendezvous、STUN/NAT パンチ、デュアルスタック通信 | プロトコル変更から QUIC を隔離し WASM から除外 |
+| `aurora-server/web-core` | ブラウザ WASM `cdylib`、`crates/aurora-proto` を再利用 | デスクトップ/サーバーから独立した軽量 WASM ビルド |
+| `aurora-server` | WS リレー + 内蔵 P2P + `/admin` + `/app` サーバー `bin` | GUI・キャプチャ・映像依存を完全に排除 |
+| `crates/aurora-client-core` | 設定、`Settings`、DTO、`UiSnapshot`/`UiCommand` 契約 | `model <-> video/clipboard` 循環依存を解消し `aurora-p2p`/`aurora-video`/`aurora-host`/`aurora-ui` を 5 並列ビルド |
+| `crates/aurora-video` | `wgpu 24` / `mozjpeg` / `fast_image_resize` / D3D11 / FFmpeg H.264 | UI や通信の変更時に重い描画・コーデックをスキップ |
+| `crates/aurora-viewer` | `ControllerSession`、ファイル転送、クリップボード、カーソル | デスクトップと Android で共有 |
+| `crates/aurora-host` | デスクトップ専用：`xcap`、`enigo`、Win32 セキュアデスクトップ、`HostSession`、録画 | Android / WASM から除外 |
+| `crates/aurora-ui` | 383 KB の純 `egui` UI ライブラリ | 重い依存ゼロで UI 変更を高速再ビルド |
+| `aurora-client` | デスクトップ純 `bin`（`aurora-client` & `aurora-smoke`）、CLI、トレイ、ローカル Axum コンソール、Windows UAC `build.rs`、`cdylib` なし | `bin`/`cdylib` 二重リンクを解消 |
+| `crates/aurora-android` | Android 純 `cdylib`（`aurora_client_lib`）、`aurora-host`/`axum`/トレイを除外 | デスクトップ専用依存を含めない軽量 NDK ビルド |
+
+**増分・クロスターゲットビルドの効果**
+
+- `crates/aurora-ui`（383 KB 純 `egui`）の編集時は `aurora-ui` と薄いリンクのみ再ビルドし、`wgpu`/`mozjpeg`/`xcap`/`quinn` をスキップ。
+- `crates/aurora-proto` の変更は約 1–2s で `.rmeta` を出力し、LLVM codegen 待ちなしで下流を並列化。
+- `default-members = ["aurora-server", "aurora-client"]` で日常のデスクトップビルドから WASM と Android を除外し、`aurora-client` は `cdylib` なし、`aurora-android` は `aurora-host`/`axum`/トレイなし。
+- `[profile.dev]`（`debug = "line-tables-only"` + 依存 `opt-level = 2`）、`[profile.release-fast]`、`[profile.release]`（`thin LTO` / `lto = "thin"`）で開発速度と配布品質を両立。
+
 ---
 
 ## 管理コンソール・ブラウザ端・ローカルワークベンチ

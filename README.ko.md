@@ -67,6 +67,37 @@ flowchart LR
 
 11개 Workspace 멤버: `crates/aurora-proto`, `crates/aurora-p2p`, `aurora-server/web-core`, `aurora-server`, `crates/aurora-client-core`, `crates/aurora-video`, `crates/aurora-viewer`, `crates/aurora-host`, `crates/aurora-ui`, `aurora-client`, `aurora-android`.
 
+### 왜 Crate 단위로 나누는가 —— Cargo Workspace 멀티 Crate 병렬 빌드
+
+**Cargo Workspace 멀티 Crate 병렬 빌드를 쓰는 이유(가장 보편적, 최고 ROI)**
+
+Cargo의 병렬 처리 및 증분 캐시 단위는 `.rs` 파일이 아니라 **Crate**입니다. 단일 Crate에서는 타입 검사, 빌림 검사, proc-macro 확장이 단일 스레드로 동작하며 한 줄만 수정해도 Crate 전체가 무효화됩니다. 넓고 평평한 DAG로 나누면 상위 `.rmeta` 메타데이터가 생성되자마자 LLVM codegen을 기다리지 않고 하위 Crate가 병렬 컴파일됩니다. 여기에 `default-members`, `[target.'cfg(...)'.dependencies]`, 단계별 프로필(`[profile.dev]` `debug = "line-tables-only"` + 의존성 `opt-level = 2`, `[profile.release-fast]`, `[profile.release]` `thin LTO` / `lto = "thin"`)을 결합해 빌드 효율을 극대화합니다.
+
+**`aurora-desk`가 정확히 이 11개 Crate인 이유**
+
+기존 1.25 MB `aurora-client` 모놀리스(`app_controller.rs` 299 KB / 7,017줄)는 5개 무거운 스택과 `bin`/`cdylib` 이중 링크가 섞여 있었고, 구 `aurora-common`은 순수 프로토콜을 `quinn`/`tokio`에 묶어 두었습니다. `default-members = ["aurora-server", "aurora-client"]` 기준 11개 Crate로 다음과 같이 분리했습니다.
+
+| 계층 / Crate | 격리된 무거운 의존성 / 경계 | 직접적 이점 |
+| --- | --- | --- |
+| `crates/aurora-proto` | `tokio`/`quinn` 제로, WASM 호환 | 1–2s `.rmeta`; 서버·데스크톱·`aurora-web-core` 공용 |
+| `crates/aurora-p2p` | `quinn`, rendezvous, STUN/NAT 펀칭, 듀얼 스택 전송 | 프로토콜 수정 시 QUIC 분리, WASM 미포함 |
+| `aurora-server/web-core` | 브라우저 WASM `cdylib`, `crates/aurora-proto` 재사용 | 데스크톱/서버와 분리된 경량 WASM 빌드 |
+| `aurora-server` | WS 릴레이 + 내장 P2P + `/admin` + `/app` 서버 `bin` | GUI/캡처/코덱 의존성 완전 배제 |
+| `crates/aurora-client-core` | 설정, `Settings`, DTO, `UiSnapshot`/`UiCommand` 계약 | `model <-> video/clipboard` 순환 의존성 해소로 `aurora-p2p`/`aurora-video`/`aurora-host`/`aurora-ui` 5방향 병렬 빌드 |
+| `crates/aurora-video` | `wgpu 24` / `mozjpeg` / `fast_image_resize` / D3D11 / FFmpeg H.264 | UI/네트워크 수정 시 무거운 그래픽·코덱 생략 |
+| `crates/aurora-viewer` | `ControllerSession`, 파일 전송, 클립보드, 커서 | 데스크톱과 Android가 공통 재사용 |
+| `crates/aurora-host` | 데스크톱 전용: `xcap`, `enigo`, Win32 보안 데스크톱, `HostSession`, 녹화 | Android/WASM에서 제외 |
+| `crates/aurora-ui` | 383 KB 순수 `egui` UI 라이브러리 | 무거운 의존성 없이 빠른 UI 증분 빌드 |
+| `aurora-client` | 데스크톱 순수 `bin` (`aurora-client` & `aurora-smoke`), CLI, 트레이, 로컬 Axum 콘솔, Windows UAC `build.rs`, `cdylib` 없음 | `bin`/`cdylib` 이중 링크 오버헤드 제거 |
+| `crates/aurora-android` | Android 순수 `cdylib` (`aurora_client_lib`), `aurora-host`/`axum`/트레이 제외 | 데스크톱 전용 스택을 제외한 경량 NDK 빌드 |
+
+**증분 및 크로스 타깃 빌드 이점**
+
+- `crates/aurora-ui`(383 KB 순수 `egui`) 수정 시 `aurora-ui`와 얇은 링크만 수행하며 `wgpu`/`mozjpeg`/`xcap`/`quinn`을 건너뜁니다.
+- `crates/aurora-proto` 변경 시 약 1–2s 내 `.rmeta`를 방출하여 LLVM codegen 대기 없이 하위를 병렬화합니다.
+- `default-members = ["aurora-server", "aurora-client"]`로 일상 데스크톱 빌드에서 WASM과 Android를 제외하며, `aurora-client`는 `cdylib`를 제거하고 `aurora-android`는 `aurora-host`/`axum`/트레이를 생략합니다.
+- `[profile.dev]`(`debug = "line-tables-only"`, 의존성 `opt-level = 2`), `[profile.release-fast]`, `[profile.release]`(`thin LTO` / `lto = "thin"`)로 개발 속도와 릴리스 성능을 모두 확보합니다.
+
 ---
 
 ## 콘솔, 브라우저 클라이언트 & 로컬 워크벤치

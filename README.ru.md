@@ -67,6 +67,37 @@ flowchart LR
 
 11 модулей: `crates/aurora-proto`, `crates/aurora-p2p`, `aurora-server/web-core`, `aurora-server`, `crates/aurora-client-core`, `crates/aurora-video`, `crates/aurora-viewer`, `crates/aurora-host`, `crates/aurora-ui`, `aurora-client`, `aurora-android`.
 
+### Зачем делить на Crate — параллельная сборка Cargo Workspace
+
+**Почему мульти-Crate параллелизм Cargo Workspace (самый частый и выгодный подход)**
+
+Единица параллелизма и инкрементального кэша Cargo — **Crate**, а не отдельный файл `.rs`. Внутри одного Crate проверка типов, borrow-checker и раскрытие proc-macro выполняются в один поток, а любая правка инвалидирует весь Crate. Широкий плоский DAG позволяет зависимым Crate компилироваться параллельно сразу после генерации `.rmeta` (не дожидаясь LLVM codegen). В сочетании с `default-members`, `[target.'cfg(...)'.dependencies]` и профилями (`[profile.dev]` с `debug = "line-tables-only"` и `opt-level = 2` для зависимостей, `[profile.release-fast]`, `[profile.release]` с `thin LTO` / `lto = "thin"`) это резко ускоряет сборку.
+
+**Почему в `aurora-desk` именно эти 11 Crate**
+
+Ранее монолит `aurora-client` на 1.25 MB (`app_controller.rs`: 299 KB / 7,017 строк) смешивал 5 тяжёлых стеков и двойную линковку `bin`/`cdylib`, а старый `aurora-common` привязывал протокол к `quinn`/`tokio`. Разделение на 11 Crate (`default-members = ["aurora-server", "aurora-client"]`):
+
+| Слой / Crate | Изолированные зависимости / граница | Прямой выигрыш |
+| --- | --- | --- |
+| `crates/aurora-proto` | Без `tokio`/`quinn`, совместим с WASM | `.rmeta` за 1–2s; общий для сервера, десктопа и `aurora-web-core` |
+| `crates/aurora-p2p` | `quinn`, rendezvous, STUN/NAT-пробив, двухстековый транспорт | Изолирует QUIC от протокола и WASM |
+| `aurora-server/web-core` | Браузерный WASM `cdylib`, переиспользует `crates/aurora-proto` | Минимальная сборка без десктопных и серверных стеков |
+| `aurora-server` | WS-релей + встроенный P2P + `/admin` + `/app` серверный `bin` | Не тянет GUI, захват и видеокодеки |
+| `crates/aurora-client-core` | Конфиг, `Settings`, DTO, контракты `UiSnapshot`/`UiCommand` | Разрывает цикл `model <-> video/clipboard` — `aurora-p2p`, `aurora-video`, `aurora-host`, `aurora-ui` собираются в 5 потоков |
+| `crates/aurora-video` | `wgpu 24` / `mozjpeg` / `fast_image_resize` / D3D11 / FFmpeg H.264 | Правки UI и сети пропускают тяжёлую графику и кодеки |
+| `crates/aurora-viewer` | `ControllerSession`, файлы, буфер обмена, курсор | Общий для десктопа и Android |
+| `crates/aurora-host` | Только десктоп: `xcap`, `enigo`, Win32 secure desktop, `HostSession`, запись | Исключён из Android и WASM |
+| `crates/aurora-ui` | 383 KB чистой библиотеки `egui` | Быстрая пересборка UI без тяжёлых зависимостей |
+| `aurora-client` | Десктопный чистый `bin` (`aurora-client` и `aurora-smoke`), CLI, трей, локальный Axum, Windows UAC `build.rs`, без `cdylib` | Убрана двойная линковка `bin`/`cdylib` |
+| `crates/aurora-android` | Android чистый `cdylib` (`aurora_client_lib`), без `aurora-host`/`axum`/трея | Компактная NDK-сборка без десктопного кода |
+
+**Выигрыши инкрементальной и кросс-целевой сборки**
+
+- Правки `crates/aurora-ui` (383 KB чистый `egui`) пересобирают только `aurora-ui` и тонкую линковку, минуя `wgpu`/`mozjpeg`/`xcap`/`quinn`.
+- Изменения в `crates/aurora-proto` дают `.rmeta` за 1–2s и сразу запускают параллельную сборку зависимых Crate без ожидания LLVM codegen.
+- `default-members = ["aurora-server", "aurora-client"]` пропускает WASM и Android при обычной десктопной сборке; `aurora-client` без `cdylib`, `aurora-android` без `aurora-host`/`axum`/трея.
+- Профили `[profile.dev]` (`debug = "line-tables-only"`, `opt-level = 2` для зависимостей), `[profile.release-fast]` и `[profile.release]` (`thin LTO` / `lto = "thin"`) балансируют скорость разработки и релизное качество.
+
 ---
 
 ## Консоль, браузерный клиент и локальная панель
